@@ -29,6 +29,8 @@ jobs:
   analyze:
     name: Analyze
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
     permissions:
       actions: read
       contents: read
@@ -59,7 +61,13 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@cdcb36043654635271a94b9a6d1392de5bb323a7 # v5.0.1
         with:
-          go-version-file: go.mod
+          go-version: "1.26.11"
+          check-latest: false
+
+      - name: Verify Go toolchain
+        run: |
+          go version
+          test "$(go env GOVERSION)" = "go1.26.11"
 
       # Initializes the CodeQL tools for scanning.
       - name: Initialize CodeQL

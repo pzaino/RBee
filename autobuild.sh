@@ -1,56 +1,40 @@
 #!/bin/bash
 
-# This script is used to build the project automatically.
-build_objs="$1"
-rval=0
+# This script builds the RBee command into ./bin. It intentionally does not
+# clean the output directory: bin/ may also contain artefacts produced by other
+# builds, and removing them here would be both surprising and unsafe.
+set -u
 
-# Utility functions
-function checkError() {
-    if [ "$?" != "0" ]; then
-        echo "Error: $1"
-        exit 1
-    fi
-}
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
+cd "${script_dir}" || exit 1
 
-function moveFile() {
-    # Copy a file from one directory to another in a case-insensitive way
-    # Usage: copyFile <source> <destination>
-    local src_dir
-    src_dir="$(dirname "$1")"
-    local src_file
-    src_file="$(basename "$1")"
-    local dest
-    dest="$2"
+build_objs="${1:-}"
 
-    # Find the file in a case-insensitive way and copy it
-    find "$src_dir" -maxdepth 1 -iname "$src_file" -exec mv {} "$dest" \;
-}
+case "${build_objs}" in
+    ""|"all"|"rb")
+        ;;
+    *)
+        echo "Error: unknown build selection '${build_objs}' (expected: all, rb, or empty)" >&2
+        exit 2
+        ;;
+esac
 
-# Check if the go command is installed
-which go
-checkError "Go is not installed!"
-
-# Clean up the bin directory
-rm -rf ./bin
-mkdir ./bin
-
-# Build the project
-if  [ "${build_objs}" == "all" ] ||
-    [ "${build_objs}" == "" ] ||
-    [ "${build_objs}" == "rb" ];
-then
-    cmd_name="rbee"
-    CGO_ENABLED=1 go build ./cmd/${cmd_name}
-    rval=$?
-    if [ "${rval}" == "0" ]; then
-        echo "${cmd_name} command line tool built successfully!"
-        moveFile ${cmd_name} ./bin
-    else
-        echo "${cmd_name} command line tool build failed!"
-        exit $rval
-    fi
+if ! command -v go >/dev/null 2>&1; then
+    echo "Error: Go is not installed!" >&2
+    exit 1
 fi
 
-exit "$rval"
+if ! mkdir -p ./bin; then
+    echo "Error: cannot create ./bin" >&2
+    exit 1
+fi
 
-# Path: autobuild.sh
+CGO_ENABLED=1 go build -trimpath -o ./bin/rbee ./cmd/rbee
+rval=$?
+if [ "${rval}" -ne 0 ]; then
+    echo "rbee command line tool build failed!" >&2
+    exit "${rval}"
+fi
+
+echo "rbee command line tool built successfully: ./bin/rbee"
+exit 0
