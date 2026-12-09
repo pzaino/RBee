@@ -40,15 +40,17 @@ type command struct {
 // Server owns the legacy HTTP routes, the injected desktop backend, the
 // per-instance request limiter and the structured logger.
 type Server struct {
-	backend desktop.Backend
-	limiter *rate.Limiter
-	logger  *slog.Logger
-	mux     *http.ServeMux
-	ready   atomic.Bool
+	backend   desktop.Backend
+	limiter   *rate.Limiter
+	logger    *slog.Logger
+	cleanup   func(context.Context) error
+	mux       *http.ServeMux
+	ready     atomic.Bool
+	accepting atomic.Bool
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
-func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) (*Server, error) {
+func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cleanup func(context.Context) error) (*Server, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("nil desktop backend")
 	}
@@ -58,8 +60,12 @@ func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) (*
 	if logger == nil {
 		return nil, fmt.Errorf("nil logger")
 	}
+	if cleanup == nil {
+		return nil, fmt.Errorf("nil cleanup hook")
+	}
 
-	s := &Server{backend: backend, limiter: limiter, logger: logger}
+	s := &Server{backend: backend, limiter: limiter, logger: logger, cleanup: cleanup}
+	s.accepting.Store(true)
 	s.mux = http.NewServeMux()
 	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler))))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
@@ -81,6 +87,19 @@ func (s *Server) SetReady(ready bool) {
 // Ready reports the current readiness state.
 func (s *Server) Ready() bool {
 	return s.ready.Load()
+}
+
+// BeginShutdown makes the service unready and rejects new commands. In-flight
+// work is drained by the HTTP server before Cleanup is called.
+func (s *Server) BeginShutdown() {
+	s.ready.Store(false)
+	s.accepting.Store(false)
+}
+
+// Cleanup invokes the injected cleanup hook. A nil hook is rejected at
+// construction, so every shutdown has an explicit cleanup outcome.
+func (s *Server) Cleanup(ctx context.Context) error {
+	return s.cleanup(ctx)
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -136,6 +155,10 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.accepting.Load() {
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	if r.Method != "POST" {
 		http.Error(w, "Only POST method is accepted", http.StatusMethodNotAllowed)
 		return

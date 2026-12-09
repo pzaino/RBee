@@ -144,10 +144,14 @@ The configured read-header, read, write and idle timeouts and
 key loading and listener binding are completed before the startup message is
 emitted.
 
-`SIGINT` and `SIGTERM` request a graceful shutdown bounded by
-`execution.shutdown_timeout`. A shutdown failure closes the listener and exits
-with an error. Body-size and concurrent-request limits remain separate
-admission work.
+`SIGINT` and `SIGTERM` request shutdown. Readiness is cleared, new commands are
+rejected with 503, in-flight HTTP handlers are drained up to
+`execution.shutdown_timeout`, and the cleanup hook runs with
+`execution.cleanup_timeout`. Successful drain and cleanup exit with status 0;
+a shutdown or cleanup failure exits with an error. The current legacy command
+surface holds no inputs, so its cleanup hook confirms no tracked state after
+the HTTP drain. Executor and native held-input cleanup will replace that hook.
+Body-size and concurrent-request limits remain separate admission work.
 
 ## Health endpoints
 

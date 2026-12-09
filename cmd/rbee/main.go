@@ -59,7 +59,7 @@ func main() {
 		log.Fatalf("Failed to initialise desktop backend: %v", err)
 	}
 
-	api, err := server.New(backend, limiter, slog.Default())
+	api, err := server.New(backend, limiter, slog.Default(), legacyCleanup)
 	if err != nil {
 		log.Fatalf("Failed to initialise API: %v", err)
 	}
@@ -78,7 +78,14 @@ func main() {
 	log.Printf("Starting server on %s", listener.Addr())
 	api.SetReady(true)
 
-	if err := serve(ctx, srv, listener, tlsConfig, cfg.Execution.ShutdownTimeout.Std()); err != nil {
+	if err := serve(ctx, srv, listener, tlsConfig, cfg.Execution.ShutdownTimeout.Std(), cfg.Execution.CleanupTimeout.Std(), api); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
+}
+
+// legacyCleanup confirms that the legacy command surface has no held inputs.
+// HTTP shutdown drains in-flight handlers before this runs. Executor and native
+// input cleanup replace this hook once held input tracking exists.
+func legacyCleanup(context.Context) error {
+	return nil
 }

@@ -38,6 +38,11 @@ func newHTTPServer(cfg config.Config, handler http.Handler) *http.Server {
 	}
 }
 
+type shutdownCoordinator interface {
+	BeginShutdown()
+	Cleanup(context.Context) error
+}
+
 func loadTLSConfig(cfg config.SecurityConfig) (*tls.Config, error) {
 	switch cfg.Mode {
 	case "local_token":
@@ -56,7 +61,7 @@ func loadTLSConfig(cfg config.SecurityConfig) (*tls.Config, error) {
 	}
 }
 
-func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConfig *tls.Config, shutdownTimeout time.Duration) error {
+func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConfig *tls.Config, shutdownTimeout, cleanupTimeout time.Duration, coordinator shutdownCoordinator) error {
 	if tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
 	}
@@ -68,22 +73,47 @@ func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConf
 
 	select {
 	case err := <-serveErr:
+		if coordinator != nil {
+			coordinator.BeginShutdown()
+		}
+		cleanupErr := cleanupCoordinator(coordinator, cleanupTimeout)
 		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+			return cleanupErr
 		}
-		return err
+		return errors.Join(err, cleanupErr)
 	case <-ctx.Done():
+		if coordinator != nil {
+			coordinator.BeginShutdown()
+		}
 		log.Printf("Shutting down server")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
 
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		cancel()
+		if shutdownErr != nil {
 			_ = srv.Close()
-			return fmt.Errorf("shutdown server: %w", err)
+			shutdownErr = fmt.Errorf("shutdown server: %w", shutdownErr)
 		}
+
+		cleanupErr := cleanupCoordinator(coordinator, cleanupTimeout)
+
+		var serveErrAfterShutdown error
 		if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("serve after shutdown: %w", err)
+			serveErrAfterShutdown = fmt.Errorf("serve after shutdown: %w", err)
 		}
+
+		return errors.Join(shutdownErr, cleanupErr, serveErrAfterShutdown)
+	}
+}
+
+func cleanupCoordinator(coordinator shutdownCoordinator, timeout time.Duration) error {
+	if coordinator == nil {
 		return nil
 	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := coordinator.Cleanup(cleanupCtx); err != nil {
+		return fmt.Errorf("cleanup: %w", err)
+	}
+	return nil
 }

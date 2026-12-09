@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"testing"
@@ -23,6 +24,22 @@ import (
 
 	"github.com/pzaino/RBee/internal/config"
 )
+
+type testCoordinator struct {
+	events     []string
+	cleanupErr error
+	cleanupCtx error
+}
+
+func (c *testCoordinator) BeginShutdown() {
+	c.events = append(c.events, "begin")
+}
+
+func (c *testCoordinator) Cleanup(ctx context.Context) error {
+	c.events = append(c.events, "cleanup")
+	c.cleanupCtx = ctx.Err()
+	return c.cleanupErr
+}
 
 func TestNewHTTPServerUsesConfigBounds(t *testing.T) {
 	cfg := config.Default()
@@ -90,9 +107,10 @@ func TestServeShutsDownOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	coordinator := &testCoordinator{}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- serve(ctx, srv, listener, nil, 2*time.Second)
+		errCh <- serve(ctx, srv, listener, nil, 2*time.Second, 2*time.Second, coordinator)
 	}()
 
 	client := &http.Client{
@@ -124,6 +142,33 @@ func TestServeShutsDownOnContextCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not shut down after context cancellation")
 	}
+
+	if len(coordinator.events) != 2 || coordinator.events[0] != "begin" || coordinator.events[1] != "cleanup" {
+		t.Fatalf("shutdown events = %#v, want begin then cleanup", coordinator.events)
+	}
+	if coordinator.cleanupCtx != nil {
+		t.Fatalf("cleanup context error = %v", coordinator.cleanupCtx)
+	}
+}
+
+func TestServeReturnsCleanupError(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cleanupErr := errors.New("cleanup failed")
+	coordinator := &testCoordinator{cleanupErr: cleanupErr}
+	srv := newHTTPServer(config.Default(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+	err = serve(ctx, srv, listener, nil, time.Second, time.Second, coordinator)
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("serve error = %v, want %v", err, cleanupErr)
+	}
 }
 
 func TestServeReturnsServeError(t *testing.T) {
@@ -135,9 +180,13 @@ func TestServeReturnsServeError(t *testing.T) {
 		t.Fatalf("close listener: %v", err)
 	}
 
+	coordinator := &testCoordinator{}
 	srv := newHTTPServer(config.Default(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	if err := serve(context.Background(), srv, listener, nil, time.Second); err == nil {
+	if err := serve(context.Background(), srv, listener, nil, time.Second, time.Second, coordinator); err == nil {
 		t.Fatal("serve unexpectedly succeeded on a closed listener")
+	}
+	if len(coordinator.events) != 2 || coordinator.events[0] != "begin" || coordinator.events[1] != "cleanup" {
+		t.Fatalf("shutdown events = %#v, want begin then cleanup", coordinator.events)
 	}
 }
 

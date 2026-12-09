@@ -16,6 +16,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -35,6 +36,10 @@ func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func testCleanup(context.Context) error {
+	return nil
+}
+
 func newTestServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter) *Server {
 	t.Helper()
 	return newTestServerWithLogger(t, backend, limiter, testLogger())
@@ -43,7 +48,17 @@ func newTestServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter)
 func newTestServerWithLogger(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, logger)
+	s, err := New(backend, limiter, logger, testCleanup)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return s
+}
+
+func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, cleanup func(context.Context) error) *Server {
+	t.Helper()
+
+	s, err := New(backend, limiter, testLogger(), cleanup)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -75,14 +90,17 @@ func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *ht
 }
 
 func TestNewRejectsNilDependencies(t *testing.T) {
-	if _, err := New(nil, permissiveLimiter(), testLogger()); err == nil {
+	if _, err := New(nil, permissiveLimiter(), testLogger(), testCleanup); err == nil {
 		t.Fatal("New accepted a nil desktop backend")
 	}
-	if _, err := New(desktopfake.New(), nil, testLogger()); err == nil {
+	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup); err == nil {
 		t.Fatal("New accepted a nil rate limiter")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), nil); err == nil {
+	if _, err := New(desktopfake.New(), permissiveLimiter(), nil, testCleanup); err == nil {
 		t.Fatal("New accepted a nil logger")
+	}
+	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), nil); err == nil {
+		t.Fatal("New accepted a nil cleanup hook")
 	}
 }
 
@@ -145,6 +163,53 @@ func TestHealthEndpoints(t *testing.T) {
 
 	if got := backend.Operations(); len(got) != 0 {
 		t.Fatalf("health probes called the native backend: %#v", got)
+	}
+}
+
+func TestBeginShutdownRejectsNewCommands(t *testing.T) {
+	backend := desktopfake.New()
+	s := newTestServerWithCleanup(t, backend, permissiveLimiter(), testCleanup)
+	s.SetReady(true)
+
+	if rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusOK {
+		t.Fatalf("pre-shutdown status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	before := len(backend.Operations())
+
+	s.BeginShutdown()
+
+	if s.Ready() {
+		t.Fatal("server reported ready after BeginShutdown")
+	}
+	if rr := serveRequest(t, s, http.MethodGet, "/readyz", ""); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+	if rr := serveRequest(t, s, http.MethodGet, "/healthz", ""); rr.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want %d", rr.Code, http.StatusOK)
+	}
+
+	if rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("post-shutdown status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+	if got := len(backend.Operations()); got != before {
+		t.Fatalf("backend operations after shutdown = %d, want %d", got, before)
+	}
+}
+
+func TestCleanupHook(t *testing.T) {
+	cleanupErr := errors.New("cleanup failed")
+	called := false
+	s := newTestServerWithCleanup(t, desktopfake.New(), permissiveLimiter(), func(context.Context) error {
+		called = true
+		return cleanupErr
+	})
+
+	err := s.Cleanup(context.Background())
+	if !called {
+		t.Fatal("cleanup hook was not called")
+	}
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("Cleanup error = %v, want %v", err, cleanupErr)
 	}
 }
 
