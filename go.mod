@@ -4,7 +4,6 @@ go 1.26.11
 
 require (
 	github.com/go-vgo/robotgo v0.110.8
-	github.com/pzaino/thecrowler v0.9.4
 	golang.org/x/time v0.12.0
 )
 
@@ -33,5 +32,6 @@ require (
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	golang.org/x/exp v0.0.0-20250808145144-a408d31f581a // indirect
 	golang.org/x/image v0.30.0 // indirect
+	golang.org/x/net v0.26.0 // indirect
 	golang.org/x/sys v0.35.0 // indirect
 )

@@ -21,12 +21,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 
 	"gotests/RBee/internal/desktop"
 
-	cmn "github.com/pzaino/thecrowler/pkg/common"
 	"golang.org/x/time/rate"
 )
 
@@ -37,24 +36,28 @@ type command struct {
 	Y      int    `json:"y"`
 }
 
-// Server owns the legacy HTTP routes, the injected desktop backend and the
-// per-instance request limiter.
+// Server owns the legacy HTTP routes, the injected desktop backend, the
+// per-instance request limiter and the structured logger.
 type Server struct {
 	backend desktop.Backend
 	limiter *rate.Limiter
+	logger  *slog.Logger
 	mux     *http.ServeMux
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
-func New(backend desktop.Backend, limiter *rate.Limiter) (*Server, error) {
+func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) (*Server, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("nil desktop backend")
 	}
 	if limiter == nil {
 		return nil, fmt.Errorf("nil rate limiter")
 	}
+	if logger == nil {
+		return nil, fmt.Errorf("nil logger")
+	}
 
-	s := &Server{backend: backend, limiter: limiter}
+	s := &Server{backend: backend, limiter: limiter, logger: logger}
 	s.mux = http.NewServeMux()
 	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler))))
 	return s, nil
@@ -69,7 +72,7 @@ func (s *Server) Handler() *http.ServeMux {
 func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.limiter.Allow() {
-			cmn.DebugMsg(cmn.DbgLvlDebug, "Rate limit exceeded")
+			s.logger.Debug("rate limit exceeded")
 			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 			return
 		}
@@ -110,7 +113,7 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, err = w.Write([]byte("Command executed"))
 	if err != nil {
-		log.Println("Error writing response:", err)
+		s.logger.Error("error writing response", "error", err)
 	}
 }
 

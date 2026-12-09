@@ -17,6 +17,7 @@ package main
 import (
 	"flag"
 	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -60,7 +61,7 @@ func main() {
 		log.Fatalf("Failed to initialise desktop backend: %v", err)
 	}
 
-	api, err := server.New(backend, limiter)
+	api, err := server.New(backend, limiter, slog.Default())
 	if err != nil {
 		log.Fatalf("Failed to initialise API: %v", err)
 	}

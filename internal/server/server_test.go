@@ -15,7 +15,10 @@
 package server
 
 import (
+	"bytes"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -28,10 +31,19 @@ import (
 	"golang.org/x/time/rate"
 )
 
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
 func newTestServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter) *Server {
 	t.Helper()
+	return newTestServerWithLogger(t, backend, limiter, testLogger())
+}
 
-	s, err := New(backend, limiter)
+func newTestServerWithLogger(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) *Server {
+	t.Helper()
+
+	s, err := New(backend, limiter, logger)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -58,11 +70,14 @@ func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *ht
 }
 
 func TestNewRejectsNilDependencies(t *testing.T) {
-	if _, err := New(nil, permissiveLimiter()); err == nil {
+	if _, err := New(nil, permissiveLimiter(), testLogger()); err == nil {
 		t.Fatal("New accepted a nil desktop backend")
 	}
-	if _, err := New(desktopfake.New(), nil); err == nil {
+	if _, err := New(desktopfake.New(), nil, testLogger()); err == nil {
 		t.Fatal("New accepted a nil rate limiter")
+	}
+	if _, err := New(desktopfake.New(), permissiveLimiter(), nil); err == nil {
+		t.Fatal("New accepted a nil logger")
 	}
 }
 
@@ -85,8 +100,11 @@ func TestServerUsesDedicatedMux(t *testing.T) {
 }
 
 func TestServerRateLimiterIsPerInstance(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
 	blockedBackend := desktopfake.New()
-	blocked := newTestServer(t, blockedBackend, rate.NewLimiter(rate.Limit(0), 0))
+	blocked := newTestServerWithLogger(t, blockedBackend, rate.NewLimiter(rate.Limit(0), 0), logger)
 
 	rr := serveServer(t, blocked, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusTooManyRequests {
@@ -94,6 +112,14 @@ func TestServerRateLimiterIsPerInstance(t *testing.T) {
 	}
 	if got := blockedBackend.Operations(); len(got) != 0 {
 		t.Fatalf("backend operations after rate rejection = %#v, want none", got)
+	}
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, `"level":"DEBUG"`) || !strings.Contains(logged, `"msg":"rate limit exceeded"`) {
+		t.Fatalf("rate-limit log = %q, want a structured debug event", logged)
+	}
+	if strings.Contains(logged, "click") {
+		t.Fatalf("rate-limit log contains request data: %q", logged)
 	}
 
 	allowedBackend := desktopfake.New()
