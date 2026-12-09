@@ -52,7 +52,7 @@ func main() {
 	}
 	limiter := rate.NewLimiter(rate.Limit(rl), bl)
 
-	api, err := newAPIServer(robotGoInputBackend{}, limiter)
+	api, err := newAPIServer(robotGoBackend{}, limiter)
 	if err != nil {
 		log.Fatalf("Failed to initialise API: %v", err)
 	}

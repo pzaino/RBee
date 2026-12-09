@@ -16,6 +16,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -25,6 +26,8 @@ import (
 	"net/http"
 	"time"
 
+	"gotests/RBee/internal/desktop"
+
 	cmn "github.com/pzaino/thecrowler/pkg/common"
 	"golang.org/x/time/rate"
 
@@ -32,14 +35,14 @@ import (
 )
 
 type apiServer struct {
-	backend inputBackend
+	backend desktop.Backend
 	limiter *rate.Limiter
 	mux     *http.ServeMux
 }
 
-func newAPIServer(backend inputBackend, limiter *rate.Limiter) (*apiServer, error) {
+func newAPIServer(backend desktop.Backend, limiter *rate.Limiter) (*apiServer, error) {
 	if backend == nil {
-		return nil, fmt.Errorf("nil input backend")
+		return nil, fmt.Errorf("nil desktop backend")
 	}
 	if limiter == nil {
 		return nil, fmt.Errorf("nil rate limiter")
@@ -92,7 +95,7 @@ func (s *apiServer) commandHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = executeCommand(cmd, s.backend)
+	err = executeCommand(r.Context(), cmd, s.backend)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -105,26 +108,31 @@ func (s *apiServer) commandHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func executeCommand(cmd Command, backend inputBackend) error {
+func executeCommand(ctx context.Context, cmd Command, backend desktop.Backend) error {
 	switch cmd.Action {
 	case "moveMouse":
-		return backend.moveMouse(cmd.X, cmd.Y)
+		return backend.Move(ctx, desktop.Point{X: cmd.X, Y: cmd.Y})
 	case "click":
-		backend.click("left")
-		return nil
+		return backend.Click(ctx, desktop.ButtonLeft)
 	case "right_click":
-		backend.click("right")
-		return nil
+		return backend.Click(ctx, desktop.ButtonRight)
 	case "type":
-		return backend.typeText(cmd.Value)
+		return backend.Type(ctx, cmd.Value)
 	case "keyTap":
-		return backend.keyTap(cmd.Value)
+		return backend.KeyTap(ctx, cmd.Value)
 	default:
 		return fmt.Errorf("unknown action: %s", cmd.Action)
 	}
 }
 
-func pseudoCircularMovement(x, y, steps int, s, v float64) {
+func smoothMove(x, y int, speed, velocity float64) error {
+	if !robotgo.MoveSmooth(x, y, speed, velocity) {
+		return fmt.Errorf("smooth mouse move failed")
+	}
+	return nil
+}
+
+func pseudoCircularMovement(x, y, steps int, s, v float64) error {
 	r := float64(getRandInt(16, 50))   // radius between 16 and 66
 	p := getRandInt(5, 50)             // micro-pauses between steps
 	pi := math.Pi                      // Pi constant for calculation
@@ -134,7 +142,9 @@ func pseudoCircularMovement(x, y, steps int, s, v float64) {
 	startX, startY := robotgo.Location()
 
 	// Move to the starting position smoothly to avoid sudden jumps
-	robotgo.MoveSmooth(x, y, s, v)
+	if err := smoothMove(x, y, s, v); err != nil {
+		return err
+	}
 	time.Sleep(time.Duration(p) * time.Millisecond)
 
 	// Adjust the center based on the desired radius and position
@@ -152,14 +162,16 @@ func pseudoCircularMovement(x, y, steps int, s, v float64) {
 		newY := centerY + int(r*math.Sin(angle))
 
 		// Move the mouse smoothly to the new coordinates
-		robotgo.MoveSmooth(newX, newY, s, v)
+		if err := smoothMove(newX, newY, s, v); err != nil {
+			return err
+		}
 
 		// Simulate human-like movement with a delay
 		time.Sleep(time.Duration(p) * time.Millisecond)
 	}
 
 	// Optionally, move back to the original position smoothly
-	robotgo.MoveSmooth(startX, startY, s, v)
+	return smoothMove(startX, startY, s, v)
 }
 
 // MouseMove introduces small jittery movements during mouse movement
@@ -169,11 +181,10 @@ func MouseMove(x, y int) error {
 	v := getRandFloat(0.5, 1.5) // end velocity
 	fmt.Printf("Moving mouse to %d, %d with speed %f and end velocity %f\n", x, y, s, v)
 
-	moveToWithJitter(currentX, currentY, x, y, s, v)
-	return nil
+	return moveToWithJitter(currentX, currentY, x, y, s, v)
 }
 
-func moveToWithJitter(startX, startY, endX, endY int, speed, velocity float64) {
+func moveToWithJitter(startX, startY, endX, endY int, speed, velocity float64) error {
 	steps := 10
 	for i := 0; i < steps; i++ {
 		t := float64(i) / float64(steps)
@@ -181,13 +192,17 @@ func moveToWithJitter(startX, startY, endX, endY int, speed, velocity float64) {
 		curY := int(float64(startY) + t*float64(endY-startY))
 		curX += getRandInt(-2, 2) // adding jitter
 		curY += getRandInt(-2, 2) // adding jitter
-		robotgo.MoveSmooth(curX, curY, speed, velocity)
+		if err := smoothMove(curX, curY, speed, velocity); err != nil {
+			return err
+		}
 		time.Sleep(time.Duration(getRandInt(10, 50)) * time.Millisecond)
 	}
 	if getRandInt(0, 1) > 0 {
-		pseudoCircularMovement(endX, endY, 10, speed, velocity)
+		if err := pseudoCircularMovement(endX, endY, 10, speed, velocity); err != nil {
+			return err
+		}
 	}
-	robotgo.MoveSmooth(endX, endY, speed, velocity)
+	return smoothMove(endX, endY, speed, velocity)
 }
 
 // TypeStr provides enhanced typing function to simulate human-like behavior with errors and corrections

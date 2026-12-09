@@ -14,37 +14,83 @@
 
 package main
 
-import "github.com/go-vgo/robotgo"
+import (
+	"context"
+	"fmt"
 
-// inputBackend is a temporary seam for characterising the legacy v1 command
-// dispatcher. Production uses robotGoInputBackend; tests use a recorder.
-// P02.2/P02.3 replace this boundary with the extracted server and desktop
-// packages.
-type inputBackend interface {
-	moveMouse(x, y int) error
-	click(button string)
-	typeText(text string) error
-	keyTap(key string) error
-}
+	"gotests/RBee/internal/desktop"
 
-type robotGoInputBackend struct{}
+	"github.com/go-vgo/robotgo"
+)
 
-func (robotGoInputBackend) moveMouse(x, y int) error {
-	return MouseMove(x, y)
-}
+var _ desktop.Backend = robotGoBackend{}
 
-func (robotGoInputBackend) click(button string) {
-	if button == "right" {
-		robotgo.Click("right")
-		return
+// robotGoBackend is the current native adapter. Operations that the legacy
+// implementation cannot validate yet return desktop.ErrUnsupported rather than
+// a fabricated success.
+type robotGoBackend struct{}
+
+func (robotGoBackend) Info(ctx context.Context) (desktop.Info, error) {
+	if err := ctx.Err(); err != nil {
+		return desktop.Info{}, err
 	}
-	robotgo.Click()
+	return desktop.Info{}, desktop.ErrUnsupported
 }
 
-func (robotGoInputBackend) typeText(text string) error {
+func (robotGoBackend) Position(ctx context.Context) (desktop.Point, error) {
+	if err := ctx.Err(); err != nil {
+		return desktop.Point{}, err
+	}
+	x, y := robotgo.Location()
+	return desktop.Point{X: x, Y: y}, nil
+}
+
+func (robotGoBackend) Move(ctx context.Context, target desktop.Point) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return MouseMove(target.X, target.Y)
+}
+
+func (robotGoBackend) Click(ctx context.Context, button desktop.Button) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch button {
+	case desktop.ButtonLeft:
+		robotgo.Click()
+	case desktop.ButtonRight:
+		robotgo.Click("right")
+	default:
+		return fmt.Errorf("unsupported mouse button %q", button)
+	}
+	return nil
+}
+
+func (robotGoBackend) Scroll(ctx context.Context, dx, dy int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return desktop.ErrUnsupported
+}
+
+func (robotGoBackend) Type(ctx context.Context, text string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return TypeStr(text)
 }
 
-func (robotGoInputBackend) keyTap(key string) error {
+func (robotGoBackend) KeyTap(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return robotgo.KeyTap(key)
+}
+
+func (robotGoBackend) Cleanup(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return desktop.ErrUnsupported
 }

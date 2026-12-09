@@ -22,48 +22,13 @@ import (
 	"strings"
 	"testing"
 
+	"gotests/RBee/internal/desktop"
+	desktopfake "gotests/RBee/internal/desktop/fake"
+
 	"golang.org/x/time/rate"
 )
 
-type mouseMoveCall struct {
-	x int
-	y int
-}
-
-type fakeInputBackend struct {
-	moves   []mouseMoveCall
-	clicks  []string
-	typed   []string
-	keyTaps []string
-	moveErr error
-	typeErr error
-	keyErr  error
-}
-
-func (f *fakeInputBackend) moveMouse(x, y int) error {
-	f.moves = append(f.moves, mouseMoveCall{x: x, y: y})
-	return f.moveErr
-}
-
-func (f *fakeInputBackend) click(button string) {
-	f.clicks = append(f.clicks, button)
-}
-
-func (f *fakeInputBackend) typeText(text string) error {
-	f.typed = append(f.typed, text)
-	return f.typeErr
-}
-
-func (f *fakeInputBackend) keyTap(key string) error {
-	f.keyTaps = append(f.keyTaps, key)
-	return f.keyErr
-}
-
-func (f *fakeInputBackend) called() bool {
-	return len(f.moves) > 0 || len(f.clicks) > 0 || len(f.typed) > 0 || len(f.keyTaps) > 0
-}
-
-func newTestAPIServer(t *testing.T, backend inputBackend, limiter *rate.Limiter) *apiServer {
+func newTestAPIServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter) *apiServer {
 	t.Helper()
 
 	api, err := newAPIServer(backend, limiter)
@@ -87,22 +52,22 @@ func serveServer(t *testing.T, api *apiServer, method, body string) *httptest.Re
 	return rr
 }
 
-func serveV1(t *testing.T, backend inputBackend, method, body string) *httptest.ResponseRecorder {
+func serveV1(t *testing.T, backend desktop.Backend, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	return serveServer(t, newTestAPIServer(t, backend, permissiveLimiter()), method, body)
 }
 
 func TestNewAPIServerRejectsNilDependencies(t *testing.T) {
 	if _, err := newAPIServer(nil, permissiveLimiter()); err == nil {
-		t.Fatal("newAPIServer accepted a nil backend")
+		t.Fatal("newAPIServer accepted a nil desktop backend")
 	}
-	if _, err := newAPIServer(&fakeInputBackend{}, nil); err == nil {
+	if _, err := newAPIServer(desktopfake.New(), nil); err == nil {
 		t.Fatal("newAPIServer accepted a nil rate limiter")
 	}
 }
 
 func TestAPIServerUsesDedicatedMux(t *testing.T) {
-	api := newTestAPIServer(t, &fakeInputBackend{}, permissiveLimiter())
+	api := newTestAPIServer(t, desktopfake.New(), permissiveLimiter())
 	if api.routes() == http.DefaultServeMux {
 		t.Fatal("API server reused http.DefaultServeMux")
 	}
@@ -120,32 +85,33 @@ func TestAPIServerUsesDedicatedMux(t *testing.T) {
 }
 
 func TestAPIServerRateLimiterIsPerInstance(t *testing.T) {
-	blockedBackend := &fakeInputBackend{}
+	blockedBackend := desktopfake.New()
 	blocked := newTestAPIServer(t, blockedBackend, rate.NewLimiter(rate.Limit(0), 0))
 
 	rr := serveServer(t, blocked, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("blocked limiter status = %d, want %d", rr.Code, http.StatusTooManyRequests)
 	}
-	if blockedBackend.called() {
-		t.Fatal("native backend was called after a rate-limit rejection")
+	if got := blockedBackend.Operations(); len(got) != 0 {
+		t.Fatalf("backend operations after rate rejection = %#v, want none", got)
 	}
 
-	allowedBackend := &fakeInputBackend{}
+	allowedBackend := desktopfake.New()
 	allowed := newTestAPIServer(t, allowedBackend, permissiveLimiter())
 
 	rr = serveServer(t, allowed, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("allowed limiter status = %d, want %d", rr.Code, http.StatusOK)
 	}
-	if !slices.Equal(allowedBackend.clicks, []string{"left"}) {
-		t.Fatalf("clicks = %#v, want one left click", allowedBackend.clicks)
+	want := []desktopfake.Operation{{Name: desktopfake.OpClick, Button: desktop.ButtonLeft}}
+	if got := allowedBackend.Operations(); !slices.Equal(got, want) {
+		t.Fatalf("backend operations = %#v, want %#v", got, want)
 	}
 }
 
 func TestAPIServerDispatchesToInjectedBackends(t *testing.T) {
-	firstBackend := &fakeInputBackend{}
-	secondBackend := &fakeInputBackend{}
+	firstBackend := desktopfake.New()
+	secondBackend := desktopfake.New()
 	firstAPI := newTestAPIServer(t, firstBackend, permissiveLimiter())
 	secondAPI := newTestAPIServer(t, secondBackend, permissiveLimiter())
 
@@ -156,70 +122,87 @@ func TestAPIServerDispatchesToInjectedBackends(t *testing.T) {
 		t.Fatalf("second server status = %d, want %d", rr.Code, http.StatusOK)
 	}
 
-	if !slices.Equal(firstBackend.clicks, []string{"left"}) {
-		t.Fatalf("first backend clicks = %#v", firstBackend.clicks)
+	firstWant := []desktopfake.Operation{{Name: desktopfake.OpClick, Button: desktop.ButtonLeft}}
+	if got := firstBackend.Operations(); !slices.Equal(got, firstWant) {
+		t.Fatalf("first backend operations = %#v, want %#v", got, firstWant)
 	}
-	if len(firstBackend.moves) != 0 {
-		t.Fatalf("first backend moves = %#v, want none", firstBackend.moves)
-	}
-	if !slices.Equal(secondBackend.moves, []mouseMoveCall{{x: 7, y: 9}}) {
-		t.Fatalf("second backend moves = %#v", secondBackend.moves)
-	}
-	if len(secondBackend.clicks) != 0 {
-		t.Fatalf("second backend clicks = %#v, want none", secondBackend.clicks)
+	secondWant := []desktopfake.Operation{{
+		Name:  desktopfake.OpMove,
+		Point: desktop.Point{X: 7, Y: 9},
+	}}
+	if got := secondBackend.Operations(); !slices.Equal(got, secondWant) {
+		t.Fatalf("second backend operations = %#v, want %#v", got, secondWant)
 	}
 }
 
 func TestV1CommandHandlerRecognisedActions(t *testing.T) {
 	tests := []struct {
-		name       string
-		body       string
-		wantMoves  []mouseMoveCall
-		wantClicks []string
-		wantTyped  []string
-		wantKeys   []string
+		name string
+		body string
+		want []desktopfake.Operation
 	}{
 		{
-			name:      "moveMouse with lower-case fields",
-			body:      `{"action":"moveMouse","x":100,"y":200}`,
-			wantMoves: []mouseMoveCall{{x: 100, y: 200}},
+			name: "moveMouse with lower-case fields",
+			body: `{"action":"moveMouse","x":100,"y":200}`,
+			want: []desktopfake.Operation{{
+				Name:  desktopfake.OpMove,
+				Point: desktop.Point{X: 100, Y: 200},
+			}},
 		},
 		{
-			name:      "moveMouse with CROWler field casing",
-			body:      `{"Action":"moveMouse","X":300,"Y":400}`,
-			wantMoves: []mouseMoveCall{{x: 300, y: 400}},
+			name: "moveMouse with CROWler field casing",
+			body: `{"Action":"moveMouse","X":300,"Y":400}`,
+			want: []desktopfake.Operation{{
+				Name:  desktopfake.OpMove,
+				Point: desktop.Point{X: 300, Y: 400},
+			}},
 		},
 		{
-			name:       "click",
-			body:       `{"action":"click"}`,
-			wantClicks: []string{"left"},
+			name: "click",
+			body: `{"action":"click"}`,
+			want: []desktopfake.Operation{{
+				Name:   desktopfake.OpClick,
+				Button: desktop.ButtonLeft,
+			}},
 		},
 		{
-			name:       "right_click",
-			body:       `{"action":"right_click"}`,
-			wantClicks: []string{"right"},
+			name: "right_click",
+			body: `{"action":"right_click"}`,
+			want: []desktopfake.Operation{{
+				Name:   desktopfake.OpClick,
+				Button: desktop.ButtonRight,
+			}},
 		},
 		{
-			name:      "type",
-			body:      `{"action":"type","value":"Hello, world!"}`,
-			wantTyped: []string{"Hello, world!"},
+			name: "type",
+			body: `{"action":"type","value":"Hello, world!"}`,
+			want: []desktopfake.Operation{{
+				Name: desktopfake.OpType,
+				Text: "Hello, world!",
+			}},
 		},
 		{
-			name:      "type with CROWler field casing",
-			body:      `{"Action":"type","Value":"Hello, world!"}`,
-			wantTyped: []string{"Hello, world!"},
+			name: "type with CROWler field casing",
+			body: `{"Action":"type","Value":"Hello, world!"}`,
+			want: []desktopfake.Operation{{
+				Name: desktopfake.OpType,
+				Text: "Hello, world!",
+			}},
 		},
 		{
-			name:     "keyTap",
-			body:     `{"action":"keyTap","value":"Return"}`,
-			wantKeys: []string{"Return"},
+			name: "keyTap",
+			body: `{"action":"keyTap","value":"Return"}`,
+			want: []desktopfake.Operation{{
+				Name: desktopfake.OpKeyTap,
+				Key:  "Return",
+			}},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeInputBackend{}
-			rr := serveV1(t, fake, http.MethodPost, tt.body)
+			backend := desktopfake.New()
+			rr := serveV1(t, backend, http.MethodPost, tt.body)
 
 			if rr.Code != http.StatusOK {
 				t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
@@ -227,25 +210,15 @@ func TestV1CommandHandlerRecognisedActions(t *testing.T) {
 			if got := rr.Body.String(); got != "Command executed" {
 				t.Fatalf("body = %q, want %q", got, "Command executed")
 			}
-			if !slices.Equal(fake.moves, tt.wantMoves) {
-				t.Errorf("moves = %#v, want %#v", fake.moves, tt.wantMoves)
-			}
-			if !slices.Equal(fake.clicks, tt.wantClicks) {
-				t.Errorf("clicks = %#v, want %#v", fake.clicks, tt.wantClicks)
-			}
-			if !slices.Equal(fake.typed, tt.wantTyped) {
-				t.Errorf("typed = %#v, want %#v", fake.typed, tt.wantTyped)
-			}
-			if !slices.Equal(fake.keyTaps, tt.wantKeys) {
-				t.Errorf("key taps = %#v, want %#v", fake.keyTaps, tt.wantKeys)
+			if got := backend.Operations(); !slices.Equal(got, tt.want) {
+				t.Errorf("backend operations = %#v, want %#v", got, tt.want)
 			}
 		})
 	}
 }
 
 func TestV1CommandHandlerSetsSecurityHeaders(t *testing.T) {
-	fake := &fakeInputBackend{}
-	rr := serveV1(t, fake, http.MethodPost, `{"action":"click"}`)
+	rr := serveV1(t, desktopfake.New(), http.MethodPost, `{"action":"click"}`)
 
 	want := map[string]string{
 		"X-Content-Type-Options":  "nosniff",
@@ -260,8 +233,8 @@ func TestV1CommandHandlerSetsSecurityHeaders(t *testing.T) {
 }
 
 func TestV1CommandHandlerRejectsNonPost(t *testing.T) {
-	fake := &fakeInputBackend{}
-	rr := serveV1(t, fake, http.MethodGet, "")
+	backend := desktopfake.New()
+	rr := serveV1(t, backend, http.MethodGet, "")
 
 	if rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusMethodNotAllowed)
@@ -269,14 +242,14 @@ func TestV1CommandHandlerRejectsNonPost(t *testing.T) {
 	if got := rr.Body.String(); got != "Only POST method is accepted\n" {
 		t.Fatalf("body = %q", got)
 	}
-	if fake.called() {
-		t.Fatal("native backend was called for a rejected method")
+	if got := backend.Operations(); len(got) != 0 {
+		t.Fatalf("backend operations = %#v, want none", got)
 	}
 }
 
 func TestV1CommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T) {
-	fake := &fakeInputBackend{}
-	rr := serveV1(t, fake, http.MethodPost, `{"action":`)
+	backend := desktopfake.New()
+	rr := serveV1(t, backend, http.MethodPost, `{"action":`)
 
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
@@ -284,8 +257,8 @@ func TestV1CommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T) {
 	if rr.Body.Len() == 0 {
 		t.Fatal("expected a legacy decoder error response body")
 	}
-	if fake.called() {
-		t.Fatal("native backend was called for malformed JSON")
+	if got := backend.Operations(); len(got) != 0 {
+		t.Fatalf("backend operations = %#v, want none", got)
 	}
 
 	// The raw decoder error is legacy information disclosure, not a promise.
@@ -293,63 +266,62 @@ func TestV1CommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T) {
 }
 
 func TestV1CommandHandlerRejectsUnknownActionWithoutNativeCall(t *testing.T) {
-	fake := &fakeInputBackend{}
-	rr := serveV1(t, fake, http.MethodPost, `{"action":"not_an_action"}`)
+	backend := desktopfake.New()
+	rr := serveV1(t, backend, http.MethodPost, `{"action":"not_an_action"}`)
 
 	if rr.Code == http.StatusOK {
 		t.Fatal("unknown action unexpectedly succeeded")
 	}
-	if fake.called() {
-		t.Fatal("native backend was called for an unknown action")
+	if got := backend.Operations(); len(got) != 0 {
+		t.Fatalf("backend operations = %#v, want none", got)
 	}
 
-	// The exact status/body pairing is legacy behaviour; P07 replaces it with
-	// stable error codes and redacted messages.
+	// The exact status/body pairing is legacy behaviour; the secured API
+	// replaces it with stable error codes and redacted messages.
 	t.Logf("legacy unknown-action response: status=%d body=%q", rr.Code, rr.Body.String())
 }
 
 func TestV1CommandHandlerPropagatesBackendErrors(t *testing.T) {
 	tests := []struct {
-		name  string
-		body  string
-		fake  *fakeInputBackend
-		check func(*testing.T, *fakeInputBackend)
+		name string
+		body string
+		op   desktopfake.OperationName
+		want desktopfake.Operation
 	}{
 		{
 			name: "moveMouse",
 			body: `{"action":"moveMouse","x":1,"y":2}`,
-			fake: &fakeInputBackend{moveErr: errors.New("synthetic move failure")},
-			check: func(t *testing.T, f *fakeInputBackend) {
-				if !slices.Equal(f.moves, []mouseMoveCall{{x: 1, y: 2}}) {
-					t.Fatalf("moves = %#v", f.moves)
-				}
+			op:   desktopfake.OpMove,
+			want: desktopfake.Operation{
+				Name:  desktopfake.OpMove,
+				Point: desktop.Point{X: 1, Y: 2},
 			},
 		},
 		{
 			name: "type",
 			body: `{"action":"type","value":"text"}`,
-			fake: &fakeInputBackend{typeErr: errors.New("synthetic type failure")},
-			check: func(t *testing.T, f *fakeInputBackend) {
-				if !slices.Equal(f.typed, []string{"text"}) {
-					t.Fatalf("typed = %#v", f.typed)
-				}
+			op:   desktopfake.OpType,
+			want: desktopfake.Operation{
+				Name: desktopfake.OpType,
+				Text: "text",
 			},
 		},
 		{
 			name: "keyTap",
 			body: `{"action":"keyTap","value":"Return"}`,
-			fake: &fakeInputBackend{keyErr: errors.New("synthetic key failure")},
-			check: func(t *testing.T, f *fakeInputBackend) {
-				if !slices.Equal(f.keyTaps, []string{"Return"}) {
-					t.Fatalf("key taps = %#v", f.keyTaps)
-				}
+			op:   desktopfake.OpKeyTap,
+			want: desktopfake.Operation{
+				Name: desktopfake.OpKeyTap,
+				Key:  "Return",
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rr := serveV1(t, tt.fake, http.MethodPost, tt.body)
+			backend := desktopfake.New()
+			backend.FailNext(tt.op, errors.New("injected operation failure"))
+			rr := serveV1(t, backend, http.MethodPost, tt.body)
 
 			if rr.Code != http.StatusInternalServerError {
 				t.Fatalf("status = %d, want %d", rr.Code, http.StatusInternalServerError)
@@ -357,7 +329,9 @@ func TestV1CommandHandlerPropagatesBackendErrors(t *testing.T) {
 			if strings.Contains(rr.Body.String(), "Command executed") {
 				t.Fatal("native failure was reported as success")
 			}
-			tt.check(t, tt.fake)
+			if got := backend.Operations(); !slices.Equal(got, []desktopfake.Operation{tt.want}) {
+				t.Fatalf("backend operations = %#v, want %#v", got, []desktopfake.Operation{tt.want})
+			}
 
 			// Raw native error text is legacy information disclosure, not a
 			// permanent error contract.

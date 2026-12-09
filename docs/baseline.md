@@ -1,9 +1,10 @@
 # RBee baseline and preflight
 
-- **Status:** completed for P00
+- **Status:** completed baseline
 - **Date:** 8 December 2026
 - **Patch base:** `eb4908862c47da940349f4136a135f125cab96ca` (`develop`)
 - **Purpose:** record the source, toolchain, behaviour and downstream dependencies that the modernisation work starts from. This is evidence, not a design document.
+- **Scope:** this document describes the reviewed pre-refactor baseline. It is not a claim about the current working tree.
 
 ## 1. Working trees and revisions
 
@@ -12,7 +13,7 @@
 | RBee | `/home/pzaino/workspace/github/RBee` | `develop` | `eb4908862c47da940349f4136a135f125cab96ca` | clean (`## develop`) |
 | CROWler (read-only inventory) | `/home/pzaino/workspace/github/thecrowler` | `develop` | `fbd65a0f4f1c383184e45ba173e21290a9411e3f` | clean |
 
-The RBee revision matches the revision named in the implementation plan. The CROWler checkout is newer than the revision named in the plan (`34a0a161b65d6051aea1399c85976beecbe95b94`); findings F13-F17 below were rechecked against the newer checkout and are still present. No CROWler files were modified.
+The RBee revision matches the reviewed source revision. The CROWler checkout is newer than the reviewed downstream revision (`34a0a161b65d6051aea1399c85976beecbe95b94`); the downstream findings below were rechecked against the newer checkout and are still present. No CROWler files were modified.
 
 The RBee checkout contains no repository-local `AGENTS.md`, `CONTRIBUTING.md`, `TESTING.md`, `SECURITY.md` or `docs/` directory. The only repository guidance is the code, `README.md` and the workflow/script configuration listed below.
 
@@ -120,7 +121,7 @@ libXau.so.6
 
 The baseline has no unit tests. A green `go test` result is not evidence of functional correctness.
 
-`shellcheck` is not installed on the host, so the shell scripts could not be checked locally in P00. `autobuild.sh` was manually reviewed instead. This limitation is recorded rather than reported as a pass.
+`shellcheck` is not installed on the host, so the shell scripts could not be checked locally for this baseline. `autobuild.sh` was manually reviewed instead. This limitation is recorded rather than reported as a pass.
 
 ## 5. Verified legacy behaviour
 
@@ -190,25 +191,25 @@ The process started and served HTTP with `DISPLAY` unset. There is no readiness 
 
 ## 6. Finding verification
 
-| ID | Status | Current evidence |
+| Finding | Status | Current evidence |
 |---|---|---|
-| F01 | confirmed | `go.mod` uses module `gotests/RBee`, `go 1.24.11`, RobotGo 0.110.8, CROWler 0.9.4, `x/time` 0.12.0. |
-| F02 | confirmed | `cmd/rbee/rb.go:41-112`: default host is `localhost`, default SSL mode is `disable`, only a case-insensitive `enable` selects TLS, host and port are concatenated, and there is no signal handling. |
-| F03 | confirmed | `rb.go:92-101`: `strings.Split(rtLmt, ",")[1]` panics for `-ratelimit 10`; parse failures silently fall back to 10. |
-| F04 | confirmed | `rb.go:114-167`: no authentication, no body limit, no content-type check, package-global limiter, raw decoder/native errors returned to the client. |
-| F05 | confirmed | `rb.go:144-188`: handlers call `executeCommand` directly; there is no queue, lease or desktop ownership. |
-| F06 | confirmed | `rb.go:170-188`, `types.go:18-24`: five actions; `click` ignores `X`/`Y`; there is no scroll action; `int` fields cannot distinguish omitted from zero. |
-| F07 | confirmed | `rb.go:190-254`: jitter and optional circular movement, `MoveSmooth` return value ignored, sleeps ignore cancellation/deadlines, no screen-bounds or final-position check. |
-| F08 | confirmed | `rb.go:256-273`: 5% deliberate typo path indexes `str[typo]` by byte and can corrupt UTF-8; sleeps ignore cancellation. RobotGo `TypeStr` returns no error (`key.go:666`). |
-| F09 | confirmed | `rb.go:31,124`: The CROWler is imported only for `cmn.DebugMsg`. `go mod why` resolves through `github.com/pzaino/thecrowler/pkg/common`. |
-| F10 | confirmed | `rb.go:57-112`: no readiness probe and no `signal.NotifyContext`; startup and shutdown are `ListenAndServe`/`log.Fatal`. |
-| F11 | confirmed | The three `integration_tests/generic/*.sh` scripts POST anonymously to `http://localhost:3000/v1/rb` and assert nothing about native effects. |
-| F12 | confirmed | `.github/workflows/go.yml:38-59` runs Harden-Runner after build/test. `.pre-commit-config.yaml:20-33` pipes test/scanner output to the terminal and ends with `echo`, masking the tool exit status. |
-| F13 | confirmed | CROWler `pkg/browser/actions/executor.go:691-719` builds a synchronous `XMLHttpRequest` and runs it with `WebDriver.ExecuteScript` in the page context. |
-| F14 | confirmed | CROWler `executor.go:429-572` uses raw `element.Location()` coordinates, issues separate move/click/type requests, sends the scroll selector expression as `Value`, and falls back to Selenium on any HBS error (except cancellation). |
-| F15 | confirmed | CROWler `pkg/crawler/action_rules.go:33-36,133-137` hard-codes `http://localhost:3000/v1/rb`, `Enabled: true` and `SeleniumFallback: true`; `pkg/crawler/web.go:2279-2303,2988-2992,3067,3112` contains the browser XHR helper and RBee URL filtering. |
-| F16 | confirmed | CROWler `scripts/build-vdi.sh:694-698` and `docker-build.sh:168-175` run `git clone https://github.com/pzaino/RBee.git` with no tag, commit or verification. |
-| F17 | confirmed | CROWler `selenium-patches/browserAutomation.conf:3` runs `command=/opt/bin/rbee` without arguments; the 4.28.1 patch uses Go 1.24.11, downloads a tarball without a checksum comparison, and copies only `cmd/`, `pkg/`, `go.mod`, `go.sum` and `autobuild.sh`. |
+| Module and dependency baseline | confirmed | `go.mod` uses module `gotests/RBee`, `go 1.24.11`, RobotGo 0.110.8, CROWler 0.9.4, `x/time` 0.12.0. |
+| Transport and startup | confirmed | `cmd/rbee/rb.go:41-112`: default host is `localhost`, default SSL mode is `disable`, only a case-insensitive `enable` selects TLS, host and port are concatenated, and there is no signal handling. |
+| Rate-limit parsing | confirmed | `rb.go:92-101`: `strings.Split(rtLmt, ",")[1]` panics for `-ratelimit 10`; parse failures silently fall back to 10. |
+| HTTP admission | confirmed | `rb.go:114-167`: no authentication, no body limit, no content-type check, package-global limiter, raw decoder/native errors returned to the client. |
+| Native execution ownership | confirmed | `rb.go:144-188`: handlers call `executeCommand` directly; there is no queue, lease or desktop ownership. |
+| Action surface | confirmed | `rb.go:170-188`, `types.go:18-24`: five actions; `click` ignores `X`/`Y`; there is no scroll action; `int` fields cannot distinguish omitted from zero. |
+| Pointer movement | confirmed | `rb.go:190-254`: jitter and optional circular movement, `MoveSmooth` return value ignored, sleeps ignore cancellation/deadlines, no screen-bounds or final-position check. |
+| Typing | confirmed | `rb.go:256-273`: 5% deliberate typo path indexes `str[typo]` by byte and can corrupt UTF-8; sleeps ignore cancellation. RobotGo `TypeStr` returns no error (`key.go:666`). |
+| CROWler dependency | confirmed | `rb.go:31,124`: The CROWler is imported only for `cmn.DebugMsg`. `go mod why` resolves through `github.com/pzaino/thecrowler/pkg/common`. |
+| Lifecycle | confirmed | `rb.go:57-112`: no readiness probe and no `signal.NotifyContext`; startup and shutdown are `ListenAndServe`/`log.Fatal`. |
+| Legacy integration scripts | confirmed | The three `integration_tests/generic/*.sh` scripts POST anonymously to `http://localhost:3000/v1/rb` and assert nothing about native effects. |
+| CI ordering | confirmed | `.github/workflows/go.yml:38-59` runs Harden-Runner after build/test. `.pre-commit-config.yaml:20-33` pipes test/scanner output to the terminal and ends with `echo`, masking the tool exit status. |
+| Page-context XHR | confirmed | CROWler `pkg/browser/actions/executor.go:691-719` builds a synchronous `XMLHttpRequest` and runs it with `WebDriver.ExecuteScript` in the page context. |
+| Raw coordinates and fallback | confirmed | CROWler `executor.go:429-572` uses raw `element.Location()` coordinates, issues separate move/click/type requests, sends the scroll selector expression as `Value`, and falls back to Selenium on any HBS error (except cancellation). |
+| Hard-coded endpoint and fallback | confirmed | CROWler `pkg/crawler/action_rules.go:33-36,133-137` hard-codes `http://localhost:3000/v1/rb`, `Enabled: true` and `SeleniumFallback: true`; `pkg/crawler/web.go:2279-2303,2988-2992,3067,3112` contains the browser XHR helper and RBee URL filtering. |
+| Unpinned build inputs | confirmed | CROWler `scripts/build-vdi.sh:694-698` and `docker-build.sh:168-175` run `git clone https://github.com/pzaino/RBee.git` with no tag, commit or verification. |
+| VDI supervisor and toolchain | confirmed | CROWler `selenium-patches/browserAutomation.conf:3` runs `command=/opt/bin/rbee` without arguments; the 4.28.1 patch uses Go 1.24.11, downloads a tarball without a checksum comparison, and copies only `cmd/`, `pkg/`, `go.mod`, `go.sum` and `autobuild.sh`. |
 
 ## 7. Contract and interface inventory
 
@@ -291,17 +292,17 @@ Assets: control of the VDI keyboard and pointer, typed text, lease exclusivity, 
 | Network attacker → VDI port | Plaintext HTTP if published; no client identity. | Private management network, verified peer identity, no public port. |
 | Operator/supervisor → recovery | No readiness, lease or fault state to observe. | Fenced generation, cleanup confirmation, explicit fault and recovery. |
 
-The current controls (loopback default, security headers, a global rate limiter) do not satisfy the non-negotiable invariants in the implementation plan. They are recorded as baseline weaknesses, not accepted design.
+The current controls (loopback default, security headers, a global rate limiter) do not satisfy the security invariants for the refactor. They are recorded as baseline weaknesses, not accepted design.
 
 ## 10. Known baseline limitations
 
 - No unit, integration, fuzz or native desktop tests exist.
 - `go test -race ./...` passes only because there are no tests.
 - The legacy server starts without a display and has no readiness concept.
-- Native input paths were not exercised against a real display during P00; doing so would have touched the reviewer's desktop. Controlled X11 fixtures belong to P05/P10.
-- The Go 1.26.11 toolchain was fetched by the Go toolchain switcher; the repository itself did not pin a toolchain before P01.
-- `shellcheck`, `govulncheck`, `staticcheck` and `gosec` were not available or not run in P00. They are not reported as passing.
-- CROWler was inspected read-only at a newer revision than the plan's cited revision. Its working tree was not modified.
+- Native input paths were not exercised against a real display during this baseline; doing so would have touched the reviewer's desktop. Controlled X11 fixtures belong to the later native-desktop and CI work.
+- The Go 1.26.11 toolchain was fetched by the Go toolchain switcher; the repository itself did not pin a toolchain before the toolchain update.
+- `shellcheck`, `govulncheck`, `staticcheck` and `gosec` were not available or not run for this baseline. They are not reported as passing.
+- CROWler was inspected read-only at a newer revision than the reviewed downstream revision. Its working tree was not modified.
 
 ## 11. Reproduction notes
 
