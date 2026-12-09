@@ -23,8 +23,8 @@ import (
 	"strings"
 	"time"
 
-	"gotests/RBee/internal/desktop/native"
-	"gotests/RBee/internal/server"
+	"github.com/pzaino/RBee/internal/desktop/native"
+	"github.com/pzaino/RBee/internal/server"
 
 	"golang.org/x/time/rate"
 )

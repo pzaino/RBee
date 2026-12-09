@@ -25,8 +25,8 @@ import (
 	"strings"
 	"testing"
 
-	"gotests/RBee/internal/desktop"
-	desktopfake "gotests/RBee/internal/desktop/fake"
+	"github.com/pzaino/RBee/internal/desktop"
+	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 
 	"golang.org/x/time/rate"
 )

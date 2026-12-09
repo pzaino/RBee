@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"gotests/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/desktop"
 )
 
 func TestRecordsAllOperations(t *testing.T) {

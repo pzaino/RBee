@@ -19,7 +19,7 @@ package native
 import (
 	"fmt"
 
-	"gotests/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/desktop"
 )
 
 // New reports that this build target has no native desktop backend. It does not

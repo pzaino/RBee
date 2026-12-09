@@ -1,4 +1,4 @@
-module gotests/RBee
+module github.com/pzaino/RBee
 
 go 1.26.11
 

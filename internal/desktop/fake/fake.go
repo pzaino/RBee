@@ -19,7 +19,7 @@ import (
 	"context"
 	"sync"
 
-	"gotests/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/desktop"
 )
 
 // OperationName identifies a recorded backend operation.

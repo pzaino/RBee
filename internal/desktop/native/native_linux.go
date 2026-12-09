@@ -27,7 +27,7 @@ import (
 	"math/big"
 	"time"
 
-	"gotests/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/desktop"
 
 	"github.com/go-vgo/robotgo"
 )

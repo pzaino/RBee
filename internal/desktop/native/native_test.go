@@ -21,7 +21,7 @@ import (
 	"errors"
 	"testing"
 
-	"gotests/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/desktop"
 )
 
 func TestNewReturnsBackend(t *testing.T) {

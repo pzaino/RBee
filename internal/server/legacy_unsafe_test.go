@@ -23,8 +23,8 @@ import (
 	"slices"
 	"testing"
 
-	"gotests/RBee/internal/desktop"
-	desktopfake "gotests/RBee/internal/desktop/fake"
+	"github.com/pzaino/RBee/internal/desktop"
+	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 )
 
 func TestLegacyClickIgnoresCoordinates(t *testing.T) {

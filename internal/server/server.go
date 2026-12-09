@@ -24,7 +24,7 @@ import (
 	"log/slog"
 	"net/http"
 
-	"gotests/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/desktop"
 
 	"golang.org/x/time/rate"
 )
