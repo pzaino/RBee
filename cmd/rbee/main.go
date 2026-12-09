@@ -19,10 +19,10 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
-	"strconv"
-	"strings"
+	"os"
 	"time"
 
+	"github.com/pzaino/RBee/internal/config"
 	"github.com/pzaino/RBee/internal/desktop/native"
 	"github.com/pzaino/RBee/internal/server"
 
@@ -30,31 +30,25 @@ import (
 )
 
 func main() {
-	srvPort := flag.String("port", "3000", "port on where to listen for commands")
-	srvHost := flag.String("host", "localhost", "host on where to listen for commands")
-	sslMode := flag.String("sslmode", "disable", "enable or disable SSL")
-	crtFile := flag.String("certfile", "", "path to the SSL certificate file")
-	keyFile := flag.String("keyfile", "", "path to the SSL key file")
-	rateLmt := flag.String("ratelimit", "10,10", "rate limit in requests per second and burst limit")
-	flag.Parse()
-
-	host := *srvHost
-	port := *srvPort
-	fSSL := *sslMode
-	cert := *crtFile
-	key := *keyFile
-	rtLmt := *rateLmt
-
-	var rl, bl int
-	rl, err := strconv.Atoi(strings.Split(rtLmt, ",")[0])
-	if err != nil {
-		rl = 10
+	fs := flag.NewFlagSet("rbee", flag.ExitOnError)
+	cli := newCLIOptions(fs)
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		log.Fatalf("Failed to parse command line: %v", err)
 	}
-	bl, err = strconv.Atoi(strings.Split(rtLmt, ",")[1])
+
+	loadOptions, err := cli.loadOptions(fs)
 	if err != nil {
-		bl = 10
+		log.Fatalf("Invalid command line: %v", err)
 	}
-	limiter := rate.NewLimiter(rate.Limit(rl), bl)
+	cfg, err := config.Load(loadOptions)
+	if err != nil {
+		log.Fatalf("Invalid configuration: %v", err)
+	}
+	if err := startupPolicyError(cfg); err != nil {
+		log.Fatalf("Refusing to start: %v", err)
+	}
+
+	limiter := rate.NewLimiter(rate.Limit(cfg.RateLimit.PerClient), cfg.RateLimit.Burst)
 
 	backend, err := native.New()
 	if err != nil {
@@ -67,7 +61,7 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:    host + ":" + port,
+		Addr:    listenAddress(cfg.Server.Host, cfg.Server.Port),
 		Handler: api.Handler(),
 
 		// ReadHeaderTimeout is the amount of time allowed to read
@@ -102,10 +96,13 @@ func main() {
 		IdleTimeout: time.Duration(45) * time.Second,
 	}
 
-	// Start the server
-	log.Printf("Starting server on port %s", port)
-	if strings.ToLower(strings.TrimSpace(fSSL)) == "enable" {
-		log.Fatal(srv.ListenAndServeTLS(cert, key))
+	log.Printf("Starting server on %s", srv.Addr)
+	switch cfg.Security.Mode {
+	case "tls_token":
+		log.Fatal(srv.ListenAndServeTLS(cfg.Security.CertFile, cfg.Security.KeyFile))
+	case "local_token":
+		log.Fatal(srv.ListenAndServe())
+	default:
+		log.Fatalf("Unsupported security mode %q", cfg.Security.Mode)
 	}
-	log.Fatal(srv.ListenAndServe())
 }

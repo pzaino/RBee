@@ -1,8 +1,8 @@
 # RBee configuration
 
-RBee uses a strict typed JSON configuration. The loader is implemented in
-`internal/config`; the legacy flag-based entry point has not yet been migrated
-to it.
+RBee uses a strict typed JSON configuration. The service reads an optional JSON
+file, applies documented environment overrides and explicit command-line
+overrides, then validates the result.
 
 ## Precedence
 
@@ -16,6 +16,29 @@ values:
 
 The final result is validated as one configuration, including cross-field
 constraints.
+
+## Command-line overrides
+
+| Flag | Overrides | Notes |
+|---|---|---|
+| `-config PATH` | configuration file path | optional |
+| `-host HOST` | `server.host` | IPv6 hosts are supported |
+| `-port PORT` | `server.port` | integer, validated range `1..65535` |
+| `-sslmode MODE` | `security.mode` | `enable` maps to `tls_token`; `disable` maps to `local_token`; `tls_token`, `mtls` and `local_token` are accepted directly |
+| `-certfile PATH` | `security.cert_file` | TLS certificate path |
+| `-keyfile PATH` | `security.key_file` | TLS private key path |
+| `-ratelimit RATE,BURST` | `rate_limit.per_client`, `rate_limit.burst` | exactly two positive integers |
+
+Only flags explicitly supplied on the command line override lower-precedence
+values. Malformed ports, rates, durations and unknown `-sslmode` values are
+startup errors. Secrets and token material are never accepted as command-line
+values; use restricted credential files.
+
+In this revision, `server.allow_remote=true` is refused at startup and `mtls` is
+refused until client-certificate verification is implemented. Token
+authentication is not yet enforced; the service must remain loopback-only and
+must not be treated as a production security boundary. The validator accepts
+the wider settings for the later security work.
 
 ## File format
 
