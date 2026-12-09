@@ -137,6 +137,18 @@ have no safe defaults. A configuration that omits them fails validation.
 | `RBEE_LOGGING_LEVEL` | `logging.level` |
 | `RBEE_LOGGING_FORMAT` | `logging.format` |
 
+## Server lifecycle
+
+The configured read-header, read, write and idle timeouts and
+`server.max_header_bytes` are applied to the HTTP server. TLS certificate and
+key loading and listener binding are completed before the startup message is
+emitted.
+
+`SIGINT` and `SIGTERM` request a graceful shutdown bounded by
+`execution.shutdown_timeout`. A shutdown failure closes the listener and exits
+with an error. Body-size and concurrent-request limits remain separate
+admission work.
+
 ## Validation
 
 The loader rejects:

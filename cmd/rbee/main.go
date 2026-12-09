@@ -15,12 +15,13 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"log/slog"
-	"net/http"
+	"net"
 	"os"
-	"time"
+	"os/signal"
 
 	"github.com/pzaino/RBee/internal/config"
 	"github.com/pzaino/RBee/internal/desktop/native"
@@ -48,6 +49,9 @@ func main() {
 		log.Fatalf("Refusing to start: %v", err)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
+	defer stop()
+
 	limiter := rate.NewLimiter(rate.Limit(cfg.RateLimit.PerClient), cfg.RateLimit.Burst)
 
 	backend, err := native.New()
@@ -60,49 +64,20 @@ func main() {
 		log.Fatalf("Failed to initialise API: %v", err)
 	}
 
-	srv := &http.Server{
-		Addr:    listenAddress(cfg.Server.Host, cfg.Server.Port),
-		Handler: api.Handler(),
-
-		// ReadHeaderTimeout is the amount of time allowed to read
-		// request headers. The connection's read deadline is reset
-		// after reading the headers and the Handler can decide what
-		// is considered too slow for the body. If ReadHeaderTimeout
-		// is zero, the value of ReadTimeout is used. If both are
-		// zero, there is no timeout.
-		ReadHeaderTimeout: time.Duration(45) * time.Second,
-
-		// ReadTimeout is the maximum duration for reading the entire
-		// request, including the body. A zero or negative value means
-		// there will be no timeout.
-		//
-		// Because ReadTimeout does not let Handlers make per-request
-		// decisions on each request body's acceptable deadline or
-		// upload rate, most users will prefer to use
-		// ReadHeaderTimeout. It is valid to use them both.
-		ReadTimeout: time.Duration(60) * time.Second,
-
-		// WriteTimeout is the maximum duration before timing out
-		// writes of the response. It is reset whenever a new
-		// request's header is read. Like ReadTimeout, it does not
-		// let Handlers make decisions on a per-request basis.
-		// A zero or negative value means there will be no timeout.
-		WriteTimeout: time.Duration(45) * time.Second,
-
-		// IdleTimeout is the maximum amount of time to wait for the
-		// next request when keep-alive are enabled. If IdleTimeout
-		// is zero, the value of ReadTimeout is used. If both are
-		// zero, there is no timeout.
-		IdleTimeout: time.Duration(45) * time.Second,
+	tlsConfig, err := loadTLSConfig(cfg.Security)
+	if err != nil {
+		log.Fatalf("Failed to configure TLS: %v", err)
 	}
 
-	log.Printf("Starting server on %s", srv.Addr)
-	switch cfg.Security.Mode {
-	case "tls_token":
-		log.Fatal(srv.ListenAndServeTLS(cfg.Security.CertFile, cfg.Security.KeyFile))
-	case "local_token":
-		log.Fatal(srv.ListenAndServe())
-	default:
-		log.Fatalf("Unsupported security mode %q", cfg.Security.Mode)
+	listener, err := net.Listen("tcp", listenAddress(cfg.Server.Host, cfg.Server.Port))
+	if err != nil {
+		log.Fatalf("Failed to listen on %s: %v", listenAddress(cfg.Server.Host, cfg.Server.Port), err)
+	}
+
+	srv := newHTTPServer(cfg, api.Handler())
+	log.Printf("Starting server on %s", listener.Addr())
+
+	if err := serve(ctx, srv, listener, tlsConfig, cfg.Execution.ShutdownTimeout.Std()); err != nil {
+		log.Fatalf("Server error: %v", err)
 	}
 }
