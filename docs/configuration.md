@@ -1,0 +1,147 @@
+# RBee configuration
+
+RBee uses a strict typed JSON configuration. The loader is implemented in
+`internal/config`; the legacy flag-based entry point has not yet been migrated
+to it.
+
+## Precedence
+
+Configuration is applied in this order, with later layers replacing earlier
+values:
+
+1. built-in defaults;
+2. the JSON configuration file;
+3. documented environment overrides;
+4. explicitly provided command-line overrides.
+
+The final result is validated as one configuration, including cross-field
+constraints.
+
+## File format
+
+The configuration file is a single JSON object.
+
+- Unknown fields are rejected at every nesting level.
+- A second JSON document or trailing data is rejected.
+- Empty files are rejected.
+- Files larger than 1 MiB are rejected.
+- Durations are strings understood by Go's `time.ParseDuration`, for example
+  `"5s"`, `"30s"`, `"5m"` or `"1h30m"`. Numeric durations are rejected.
+- Token values, private keys and other secrets are not configuration fields.
+  Credential material is referenced by file path.
+
+`configs/rbee.example.json` contains a complete example.
+
+## Defaults
+
+| Setting | Default |
+|---|---|
+| `server.host` | `127.0.0.1` |
+| `server.port` | `3000` |
+| `server.allow_remote` | `false` |
+| `server.read_header_timeout` | `5s` |
+| `server.read_timeout` | `10s` |
+| `server.write_timeout` | `45s` |
+| `server.idle_timeout` | `30s` |
+| `server.max_header_bytes` | `16384` |
+| `server.max_body_bytes` | `65536` |
+| `server.max_concurrent_requests` | `64` |
+| `security.mode` | `tls_token` |
+| `security.cert_file`, `key_file`, `ca_file`, `credentials_file` | empty |
+| `desktop.id` | empty |
+| `execution.queue_capacity` | `16` |
+| `execution.command_timeout` | `10s` |
+| `execution.max_command_timeout` | `30s` |
+| `execution.max_text_bytes` | `8192` |
+| `execution.max_batch_commands` | `32` |
+| `execution.lease_duration` | `60s` |
+| `execution.outcome_retention` | `5m` |
+| `execution.outcome_capacity` | `4096` |
+| `execution.max_scroll_magnitude` | `10` |
+| `execution.shutdown_timeout` | `30s` |
+| `execution.cleanup_timeout` | `5s` |
+| `rate_limit.per_client` | `10` |
+| `rate_limit.burst` | `10` |
+| `rate_limit.global_per_second` | `100` |
+| `rate_limit.global_burst` | `100` |
+| `rate_limit.pre_auth_per_second` | `20` |
+| `rate_limit.pre_auth_burst` | `20` |
+| `api.enable_v1` | `false` |
+| `logging.level` | `info` |
+| `logging.format` | `json` |
+
+`desktop.id` and the credential paths required by the selected security mode
+have no safe defaults. A configuration that omits them fails validation.
+
+## Environment overrides
+
+| Environment variable | Field |
+|---|---|
+| `RBEE_SERVER_HOST` | `server.host` |
+| `RBEE_SERVER_PORT` | `server.port` |
+| `RBEE_SERVER_ALLOW_REMOTE` | `server.allow_remote` |
+| `RBEE_SERVER_READ_HEADER_TIMEOUT` | `server.read_header_timeout` |
+| `RBEE_SERVER_READ_TIMEOUT` | `server.read_timeout` |
+| `RBEE_SERVER_WRITE_TIMEOUT` | `server.write_timeout` |
+| `RBEE_SERVER_IDLE_TIMEOUT` | `server.idle_timeout` |
+| `RBEE_SERVER_MAX_HEADER_BYTES` | `server.max_header_bytes` |
+| `RBEE_SERVER_MAX_BODY_BYTES` | `server.max_body_bytes` |
+| `RBEE_SERVER_MAX_CONCURRENT_REQUESTS` | `server.max_concurrent_requests` |
+| `RBEE_SECURITY_MODE` | `security.mode` |
+| `RBEE_SECURITY_CERT_FILE` | `security.cert_file` |
+| `RBEE_SECURITY_KEY_FILE` | `security.key_file` |
+| `RBEE_SECURITY_CA_FILE` | `security.ca_file` |
+| `RBEE_SECURITY_CREDENTIALS_FILE` | `security.credentials_file` |
+| `RBEE_DESKTOP_ID` | `desktop.id` |
+| `RBEE_EXECUTION_QUEUE_CAPACITY` | `execution.queue_capacity` |
+| `RBEE_EXECUTION_COMMAND_TIMEOUT` | `execution.command_timeout` |
+| `RBEE_EXECUTION_MAX_COMMAND_TIMEOUT` | `execution.max_command_timeout` |
+| `RBEE_EXECUTION_MAX_TEXT_BYTES` | `execution.max_text_bytes` |
+| `RBEE_EXECUTION_MAX_BATCH_COMMANDS` | `execution.max_batch_commands` |
+| `RBEE_EXECUTION_LEASE_DURATION` | `execution.lease_duration` |
+| `RBEE_EXECUTION_OUTCOME_RETENTION` | `execution.outcome_retention` |
+| `RBEE_EXECUTION_OUTCOME_CAPACITY` | `execution.outcome_capacity` |
+| `RBEE_EXECUTION_MAX_SCROLL_MAGNITUDE` | `execution.max_scroll_magnitude` |
+| `RBEE_EXECUTION_SHUTDOWN_TIMEOUT` | `execution.shutdown_timeout` |
+| `RBEE_EXECUTION_CLEANUP_TIMEOUT` | `execution.cleanup_timeout` |
+| `RBEE_RATE_LIMIT_PER_CLIENT` | `rate_limit.per_client` |
+| `RBEE_RATE_LIMIT_BURST` | `rate_limit.burst` |
+| `RBEE_RATE_LIMIT_GLOBAL_PER_SECOND` | `rate_limit.global_per_second` |
+| `RBEE_RATE_LIMIT_GLOBAL_BURST` | `rate_limit.global_burst` |
+| `RBEE_RATE_LIMIT_PRE_AUTH_PER_SECOND` | `rate_limit.pre_auth_per_second` |
+| `RBEE_RATE_LIMIT_PRE_AUTH_BURST` | `rate_limit.pre_auth_burst` |
+| `RBEE_API_ENABLE_V1` | `api.enable_v1` |
+| `RBEE_LOGGING_LEVEL` | `logging.level` |
+| `RBEE_LOGGING_FORMAT` | `logging.format` |
+
+## Validation
+
+The loader rejects:
+
+- a missing or blank `server.host`;
+- ports outside `1..65535`;
+- non-positive timeouts;
+- header limits outside `1..1MiB`;
+- body limits outside `1..16MiB`;
+- concurrent-request limits outside `1..1024`;
+- queue capacities outside `1..1024`;
+- text limits outside `1..1MiB`;
+- batch limits outside `1..1024`;
+- outcome capacities outside `1..1MiB`;
+- scroll magnitudes outside `1..10000`;
+- rate values outside `1..1000000`;
+- unsupported security, logging-level or logging-format values;
+- missing credential paths required by the selected security mode;
+- a missing `desktop.id`;
+- `execution.max_command_timeout` smaller than `execution.command_timeout`;
+- `server.write_timeout` not greater than `execution.max_command_timeout`;
+- `execution.lease_duration` not greater than `execution.max_command_timeout`;
+- `execution.shutdown_timeout` not greater than `execution.cleanup_timeout`;
+- a non-loopback bind without `server.allow_remote`;
+- `local_token` combined with `server.allow_remote` or a non-loopback bind.
+
+`security.mode` accepts `tls_token`, `mtls` or `local_token`.
+
+- `tls_token` requires `cert_file`, `key_file` and `credentials_file`.
+- `mtls` requires `cert_file`, `key_file` and `ca_file`.
+- `local_token` requires `credentials_file` and is loopback-only.
