@@ -21,6 +21,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/time/rate"
 )
 
 type mouseMoveCall struct {
@@ -61,14 +63,111 @@ func (f *fakeInputBackend) called() bool {
 	return len(f.moves) > 0 || len(f.clicks) > 0 || len(f.typed) > 0 || len(f.keyTaps) > 0
 }
 
-func serveV1(t *testing.T, backend inputBackend, method, body string) *httptest.ResponseRecorder {
+func newTestAPIServer(t *testing.T, backend inputBackend, limiter *rate.Limiter) *apiServer {
+	t.Helper()
+
+	api, err := newAPIServer(backend, limiter)
+	if err != nil {
+		t.Fatalf("newAPIServer: %v", err)
+	}
+	return api
+}
+
+func permissiveLimiter() *rate.Limiter {
+	return rate.NewLimiter(rate.Limit(1000), 1000)
+}
+
+func serveServer(t *testing.T, api *apiServer, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
 	req := httptest.NewRequest(method, "/v1/rb", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	SecurityHeadersMiddleware(commandHandler(backend)).ServeHTTP(rr, req)
+	api.routes().ServeHTTP(rr, req)
 	return rr
+}
+
+func serveV1(t *testing.T, backend inputBackend, method, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return serveServer(t, newTestAPIServer(t, backend, permissiveLimiter()), method, body)
+}
+
+func TestNewAPIServerRejectsNilDependencies(t *testing.T) {
+	if _, err := newAPIServer(nil, permissiveLimiter()); err == nil {
+		t.Fatal("newAPIServer accepted a nil backend")
+	}
+	if _, err := newAPIServer(&fakeInputBackend{}, nil); err == nil {
+		t.Fatal("newAPIServer accepted a nil rate limiter")
+	}
+}
+
+func TestAPIServerUsesDedicatedMux(t *testing.T) {
+	api := newTestAPIServer(t, &fakeInputBackend{}, permissiveLimiter())
+	if api.routes() == http.DefaultServeMux {
+		t.Fatal("API server reused http.DefaultServeMux")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/rb", nil)
+	if _, pattern := http.DefaultServeMux.Handler(req); pattern != "" {
+		t.Fatalf("http.DefaultServeMux unexpectedly handles /v1/rb via %q", pattern)
+	}
+
+	rr := httptest.NewRecorder()
+	api.routes().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/not-rbee", nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown path status = %d, want %d", rr.Code, http.StatusNotFound)
+	}
+}
+
+func TestAPIServerRateLimiterIsPerInstance(t *testing.T) {
+	blockedBackend := &fakeInputBackend{}
+	blocked := newTestAPIServer(t, blockedBackend, rate.NewLimiter(rate.Limit(0), 0))
+
+	rr := serveServer(t, blocked, http.MethodPost, `{"action":"click"}`)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("blocked limiter status = %d, want %d", rr.Code, http.StatusTooManyRequests)
+	}
+	if blockedBackend.called() {
+		t.Fatal("native backend was called after a rate-limit rejection")
+	}
+
+	allowedBackend := &fakeInputBackend{}
+	allowed := newTestAPIServer(t, allowedBackend, permissiveLimiter())
+
+	rr = serveServer(t, allowed, http.MethodPost, `{"action":"click"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("allowed limiter status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if !slices.Equal(allowedBackend.clicks, []string{"left"}) {
+		t.Fatalf("clicks = %#v, want one left click", allowedBackend.clicks)
+	}
+}
+
+func TestAPIServerDispatchesToInjectedBackends(t *testing.T) {
+	firstBackend := &fakeInputBackend{}
+	secondBackend := &fakeInputBackend{}
+	firstAPI := newTestAPIServer(t, firstBackend, permissiveLimiter())
+	secondAPI := newTestAPIServer(t, secondBackend, permissiveLimiter())
+
+	if rr := serveServer(t, firstAPI, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusOK {
+		t.Fatalf("first server status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if rr := serveServer(t, secondAPI, http.MethodPost, `{"action":"moveMouse","x":7,"y":9}`); rr.Code != http.StatusOK {
+		t.Fatalf("second server status = %d, want %d", rr.Code, http.StatusOK)
+	}
+
+	if !slices.Equal(firstBackend.clicks, []string{"left"}) {
+		t.Fatalf("first backend clicks = %#v", firstBackend.clicks)
+	}
+	if len(firstBackend.moves) != 0 {
+		t.Fatalf("first backend moves = %#v, want none", firstBackend.moves)
+	}
+	if !slices.Equal(secondBackend.moves, []mouseMoveCall{{x: 7, y: 9}}) {
+		t.Fatalf("second backend moves = %#v", secondBackend.moves)
+	}
+	if len(secondBackend.clicks) != 0 {
+		t.Fatalf("second backend clicks = %#v, want none", secondBackend.clicks)
+	}
 }
 
 func TestV1CommandHandlerRecognisedActions(t *testing.T) {

@@ -18,14 +18,11 @@ package main
 import (
 	"crypto/rand"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"log"
 	"math"
 	"math/big"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	cmn "github.com/pzaino/thecrowler/pkg/common"
@@ -34,93 +31,34 @@ import (
 	"github.com/go-vgo/robotgo"
 )
 
-var (
+type apiServer struct {
+	backend inputBackend
 	limiter *rate.Limiter
-)
-
-func main() {
-	srvPort := flag.String("port", "3000", "port on where to listen for commands")
-	srvHost := flag.String("host", "localhost", "host on where to listen for commands")
-	sslMode := flag.String("sslmode", "disable", "enable or disable SSL")
-	crtFile := flag.String("certfile", "", "path to the SSL certificate file")
-	keyFile := flag.String("keyfile", "", "path to the SSL key file")
-	rateLmt := flag.String("ratelimit", "10,10", "rate limit in requests per second and burst limit")
-	flag.Parse()
-
-	host := *srvHost
-	port := *srvPort
-	fSSL := *sslMode
-	cert := *crtFile
-	key := *keyFile
-	rtLmt := *rateLmt
-
-	srv := &http.Server{
-		Addr: host + ":" + port,
-
-		// ReadHeaderTimeout is the amount of time allowed to read
-		// request headers. The connection's read deadline is reset
-		// after reading the headers and the Handler can decide what
-		// is considered too slow for the body. If ReadHeaderTimeout
-		// is zero, the value of ReadTimeout is used. If both are
-		// zero, there is no timeout.
-		ReadHeaderTimeout: time.Duration(45) * time.Second,
-
-		// ReadTimeout is the maximum duration for reading the entire
-		// request, including the body. A zero or negative value means
-		// there will be no timeout.
-		//
-		// Because ReadTimeout does not let Handlers make per-request
-		// decisions on each request body's acceptable deadline or
-		// upload rate, most users will prefer to use
-		// ReadHeaderTimeout. It is valid to use them both.
-		ReadTimeout: time.Duration(60) * time.Second,
-
-		// WriteTimeout is the maximum duration before timing out
-		// writes of the response. It is reset whenever a new
-		// request's header is read. Like ReadTimeout, it does not
-		// let Handlers make decisions on a per-request basis.
-		// A zero or negative value means there will be no timeout.
-		WriteTimeout: time.Duration(45) * time.Second,
-
-		// IdleTimeout is the maximum amount of time to wait for the
-		// next request when keep-alive are enabled. If IdleTimeout
-		// is zero, the value of ReadTimeout is used. If both are
-		// zero, there is no timeout.
-		IdleTimeout: time.Duration(45) * time.Second,
-	}
-
-	var rl, bl int
-	rl, err := strconv.Atoi(strings.Split(rtLmt, ",")[0])
-	if err != nil {
-		rl = 10
-	}
-	bl, err = strconv.Atoi(strings.Split(rtLmt, ",")[1])
-	if err != nil {
-		bl = 10
-	}
-	limiter = rate.NewLimiter(rate.Limit(rl), bl)
-
-	// Add a handler for the command endpoint
-	initAPIv1(robotGoInputBackend{})
-
-	// Start the server
-	log.Printf("Starting server on port %s", port)
-	if strings.ToLower(strings.TrimSpace(fSSL)) == "enable" {
-		log.Fatal(srv.ListenAndServeTLS(cert, key))
-	}
-	log.Fatal(srv.ListenAndServe())
+	mux     *http.ServeMux
 }
 
-func initAPIv1(backend inputBackend) {
-	cmdHandlerWithMiddlewares := SecurityHeadersMiddleware(RateLimitMiddleware(commandHandler(backend)))
+func newAPIServer(backend inputBackend, limiter *rate.Limiter) (*apiServer, error) {
+	if backend == nil {
+		return nil, fmt.Errorf("nil input backend")
+	}
+	if limiter == nil {
+		return nil, fmt.Errorf("nil rate limiter")
+	}
 
-	http.Handle("/v1/rb", cmdHandlerWithMiddlewares)
+	s := &apiServer{backend: backend, limiter: limiter}
+	s.mux = http.NewServeMux()
+	s.mux.Handle("/v1/rb", SecurityHeadersMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler))))
+	return s, nil
 }
 
-// RateLimitMiddleware is a middleware for rate limiting
-func RateLimitMiddleware(next http.Handler) http.Handler {
+func (s *apiServer) routes() *http.ServeMux {
+	return s.mux
+}
+
+// rateLimitMiddleware is a middleware for rate limiting
+func (s *apiServer) rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !limiter.Allow() {
+		if !s.limiter.Allow() {
 			cmn.DebugMsg(cmn.DbgLvlDebug, "Rate limit exceeded")
 			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 			return
@@ -141,31 +79,29 @@ func SecurityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func commandHandler(backend inputBackend) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" {
-			http.Error(w, "Only POST method is accepted", http.StatusMethodNotAllowed)
-			return
-		}
+func (s *apiServer) commandHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Only POST method is accepted", http.StatusMethodNotAllowed)
+		return
+	}
 
-		var cmd Command
-		err := json.NewDecoder(r.Body).Decode(&cmd)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
+	var cmd Command
+	err := json.NewDecoder(r.Body).Decode(&cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
-		err = executeCommand(cmd, backend)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
+	err = executeCommand(cmd, s.backend)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
-		w.WriteHeader(http.StatusOK)
-		_, err = w.Write([]byte("Command executed"))
-		if err != nil {
-			log.Println("Error writing response:", err)
-		}
+	w.WriteHeader(http.StatusOK)
+	_, err = w.Write([]byte("Command executed"))
+	if err != nil {
+		log.Println("Error writing response:", err)
 	}
 }
 
