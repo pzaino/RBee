@@ -1,0 +1,132 @@
+// Copyright 2023 Paolo Fabio Zaino
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package server implements the legacy v1 HTTP surface. It depends on the
+// desktop interface, not on a native backend, so it can be tested without CGO
+// or a graphical display.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+
+	"gotests/RBee/internal/desktop"
+
+	cmn "github.com/pzaino/thecrowler/pkg/common"
+	"golang.org/x/time/rate"
+)
+
+type command struct {
+	Action string `json:"action"`
+	Value  string `json:"value"`
+	X      int    `json:"x"`
+	Y      int    `json:"y"`
+}
+
+// Server owns the legacy HTTP routes, the injected desktop backend and the
+// per-instance request limiter.
+type Server struct {
+	backend desktop.Backend
+	limiter *rate.Limiter
+	mux     *http.ServeMux
+}
+
+// New validates the injected dependencies and builds one dedicated mux.
+func New(backend desktop.Backend, limiter *rate.Limiter) (*Server, error) {
+	if backend == nil {
+		return nil, fmt.Errorf("nil desktop backend")
+	}
+	if limiter == nil {
+		return nil, fmt.Errorf("nil rate limiter")
+	}
+
+	s := &Server{backend: backend, limiter: limiter}
+	s.mux = http.NewServeMux()
+	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler))))
+	return s, nil
+}
+
+// Handler returns the server's dedicated mux.
+func (s *Server) Handler() *http.ServeMux {
+	return s.mux
+}
+
+// rateLimitMiddleware is a middleware for rate limiting.
+func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.limiter.Allow() {
+			cmn.DebugMsg(cmn.DbgLvlDebug, "Rate limit exceeded")
+			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// securityHeadersMiddleware adds security-related headers to responses.
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Only POST method is accepted", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var cmd command
+	err := json.NewDecoder(r.Body).Decode(&cmd)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	err = executeCommand(r.Context(), cmd, s.backend)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+	_, err = w.Write([]byte("Command executed"))
+	if err != nil {
+		log.Println("Error writing response:", err)
+	}
+}
+
+func executeCommand(ctx context.Context, cmd command, backend desktop.Backend) error {
+	switch cmd.Action {
+	case "moveMouse":
+		return backend.Move(ctx, desktop.Point{X: cmd.X, Y: cmd.Y})
+	case "click":
+		return backend.Click(ctx, desktop.ButtonLeft)
+	case "right_click":
+		return backend.Click(ctx, desktop.ButtonRight)
+	case "type":
+		return backend.Type(ctx, cmd.Value)
+	case "keyTap":
+		return backend.KeyTap(ctx, cmd.Value)
+	default:
+		return fmt.Errorf("unknown action: %s", cmd.Action)
+	}
+}

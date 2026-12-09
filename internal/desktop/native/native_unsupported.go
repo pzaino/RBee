@@ -12,13 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// This command is a simple automation server that listens for commands to move the mouse and click or perform keyboard actions.
-package main
+//go:build !linux || !cgo
 
-// Command represents a command to be executed by the rb
-type Command struct {
-	Action string `json:"action"`
-	Value  string `json:"value"`
-	X      int    `json:"x"`
-	Y      int    `json:"y"`
+package native
+
+import (
+	"fmt"
+
+	"gotests/RBee/internal/desktop"
+)
+
+// New reports that this build target has no native desktop backend. It does not
+// return a no-op backend that could simulate successful input.
+func New() (desktop.Backend, error) {
+	return nil, fmt.Errorf("native desktop backend requires Linux X11 with cgo")
 }

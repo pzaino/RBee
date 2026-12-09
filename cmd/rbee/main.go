@@ -22,6 +22,9 @@ import (
 	"strings"
 	"time"
 
+	"gotests/RBee/internal/desktop/native"
+	"gotests/RBee/internal/server"
+
 	"golang.org/x/time/rate"
 )
 
@@ -52,14 +55,19 @@ func main() {
 	}
 	limiter := rate.NewLimiter(rate.Limit(rl), bl)
 
-	api, err := newAPIServer(robotGoBackend{}, limiter)
+	backend, err := native.New()
+	if err != nil {
+		log.Fatalf("Failed to initialise desktop backend: %v", err)
+	}
+
+	api, err := server.New(backend, limiter)
 	if err != nil {
 		log.Fatalf("Failed to initialise API: %v", err)
 	}
 
 	srv := &http.Server{
 		Addr:    host + ":" + port,
-		Handler: api.routes(),
+		Handler: api.Handler(),
 
 		// ReadHeaderTimeout is the amount of time allowed to read
 		// request headers. The connection's read deadline is reset

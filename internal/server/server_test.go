@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package server
 
 import (
 	"errors"
@@ -28,48 +28,48 @@ import (
 	"golang.org/x/time/rate"
 )
 
-func newTestAPIServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter) *apiServer {
+func newTestServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter) *Server {
 	t.Helper()
 
-	api, err := newAPIServer(backend, limiter)
+	s, err := New(backend, limiter)
 	if err != nil {
-		t.Fatalf("newAPIServer: %v", err)
+		t.Fatalf("New: %v", err)
 	}
-	return api
+	return s
 }
 
 func permissiveLimiter() *rate.Limiter {
 	return rate.NewLimiter(rate.Limit(1000), 1000)
 }
 
-func serveServer(t *testing.T, api *apiServer, method, body string) *httptest.ResponseRecorder {
+func serveServer(t *testing.T, s *Server, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
 	req := httptest.NewRequest(method, "/v1/rb", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
-	api.routes().ServeHTTP(rr, req)
+	s.Handler().ServeHTTP(rr, req)
 	return rr
 }
 
-func serveV1(t *testing.T, backend desktop.Backend, method, body string) *httptest.ResponseRecorder {
+func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	return serveServer(t, newTestAPIServer(t, backend, permissiveLimiter()), method, body)
+	return serveServer(t, newTestServer(t, backend, permissiveLimiter()), method, body)
 }
 
-func TestNewAPIServerRejectsNilDependencies(t *testing.T) {
-	if _, err := newAPIServer(nil, permissiveLimiter()); err == nil {
-		t.Fatal("newAPIServer accepted a nil desktop backend")
+func TestNewRejectsNilDependencies(t *testing.T) {
+	if _, err := New(nil, permissiveLimiter()); err == nil {
+		t.Fatal("New accepted a nil desktop backend")
 	}
-	if _, err := newAPIServer(desktopfake.New(), nil); err == nil {
-		t.Fatal("newAPIServer accepted a nil rate limiter")
+	if _, err := New(desktopfake.New(), nil); err == nil {
+		t.Fatal("New accepted a nil rate limiter")
 	}
 }
 
-func TestAPIServerUsesDedicatedMux(t *testing.T) {
-	api := newTestAPIServer(t, desktopfake.New(), permissiveLimiter())
-	if api.routes() == http.DefaultServeMux {
-		t.Fatal("API server reused http.DefaultServeMux")
+func TestServerUsesDedicatedMux(t *testing.T) {
+	s := newTestServer(t, desktopfake.New(), permissiveLimiter())
+	if s.Handler() == http.DefaultServeMux {
+		t.Fatal("server reused http.DefaultServeMux")
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", nil)
@@ -78,15 +78,15 @@ func TestAPIServerUsesDedicatedMux(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	api.routes().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/not-rbee", nil))
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/not-rbee", nil))
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("unknown path status = %d, want %d", rr.Code, http.StatusNotFound)
 	}
 }
 
-func TestAPIServerRateLimiterIsPerInstance(t *testing.T) {
+func TestServerRateLimiterIsPerInstance(t *testing.T) {
 	blockedBackend := desktopfake.New()
-	blocked := newTestAPIServer(t, blockedBackend, rate.NewLimiter(rate.Limit(0), 0))
+	blocked := newTestServer(t, blockedBackend, rate.NewLimiter(rate.Limit(0), 0))
 
 	rr := serveServer(t, blocked, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusTooManyRequests {
@@ -97,7 +97,7 @@ func TestAPIServerRateLimiterIsPerInstance(t *testing.T) {
 	}
 
 	allowedBackend := desktopfake.New()
-	allowed := newTestAPIServer(t, allowedBackend, permissiveLimiter())
+	allowed := newTestServer(t, allowedBackend, permissiveLimiter())
 
 	rr = serveServer(t, allowed, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusOK {
@@ -109,16 +109,16 @@ func TestAPIServerRateLimiterIsPerInstance(t *testing.T) {
 	}
 }
 
-func TestAPIServerDispatchesToInjectedBackends(t *testing.T) {
+func TestServerDispatchesToInjectedBackends(t *testing.T) {
 	firstBackend := desktopfake.New()
 	secondBackend := desktopfake.New()
-	firstAPI := newTestAPIServer(t, firstBackend, permissiveLimiter())
-	secondAPI := newTestAPIServer(t, secondBackend, permissiveLimiter())
+	firstServer := newTestServer(t, firstBackend, permissiveLimiter())
+	secondServer := newTestServer(t, secondBackend, permissiveLimiter())
 
-	if rr := serveServer(t, firstAPI, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusOK {
+	if rr := serveServer(t, firstServer, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusOK {
 		t.Fatalf("first server status = %d, want %d", rr.Code, http.StatusOK)
 	}
-	if rr := serveServer(t, secondAPI, http.MethodPost, `{"action":"moveMouse","x":7,"y":9}`); rr.Code != http.StatusOK {
+	if rr := serveServer(t, secondServer, http.MethodPost, `{"action":"moveMouse","x":7,"y":9}`); rr.Code != http.StatusOK {
 		t.Fatalf("second server status = %d, want %d", rr.Code, http.StatusOK)
 	}
 
@@ -135,7 +135,7 @@ func TestAPIServerDispatchesToInjectedBackends(t *testing.T) {
 	}
 }
 
-func TestV1CommandHandlerRecognisedActions(t *testing.T) {
+func TestLegacyCommandHandlerRecognisedActions(t *testing.T) {
 	tests := []struct {
 		name string
 		body string
@@ -202,7 +202,7 @@ func TestV1CommandHandlerRecognisedActions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := desktopfake.New()
-			rr := serveV1(t, backend, http.MethodPost, tt.body)
+			rr := serveLegacy(t, backend, http.MethodPost, tt.body)
 
 			if rr.Code != http.StatusOK {
 				t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
@@ -217,8 +217,8 @@ func TestV1CommandHandlerRecognisedActions(t *testing.T) {
 	}
 }
 
-func TestV1CommandHandlerSetsSecurityHeaders(t *testing.T) {
-	rr := serveV1(t, desktopfake.New(), http.MethodPost, `{"action":"click"}`)
+func TestLegacyCommandHandlerSetsSecurityHeaders(t *testing.T) {
+	rr := serveLegacy(t, desktopfake.New(), http.MethodPost, `{"action":"click"}`)
 
 	want := map[string]string{
 		"X-Content-Type-Options":  "nosniff",
@@ -232,9 +232,9 @@ func TestV1CommandHandlerSetsSecurityHeaders(t *testing.T) {
 	}
 }
 
-func TestV1CommandHandlerRejectsNonPost(t *testing.T) {
+func TestLegacyCommandHandlerRejectsNonPost(t *testing.T) {
 	backend := desktopfake.New()
-	rr := serveV1(t, backend, http.MethodGet, "")
+	rr := serveLegacy(t, backend, http.MethodGet, "")
 
 	if rr.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusMethodNotAllowed)
@@ -247,9 +247,9 @@ func TestV1CommandHandlerRejectsNonPost(t *testing.T) {
 	}
 }
 
-func TestV1CommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T) {
+func TestLegacyCommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T) {
 	backend := desktopfake.New()
-	rr := serveV1(t, backend, http.MethodPost, `{"action":`)
+	rr := serveLegacy(t, backend, http.MethodPost, `{"action":`)
 
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
@@ -265,9 +265,9 @@ func TestV1CommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T) {
 	t.Logf("legacy decoder response: %q", rr.Body.String())
 }
 
-func TestV1CommandHandlerRejectsUnknownActionWithoutNativeCall(t *testing.T) {
+func TestLegacyCommandHandlerRejectsUnknownActionWithoutNativeCall(t *testing.T) {
 	backend := desktopfake.New()
-	rr := serveV1(t, backend, http.MethodPost, `{"action":"not_an_action"}`)
+	rr := serveLegacy(t, backend, http.MethodPost, `{"action":"not_an_action"}`)
 
 	if rr.Code == http.StatusOK {
 		t.Fatal("unknown action unexpectedly succeeded")
@@ -281,7 +281,7 @@ func TestV1CommandHandlerRejectsUnknownActionWithoutNativeCall(t *testing.T) {
 	t.Logf("legacy unknown-action response: status=%d body=%q", rr.Code, rr.Body.String())
 }
 
-func TestV1CommandHandlerPropagatesBackendErrors(t *testing.T) {
+func TestLegacyCommandHandlerPropagatesBackendErrors(t *testing.T) {
 	tests := []struct {
 		name string
 		body string
@@ -321,7 +321,7 @@ func TestV1CommandHandlerPropagatesBackendErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := desktopfake.New()
 			backend.FailNext(tt.op, errors.New("injected operation failure"))
-			rr := serveV1(t, backend, http.MethodPost, tt.body)
+			rr := serveLegacy(t, backend, http.MethodPost, tt.body)
 
 			if rr.Code != http.StatusInternalServerError {
 				t.Fatalf("status = %d, want %d", rr.Code, http.StatusInternalServerError)

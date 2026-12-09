@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+//go:build linux && cgo
+
+package native
 
 import (
 	"context"
@@ -22,8 +24,18 @@ import (
 	"gotests/RBee/internal/desktop"
 )
 
-func TestRobotGoBackendRejectsUnsupportedOperations(t *testing.T) {
-	backend := robotGoBackend{}
+func TestNewReturnsBackend(t *testing.T) {
+	backend, err := New()
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if backend == nil {
+		t.Fatal("New() returned a nil backend")
+	}
+}
+
+func TestUnsupportedOperations(t *testing.T) {
+	backend := Backend{}
 	ctx := context.Background()
 
 	if _, err := backend.Info(ctx); !errors.Is(err, desktop.ErrUnsupported) {
@@ -37,15 +49,15 @@ func TestRobotGoBackendRejectsUnsupportedOperations(t *testing.T) {
 	}
 }
 
-func TestRobotGoBackendRejectsUnknownButton(t *testing.T) {
-	backend := robotGoBackend{}
+func TestRejectsUnknownButton(t *testing.T) {
+	backend := Backend{}
 	if err := backend.Click(context.Background(), desktop.Button("middle")); err == nil {
 		t.Fatal("Click() accepted an unsupported button")
 	}
 }
 
-func TestRobotGoBackendHonoursCancelledContext(t *testing.T) {
-	backend := robotGoBackend{}
+func TestHonoursCancelledContext(t *testing.T) {
+	backend := Backend{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
