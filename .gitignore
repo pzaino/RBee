@@ -27,3 +27,5 @@ bin/
 **/.idea/
 **/.vscode/
 **/.vs/
+**/refactor-progress.md
+
