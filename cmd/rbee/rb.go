@@ -101,7 +101,7 @@ func main() {
 	limiter = rate.NewLimiter(rate.Limit(rl), bl)
 
 	// Add a handler for the command endpoint
-	initAPIv1()
+	initAPIv1(robotGoInputBackend{})
 
 	// Start the server
 	log.Printf("Starting server on port %s", port)
@@ -111,8 +111,8 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
-func initAPIv1() {
-	cmdHandlerWithMiddlewares := SecurityHeadersMiddleware(RateLimitMiddleware(http.HandlerFunc(commandHandler)))
+func initAPIv1(backend inputBackend) {
+	cmdHandlerWithMiddlewares := SecurityHeadersMiddleware(RateLimitMiddleware(commandHandler(backend)))
 
 	http.Handle("/v1/rb", cmdHandlerWithMiddlewares)
 }
@@ -141,47 +141,48 @@ func SecurityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func commandHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "Only POST method is accepted", http.StatusMethodNotAllowed)
-		return
-	}
+func commandHandler(backend inputBackend) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			http.Error(w, "Only POST method is accepted", http.StatusMethodNotAllowed)
+			return
+		}
 
-	var cmd Command
-	err := json.NewDecoder(r.Body).Decode(&cmd)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
+		var cmd Command
+		err := json.NewDecoder(r.Body).Decode(&cmd)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 
-	err = executeCommand(cmd)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
+		err = executeCommand(cmd, backend)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 
-	w.WriteHeader(http.StatusOK)
-	_, err = w.Write([]byte("Command executed"))
-	if err != nil {
-		log.Println("Error writing response:", err)
+		w.WriteHeader(http.StatusOK)
+		_, err = w.Write([]byte("Command executed"))
+		if err != nil {
+			log.Println("Error writing response:", err)
+		}
 	}
 }
 
-func executeCommand(cmd Command) error {
+func executeCommand(cmd Command, backend inputBackend) error {
 	switch cmd.Action {
 	case "moveMouse":
-		return MouseMove(cmd.X, cmd.Y)
+		return backend.moveMouse(cmd.X, cmd.Y)
 	case "click":
-		robotgo.Click()
+		backend.click("left")
 		return nil
 	case "right_click":
-		robotgo.Click("right")
+		backend.click("right")
 		return nil
 	case "type":
-		return TypeStr(cmd.Value)
+		return backend.typeText(cmd.Value)
 	case "keyTap":
-		err := robotgo.KeyTap(cmd.Value)
-		return err
+		return backend.keyTap(cmd.Value)
 	default:
 		return fmt.Errorf("unknown action: %s", cmd.Action)
 	}

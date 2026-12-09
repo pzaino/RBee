@@ -1,8 +1,9 @@
 # RBee refactor progress
 
 - **Last updated:** 8 December 2026
-- **Patch base:** `eb4908862c47da940349f4136a135f125cab96ca`
-- **Isolated workspace:** `/media/data/opencode/rbee/worktree`
+- **Original baseline:** `eb4908862c47da940349f4136a135f125cab96ca`
+- **P02.1 patch base:** `6ceaa5d1c1566134c02db5e64665e383e720e216`
+- **Current isolated workspace:** `/media/data/opencode/rbee/worktree-p02`
 
 This file records what was actually executed. A task is only `passed` when its acceptance evidence exists; an unexecuted check is not marked passed.
 
@@ -12,7 +13,8 @@ This file records what was actually executed. A task is only `passed` when its a
 |---|---|---|
 | G00 | passed | Baseline revision, inventory, toolchain, module state, native linkage and legacy behaviour recorded in `docs/baseline.md`. |
 | G01 | passed | Exact Go 1.26.11 build and checks pass on amd64; the arm64 binary was built in an arm64 container with native X11 libraries and its dynamic linkage was inspected. CI workflow changes are syntax-checked but have not run on GitHub from this workspace. |
-| G02-G11 | pending | Not started; P02 has not been authorised in this execution. |
+| G02 | pending | P02.1 passed; P02.2-P02.6 not started. |
+| G03-G11 | pending | Not started. |
 
 ## Task status
 
@@ -29,6 +31,7 @@ This file records what was actually executed. A task is only `passed` when its a
 | P01.4 | passed | `go.yml` and `codeql.yml` pin Go 1.26.11, set `GOTOOLCHAIN=local`, retain SHA-pinned actions and install the X11 native libraries. Both official archives were streamed through `sha256sum` and matched the published values recorded in `docs/toolchain-migration.md`. |
 | P01.5 | passed | amd64 binary built and `ldd` inspected on the host; arm64 binary built in `golang:1.26.11-bookworm` under QEMU with `libx11-dev`, `libxtst-dev` and `libxext-dev`, then inspected with host `file` and `readelf -d` (NEEDED: `libX11.so.6`, `libXtst.so.6`, `libc.so.6`). Final VDI runtime-image linkage is a P11 check. |
 | P01.6 | passed | `docs/toolchain-migration.md` prepared for P11; CROWler was not modified. |
+| P02.1 | passed | Fake-backend tests characterise the v1 success body, all five recognised actions, legacy field casing, security headers, rejection paths and native error propagation. Unsafe legacy expectations are isolated in `legacy_unsafe_test.go`. |
 
 ## P00 evidence
 
@@ -82,16 +85,55 @@ The arm64 evidence required two environment workarounds: the disposable containe
 
 The GitHub Actions workflows were not run in this environment. Local YAML parsing does not prove that `actions/setup-go`, CodeQL or the runners behave as expected.
 
+## P02.1 characterisation tests
+
+P02.1 added a deliberately small seam in `cmd/rbee` so the legacy v1 dispatcher can be exercised without touching a real desktop. `inputBackend` carries the current native operations; `robotGoInputBackend` is the production adapter, and `fakeInputBackend` records calls in tests. This is not the final desktop package: P02.2/P02.3 replace it with the extracted server, executor and desktop boundary.
+
+Files changed:
+
+- `cmd/rbee/backend.go` — temporary `inputBackend` interface and RobotGo adapter.
+- `cmd/rbee/rb.go` — handler and dispatcher now accept an injected backend.
+- `cmd/rbee/rb_test.go` — deterministic fake-backend characterisation tests.
+- `cmd/rbee/legacy_unsafe_test.go` — descriptive tests for behaviour that P04/P07 deliberately changes.
+- `docs/refactor-progress.md` — this record.
+
+Covered behaviour:
+
+- HTTP 200 with the exact body `Command executed` (no trailing newline).
+- All five legacy actions: `moveMouse`, `click`, `right_click`, `type` and `keyTap`.
+- Both lower-case JSON fields and the upper-case field casing used by CROWler.
+- The three security headers set by `SecurityHeadersMiddleware`.
+- 405 for non-POST, 400 for malformed JSON, and rejection of unknown actions.
+- No native backend call on rejected methods, malformed JSON or unknown actions.
+- Backend error propagation as a legacy 500 without a success body.
+- Descriptive-only legacy behaviour: click ignores supplied coordinates; duplicate JSON keys and trailing data are accepted.
+
+Commands actually run in `worktree-p02`:
+
+| Command | Exit | Result |
+|---|---:|---|
+| `GOTOOLCHAIN=go1.26.11 go test -v ./...` | 0 | 8 top-level tests and 10 subtests passed |
+| `GOTOOLCHAIN=go1.26.11 go test -race ./...` | 0 | passed |
+| `GOTOOLCHAIN=go1.26.11 go vet ./...` | 0 | no diagnostics |
+| `GOTOOLCHAIN=go1.26.11 go build ./...` | 0 | completed |
+| `GOTOOLCHAIN=go1.26.11 ./autobuild.sh all` | 0 | built `./bin/rbee` |
+| `GOTOOLCHAIN=go1.26.11 go test -coverprofile=... ./...` | 0 | total 22.9%; `commandHandler` 94.1%, `executeCommand` 100%, `SecurityHeadersMiddleware` 100% |
+| `gofmt -l cmd/rbee` | 0 | no output |
+
+The tests use only the fake backend. They do not require an X11 display and do not send native input.
+
 ## Outstanding risks
 
 - CI changes are syntactically valid but not executed on GitHub; first push/PR will provide the real runner evidence.
 - The arm64 build ran under QEMU in a container, not on arm64 hardware. It proves compilation and linkage, not runtime desktop behaviour.
 - Final VDI runtime-image linkage is not verified. The image is built by CROWler and P11 is not authorised; only the build-environment binaries were inspected.
-- No tests exist yet, so all test-related gate evidence in P00/P01 is structural.
+- P02.1 tests cover only the legacy v1 dispatcher with a fake backend; they do not prove native input, authentication, body limits or lease ownership.
+- The `inputBackend` seam is temporary and has no queue, serialisation or lease semantics. P02.2/P02.3 replace it with the extracted server/executor/desktop boundary.
+- `cmd/rbee/legacy_unsafe_test.go` intentionally asserts behaviour that P04/P07 removes. Those tests must be rewritten, not preserved as acceptance requirements.
 - `shellcheck` is unavailable locally; the rewritten script was reviewed manually.
-- P01 does not remove The CROWler dependency; that is P02 work.
+- P01 does not remove The CROWler dependency; that is P02.5 work.
 - The build script does not itself force `GOTOOLCHAIN=local`; CI and downstream pinned environments must set it as documented.
 
 ## Next eligible task
 
-P02.1 — add behaviour-characterisation tests for the legacy v1 success format and actions using a fake backend, then decouple the application from The CROWler. P02 has not been started and must not be marked complete until its gate passes.
+P02.2 — extract dependency composition into `cmd/rbee/main.go`, introduce a dedicated mux and injectable server dependencies, and remove reliance on `http.DefaultServeMux` and the package-global limiter. P02.1 is complete; G02 remains pending until P02.2-P02.6 pass.
