@@ -76,6 +76,7 @@ func main() {
 
 	srv := newHTTPServer(cfg, api.Handler())
 	log.Printf("Starting server on %s", listener.Addr())
+	api.SetReady(true)
 
 	if err := serve(ctx, srv, listener, tlsConfig, cfg.Execution.ShutdownTimeout.Std()); err != nil {
 		log.Fatalf("Server error: %v", err)

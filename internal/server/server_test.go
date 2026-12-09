@@ -54,14 +54,19 @@ func permissiveLimiter() *rate.Limiter {
 	return rate.NewLimiter(rate.Limit(1000), 1000)
 }
 
-func serveServer(t *testing.T, s *Server, method, body string) *httptest.ResponseRecorder {
+func serveRequest(t *testing.T, s *Server, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
-	req := httptest.NewRequest(method, "/v1/rb", strings.NewReader(body))
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 	return rr
+}
+
+func serveServer(t *testing.T, s *Server, method, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	return serveRequest(t, s, method, "/v1/rb", body)
 }
 
 func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *httptest.ResponseRecorder {
@@ -96,6 +101,75 @@ func TestServerUsesDedicatedMux(t *testing.T) {
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/not-rbee", nil))
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("unknown path status = %d, want %d", rr.Code, http.StatusNotFound)
+	}
+}
+
+func TestHealthEndpoints(t *testing.T) {
+	backend := desktopfake.New()
+	s := newTestServer(t, backend, permissiveLimiter())
+
+	rr := serveRequest(t, s, http.MethodGet, "/healthz", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if rr.Body.Len() != 0 {
+		t.Fatalf("healthz body = %q, want empty", rr.Body.String())
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("healthz Cache-Control = %q", got)
+	}
+
+	if s.Ready() {
+		t.Fatal("new server reported ready before initialisation")
+	}
+	rr = serveRequest(t, s, http.MethodGet, "/readyz", "")
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unready readyz status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+
+	s.SetReady(true)
+	rr = serveRequest(t, s, http.MethodGet, "/readyz", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("ready readyz status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	rr = serveRequest(t, s, http.MethodHead, "/healthz", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("HEAD healthz status = %d, want %d", rr.Code, http.StatusOK)
+	}
+
+	s.SetReady(false)
+	rr = serveRequest(t, s, http.MethodGet, "/readyz", "")
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("re-unready readyz status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+
+	if got := backend.Operations(); len(got) != 0 {
+		t.Fatalf("health probes called the native backend: %#v", got)
+	}
+}
+
+func TestHealthMethods(t *testing.T) {
+	s := newTestServer(t, desktopfake.New(), permissiveLimiter())
+
+	for _, path := range []string{"/healthz", "/readyz"} {
+		rr := serveRequest(t, s, http.MethodPost, path, "")
+		if rr.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s status = %d, want %d", path, rr.Code, http.StatusMethodNotAllowed)
+		}
+		if got := rr.Header().Get("Allow"); got != "GET, HEAD" {
+			t.Fatalf("%s Allow = %q", path, got)
+		}
+	}
+}
+
+func TestHealthEndpointsAreNotRateLimited(t *testing.T) {
+	s := newTestServer(t, desktopfake.New(), rate.NewLimiter(rate.Limit(0), 0))
+
+	if rr := serveRequest(t, s, http.MethodGet, "/healthz", ""); rr.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if rr := serveRequest(t, s, http.MethodGet, "/readyz", ""); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
 	}
 }
 

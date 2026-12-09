@@ -149,6 +149,19 @@ emitted.
 with an error. Body-size and concurrent-request limits remain separate
 admission work.
 
+## Health endpoints
+
+- `GET /healthz` returns 200 while the process can serve health requests.
+- `GET /readyz` returns 200 when startup initialisation has completed and 503
+  while the service is unready.
+- `HEAD` is accepted for both endpoints; other methods return 405.
+
+Readiness starts false. It is set true only after the desktop backend, server,
+TLS configuration and listener have been initialised successfully. Health probes
+do not call the native desktop backend, and readiness is independent of whether
+a lease currently exists. Current readiness reflects startup initialisation, not
+a continuing display probe.
+
 ## Validation
 
 The loader rejects:

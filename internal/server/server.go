@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package server implements the legacy v1 HTTP surface. It depends on the
-// desktop interface, not on a native backend, so it can be tested without CGO
-// or a graphical display.
+// Package server implements the legacy v1 HTTP surface and minimal health
+// endpoints. It depends on the desktop interface, not on a native backend, so
+// it can be tested without CGO or a graphical display.
 package server
 
 import (
@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/pzaino/RBee/internal/desktop"
 
@@ -43,6 +44,7 @@ type Server struct {
 	limiter *rate.Limiter
 	logger  *slog.Logger
 	mux     *http.ServeMux
+	ready   atomic.Bool
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
@@ -60,12 +62,54 @@ func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) (*
 	s := &Server{backend: backend, limiter: limiter, logger: logger}
 	s.mux = http.NewServeMux()
 	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler))))
+	s.mux.HandleFunc("/healthz", s.healthHandler)
+	s.mux.HandleFunc("/readyz", s.readyHandler)
 	return s, nil
 }
 
 // Handler returns the server's dedicated mux.
 func (s *Server) Handler() *http.ServeMux {
 	return s.mux
+}
+
+// SetReady changes the readiness state. It does not imply that a lease exists
+// or that the desktop is currently healthy beyond the last startup check.
+func (s *Server) SetReady(ready bool) {
+	s.ready.Store(ready)
+}
+
+// Ready reports the current readiness state.
+func (s *Server) Ready() bool {
+	return s.ready.Load()
+}
+
+func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
+	if !healthMethodAllowed(w, r) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) readyHandler(w http.ResponseWriter, r *http.Request) {
+	if !healthMethodAllowed(w, r) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.Ready() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func healthMethodAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	w.Header().Set("Allow", "GET, HEAD")
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	return false
 }
 
 // rateLimitMiddleware is a middleware for rate limiting.
