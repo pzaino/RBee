@@ -46,25 +46,27 @@ type Config struct {
 	DesktopID             string
 	MaxBodyBytes          int64
 	MaxConcurrentRequests int
+	MaxBatchCommands      int
 	AuthScheme            string
 }
 
 // Server owns the legacy HTTP routes, the injected desktop backend, the
 // admission stages and the structured logger.
 type Server struct {
-	backend      desktop.Backend
-	admission    Admission
-	logger       *slog.Logger
-	cleanup      func(context.Context) error
-	auth         security.Authenticator
-	authScheme   string
-	authorizer   *authz.Authorizer
-	maxBodyBytes int64
-	slots        chan struct{}
-	mux          *http.ServeMux
-	handler      http.Handler
-	ready        atomic.Bool
-	accepting    atomic.Bool
+	backend          desktop.Backend
+	admission        Admission
+	logger           *slog.Logger
+	cleanup          func(context.Context) error
+	auth             security.Authenticator
+	authScheme       string
+	authorizer       *authz.Authorizer
+	maxBodyBytes     int64
+	maxBatchCommands int
+	slots            chan struct{}
+	mux              *http.ServeMux
+	handler          http.Handler
+	ready            atomic.Bool
+	accepting        atomic.Bool
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
@@ -91,25 +93,30 @@ func New(backend desktop.Backend, admission Admission, logger *slog.Logger, clea
 	if cfg.MaxConcurrentRequests < 1 {
 		return nil, fmt.Errorf("max concurrent requests must be positive")
 	}
+	if cfg.MaxBatchCommands < 1 {
+		return nil, fmt.Errorf("max batch commands must be positive")
+	}
 	authorizer, err := authz.New(cfg.DesktopID)
 	if err != nil {
 		return nil, fmt.Errorf("invalid desktop id: %w", err)
 	}
 
 	s := &Server{
-		backend:      backend,
-		admission:    admission,
-		logger:       logger,
-		cleanup:      cleanup,
-		auth:         auth,
-		authScheme:   cfg.AuthScheme,
-		authorizer:   authorizer,
-		maxBodyBytes: cfg.MaxBodyBytes,
-		slots:        make(chan struct{}, cfg.MaxConcurrentRequests),
+		backend:          backend,
+		admission:        admission,
+		logger:           logger,
+		cleanup:          cleanup,
+		auth:             auth,
+		authScheme:       cfg.AuthScheme,
+		authorizer:       authorizer,
+		maxBodyBytes:     cfg.MaxBodyBytes,
+		maxBatchCommands: cfg.MaxBatchCommands,
+		slots:            make(chan struct{}, cfg.MaxConcurrentRequests),
 	}
 	s.accepting.Store(true)
 	s.mux = http.NewServeMux()
-	s.mux.Handle("/v1/rb", s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(s.concurrencyLimitMiddleware(http.HandlerFunc(s.commandHandler))))))
+	s.mux.Handle("/v1/rb", s.commandPipeline(http.HandlerFunc(s.commandHandler)))
+	s.mux.Handle("/v1/rb/batch", s.commandPipeline(http.HandlerFunc(s.batchHandler)))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	s.mux.HandleFunc("/", s.notFoundHandler)
@@ -145,6 +152,10 @@ func (s *Server) BeginShutdown() {
 // construction, so every shutdown has an explicit cleanup outcome.
 func (s *Server) Cleanup(ctx context.Context) error {
 	return s.cleanup(ctx)
+}
+
+func (s *Server) commandPipeline(next http.Handler) http.Handler {
+	return s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(s.concurrencyLimitMiddleware(next))))
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -290,21 +301,27 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
+func (s *Server) beginCommandRequest(w http.ResponseWriter, r *http.Request) bool {
 	if !s.accepting.Load() {
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
-		return
+		return false
 	}
 	if r.Method != http.MethodPost {
 		s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
-		return
+		return false
 	}
-
 	if r.ContentLength > s.maxBodyBytes {
 		s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
-		return
+		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
+	return true
+}
+
+func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.beginCommandRequest(w, r) {
+		return
+	}
 
 	cmd, err := api.DecodeCommand(r.Body)
 	if err != nil {
@@ -341,6 +358,73 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeJSON(w, http.StatusOK, api.Result{Status: api.StatusOK})
+}
+
+func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.beginCommandRequest(w, r) {
+		return
+	}
+
+	batch, err := api.DecodeBatch(r.Body)
+	if err != nil {
+		if isBodyTooLarge(err) {
+			s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
+			return
+		}
+		s.logger.Debug("invalid batch body", "error", err)
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
+		return
+	}
+	if len(batch.Commands) == 0 {
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "batch must contain at least one command")
+		return
+	}
+	if len(batch.Commands) > s.maxBatchCommands {
+		s.logger.Debug("batch too large", "commands", len(batch.Commands), "limit", s.maxBatchCommands)
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "batch too large")
+		return
+	}
+	if err := batch.Validate(); err != nil {
+		s.logger.Debug("invalid batch action", "error", err)
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidAction, "unknown action")
+		return
+	}
+
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return
+	}
+	actions := make([]api.Action, len(batch.Commands))
+	for i := range batch.Commands {
+		actions[i] = batch.Commands[i].Action
+	}
+	if err := s.authorizer.AuthorizeActions(principal, actions...); err != nil {
+		s.logger.Warn("batch forbidden", "principal", principal.ID, "commands", len(batch.Commands), "error", err)
+		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
+		return
+	}
+
+	results := make([]api.BatchCommandResult, 0, len(batch.Commands))
+	status := api.StatusOK
+	for i, cmd := range batch.Commands {
+		if err := executeCommand(r.Context(), cmd, s.backend); err != nil {
+			s.logger.Error("batch command failed", "principal", principal.ID, "index", i, "action", string(cmd.Action), "error", err)
+			results = append(results, api.BatchCommandResult{
+				Index:  i,
+				Status: api.StatusFailed,
+				Error:  &api.ErrorDetail{Code: api.ErrorInternal, Message: "internal error"},
+			})
+			for skipped := i + 1; skipped < len(batch.Commands); skipped++ {
+				results = append(results, api.BatchCommandResult{Index: skipped, Status: api.StatusSkipped})
+			}
+			status = api.StatusFailed
+			break
+		}
+		results = append(results, api.BatchCommandResult{Index: i, Status: api.StatusOK})
+	}
+
+	s.writeJSON(w, http.StatusOK, api.BatchResult{Status: status, Results: results})
 }
 
 func isBodyTooLarge(err error) bool {

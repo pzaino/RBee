@@ -18,6 +18,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,8 +37,12 @@ const (
 	ActionKeyTap     Action = "keyTap"
 )
 
-// ErrUnknownAction is returned for an action outside the supported set.
-var ErrUnknownAction = errors.New("unknown action")
+var (
+	// ErrUnknownAction is returned for an action outside the supported set.
+	ErrUnknownAction = errors.New("unknown action")
+	// ErrEmptyBatch is returned when a batch contains no commands.
+	ErrEmptyBatch = errors.New("batch must contain at least one command")
+)
 
 // Command is one desktop command request.
 type Command struct {
@@ -124,11 +129,99 @@ func DecodeCommand(r io.Reader) (Command, error) {
 	return command, nil
 }
 
+// BatchRequest is an ordered list of commands executed as one request.
+type BatchRequest struct {
+	Commands []Command `json:"commands"`
+}
+
+// Validate checks that the batch is non-empty and every command is supported.
+func (b BatchRequest) Validate() error {
+	if len(b.Commands) == 0 {
+		return ErrEmptyBatch
+	}
+	for i := range b.Commands {
+		if err := b.Commands[i].Validate(); err != nil {
+			return fmt.Errorf("command %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// DecodeBatch strictly decodes exactly one batch object with one commands
+// array. Each command is decoded with the same strict rules as DecodeCommand.
+func DecodeBatch(r io.Reader) (BatchRequest, error) {
+	if r == nil {
+		return BatchRequest{}, fmt.Errorf("decode batch: nil reader")
+	}
+
+	decoder := json.NewDecoder(r)
+	token, err := decoder.Token()
+	if err != nil {
+		return BatchRequest{}, fmt.Errorf("decode batch: %w", err)
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '{' {
+		return BatchRequest{}, fmt.Errorf("decode batch: expected a JSON object")
+	}
+
+	var rawCommands []json.RawMessage
+	seen := make(map[string]struct{}, 1)
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return BatchRequest{}, fmt.Errorf("decode batch field: %w", err)
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return BatchRequest{}, fmt.Errorf("decode batch: field name is not a string")
+		}
+		normalized := strings.ToLower(key)
+		if _, exists := seen[normalized]; exists {
+			return BatchRequest{}, fmt.Errorf("decode batch: duplicate field %q", key)
+		}
+		seen[normalized] = struct{}{}
+
+		if normalized != "commands" {
+			return BatchRequest{}, fmt.Errorf("decode batch: unknown field %q", key)
+		}
+		if err := decoder.Decode(&rawCommands); err != nil {
+			return BatchRequest{}, fmt.Errorf("decode batch field %q: %w", key, err)
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return BatchRequest{}, fmt.Errorf("decode batch: %w", err)
+	}
+
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return BatchRequest{}, fmt.Errorf("decode batch: more than one JSON value")
+		}
+		return BatchRequest{}, fmt.Errorf("decode batch trailing data: %w", err)
+	}
+
+	batch := BatchRequest{Commands: make([]Command, 0, len(rawCommands))}
+	for i, raw := range rawCommands {
+		command, err := DecodeCommand(bytes.NewReader(raw))
+		if err != nil {
+			return BatchRequest{}, fmt.Errorf("decode batch command %d: %w", i, err)
+		}
+		batch.Commands = append(batch.Commands, command)
+	}
+	return batch, nil
+}
+
 // Status identifies a successful response.
 type Status string
 
-// StatusOK is the successful command status.
-const StatusOK Status = "ok"
+const (
+	// StatusOK marks a successful command or batch.
+	StatusOK Status = "ok"
+	// StatusFailed marks a command that failed during execution.
+	StatusFailed Status = "failed"
+	// StatusSkipped marks a command not attempted after an earlier failure.
+	StatusSkipped Status = "skipped"
+)
 
 // Result is the successful command response body.
 type Result struct {
@@ -161,4 +254,19 @@ type ErrorDetail struct {
 // Code is stable across releases.
 type ErrorResponse struct {
 	Error ErrorDetail `json:"error"`
+}
+
+// BatchCommandResult is the outcome for one command in a batch.
+type BatchCommandResult struct {
+	Index  int          `json:"index"`
+	Status Status       `json:"status"`
+	Error  *ErrorDetail `json:"error,omitempty"`
+}
+
+// BatchResult is the response body for an accepted batch. A failed or skipped
+// command does not change the HTTP status; the overall Status reports whether
+// every command succeeded.
+type BatchResult struct {
+	Status  Status               `json:"status"`
+	Results []BatchCommandResult `json:"results"`
 }

@@ -87,6 +87,7 @@ func main() {
 		DesktopID:             cfg.Desktop.ID,
 		MaxBodyBytes:          cfg.Server.MaxBodyBytes,
 		MaxConcurrentRequests: cfg.Server.MaxConcurrentRequests,
+		MaxBatchCommands:      cfg.Execution.MaxBatchCommands,
 		AuthScheme:            authScheme,
 	})
 	if err != nil {

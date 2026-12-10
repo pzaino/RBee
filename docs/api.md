@@ -1,7 +1,8 @@
 # RBee command API
 
-The management surface currently exposes one command route plus two public
-health probes. The route is protected by the configured security profile.
+The management surface exposes a single-command route, a batch route and two
+public health probes. The command routes are protected by the configured
+security profile.
 
 ## Command request
 
@@ -86,6 +87,52 @@ change.
 `503` responses caused by the concurrency limit include `Retry-After: 1`.
 Authentication failures also include `WWW-Authenticate: Bearer` on the token
 profiles.
+
+## Batch request
+
+```http
+POST /v1/rb/batch
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"commands":[
+  {"action":"moveMouse","x":640,"y":480},
+  {"action":"click"}
+]}
+```
+
+The batch object must contain exactly one `commands` array, bounded by
+`execution.max_batch_commands`. Each command follows the same strict schema, and
+the complete body is bounded by `server.max_body_bytes`.
+
+Validation and authorization cover the whole batch before any command runs. If
+one command is malformed or names an unknown action, or if the principal lacks
+the desktop grant or a required scope for any constituent command, the request
+is rejected with the normal error envelope and no command executes.
+
+Accepted batches execute sequentially. A successful batch returns:
+
+```json
+{"status":"ok","results":[
+  {"index":0,"status":"ok"},
+  {"index":1,"status":"ok"}
+]}
+```
+
+If a command fails during execution, it is reported with an `internal_error`
+detail, remaining commands are marked `skipped`, and the overall status is
+`failed`. The HTTP status remains 200 because the batch was accepted and
+processed:
+
+```json
+{"status":"failed","results":[
+  {"index":0,"status":"failed","error":{"code":"internal_error","message":"internal error"}},
+  {"index":1,"status":"skipped"}
+]}
+```
+
+Batch execution is not transactional; a later failure does not undo commands
+that already ran. Clients must treat the per-command results as authoritative.
 
 ## Health probes
 

@@ -40,6 +40,7 @@ func testServerConfig() Config {
 		DesktopID:             testDesktopID,
 		MaxBodyBytes:          64 << 10,
 		MaxConcurrentRequests: 64,
+		MaxBatchCommands:      32,
 		AuthScheme:            "Bearer",
 	}
 }
@@ -207,6 +208,11 @@ func TestNewRejectsNilDependencies(t *testing.T) {
 	zeroConcurrency.MaxConcurrentRequests = 0
 	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, zeroConcurrency); err == nil {
 		t.Fatal("New accepted a zero concurrency limit")
+	}
+	zeroBatch := testServerConfig()
+	zeroBatch.MaxBatchCommands = 0
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, zeroBatch); err == nil {
+		t.Fatal("New accepted a zero batch limit")
 	}
 }
 

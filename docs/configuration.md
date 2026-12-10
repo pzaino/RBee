@@ -196,11 +196,14 @@ reaches capacity.
 pre-authentication and global budgets are configured through the file or
 environment.
 
-The command route also enforces `server.max_body_bytes` over the complete
+The command routes also enforce `server.max_body_bytes` over the complete
 request body and `server.max_concurrent_requests` for command handlers in
 flight. An oversized body receives 413 before authorization or execution.
 Excess concurrency receives 503 with `Retry-After: 1` instead of queueing.
 Health probes are exempt from command concurrency admission.
+
+Batch requests are additionally bounded by `execution.max_batch_commands`. An
+empty or oversized batch receives 400 before authorization or execution.
 
 ## Validation
 

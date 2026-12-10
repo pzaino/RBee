@@ -154,6 +154,107 @@ func TestCommandValidate(t *testing.T) {
 	}
 }
 
+func TestDecodeBatchAcceptsCommands(t *testing.T) {
+	body := `{"Commands":[{"Action":"moveMouse","X":1,"Y":2},{"action":"type","value":"hi"}]}`
+	batch, err := DecodeBatch(strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("DecodeBatch: %v", err)
+	}
+	if err := batch.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	want := []Command{
+		{Action: ActionMoveMouse, X: 1, Y: 2},
+		{Action: ActionType, Value: "hi"},
+	}
+	if len(batch.Commands) != len(want) {
+		t.Fatalf("commands = %#v, want %#v", batch.Commands, want)
+	}
+	for i := range want {
+		if batch.Commands[i] != want[i] {
+			t.Fatalf("command %d = %#v, want %#v", i, batch.Commands[i], want[i])
+		}
+	}
+}
+
+func TestDecodeBatchRejectsInvalidRequests(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "empty", body: "", want: "decode batch"},
+		{name: "array", body: `[]`, want: "expected a JSON object"},
+		{name: "unknown field", body: `{"commands":[],"extra":1}`, want: "unknown field"},
+		{name: "duplicate field", body: `{"commands":[],"Commands":[]}`, want: "duplicate field"},
+		{name: "commands not array", body: `{"commands":{}}`, want: `decode batch field "commands"`},
+		{name: "trailing JSON", body: `{"commands":[]}{"commands":[]}`, want: "more than one JSON value"},
+		{name: "trailing text", body: `{"commands":[]} trailing`, want: "trailing data"},
+		{name: "unterminated object", body: `{"commands":[]`, want: "decode batch"},
+		{name: "null command", body: `{"commands":[null]}`, want: "expected a JSON object"},
+		{name: "invalid command field", body: `{"commands":[{"action":"click","foo":1}]}`, want: "decode batch command 0"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := DecodeBatch(strings.NewReader(tt.body)); err == nil {
+				t.Fatal("DecodeBatch unexpectedly succeeded")
+			} else if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %q, want substring %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDecodeBatchRejectsNilReader(t *testing.T) {
+	if _, err := DecodeBatch(nil); err == nil {
+		t.Fatal("DecodeBatch unexpectedly accepted a nil reader")
+	}
+}
+
+func TestBatchValidate(t *testing.T) {
+	if err := (BatchRequest{}).Validate(); !errors.Is(err, ErrEmptyBatch) {
+		t.Fatalf("empty batch error = %v, want ErrEmptyBatch", err)
+	}
+	unknown := BatchRequest{Commands: []Command{{Action: "scroll"}}}
+	if err := unknown.Validate(); !errors.Is(err, ErrUnknownAction) {
+		t.Fatalf("unknown action error = %v, want ErrUnknownAction", err)
+	}
+}
+
+func TestBatchResponseShapes(t *testing.T) {
+	success, err := json.Marshal(BatchResult{
+		Status: StatusOK,
+		Results: []BatchCommandResult{
+			{Index: 0, Status: StatusOK},
+			{Index: 1, Status: StatusOK},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal batch success: %v", err)
+	}
+	wantSuccess := `{"status":"ok","results":[{"index":0,"status":"ok"},{"index":1,"status":"ok"}]}`
+	if got := string(success); got != wantSuccess {
+		t.Fatalf("batch success = %s", got)
+	}
+
+	failure, err := json.Marshal(BatchResult{
+		Status: StatusFailed,
+		Results: []BatchCommandResult{
+			{Index: 0, Status: StatusFailed, Error: &ErrorDetail{Code: ErrorInternal, Message: "internal error"}},
+			{Index: 1, Status: StatusSkipped},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal batch failure: %v", err)
+	}
+	wantFailure := `{"status":"failed","results":[{"index":0,"status":"failed","error":{"code":"internal_error","message":"internal error"}},{"index":1,"status":"skipped"}]}`
+	if got := string(failure); got != wantFailure {
+		t.Fatalf("batch failure = %s", got)
+	}
+}
+
 func TestResponseShapes(t *testing.T) {
 	success, err := json.Marshal(Result{Status: StatusOK})
 	if err != nil {

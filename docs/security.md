@@ -100,10 +100,10 @@ list. A missing grant or scope is refused with 403 before any native call.
 | `type`, `keyTap` | `input.keyboard` |
 
 `desktop.read` and `lease.manage` belong to the read and lease endpoints and
-are enforced there once those endpoints exist. The authorization policy is
-written to check every constituent command of a batch as a whole, so one denied
-command will deny the whole batch when batch requests are added. Unknown actions
-are rejected without a native call.
+are enforced there once those endpoints exist. The batch route checks every
+constituent command as a whole, so one denied command denies the entire batch
+before any command executes. Unknown actions are rejected without a native
+call.
 
 Denied requests are logged with the principal identifier and action. Credential
 material is never logged.
@@ -199,6 +199,8 @@ online-revocation mechanism yet.
 - The command route enforces desktop grants and input scopes.
   `desktop.read` and `lease.manage` have no endpoints yet, so they are not
   exercised.
+- Batch execution is sequential and stops at the first execution failure;
+  earlier commands are not rolled back and remaining commands are skipped.
 - Remote access is refused at startup; mTLS is currently loopback-only.
 - No lease binding exists yet.
 - Token and certificate mapping rotation/revocation are restart-based; there is
