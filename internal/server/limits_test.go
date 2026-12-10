@@ -90,6 +90,7 @@ func TestCommandRejectsDeclaredOversizedBody(t *testing.T) {
 	if body := strings.TrimSpace(rr.Body.String()); body != "request body too large" {
 		t.Fatalf("body = %q", body)
 	}
+	assertSecurityHeaders(t, rr)
 	if ops := backend.Operations(); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an oversized body: %v", ops)
 	}
@@ -222,6 +223,7 @@ func TestConcurrencyLimitShedsExcessCommands(t *testing.T) {
 	if got := second.Header().Get("Retry-After"); got != "1" {
 		t.Fatalf("Retry-After = %q, want %q", got, "1")
 	}
+	assertSecurityHeaders(t, second)
 	if ops := backend.Operations(); len(ops) != 1 {
 		t.Fatalf("backend operations while first is blocked = %d, want 1", len(ops))
 	}

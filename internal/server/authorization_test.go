@@ -109,7 +109,7 @@ func TestUnknownActionIsRejectedWithoutExecution(t *testing.T) {
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusInternalServerError)
 	}
-	if body := strings.TrimSpace(rr.Body.String()); body != "unknown action: not_an_action" {
+	if body := strings.TrimSpace(rr.Body.String()); body != "unknown action" {
 		t.Fatalf("body = %q", body)
 	}
 	if ops := backend.Operations(); len(ops) != 0 {

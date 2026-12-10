@@ -67,6 +67,7 @@ type Server struct {
 	maxBodyBytes int64
 	slots        chan struct{}
 	mux          *http.ServeMux
+	handler      http.Handler
 	ready        atomic.Bool
 	accepting    atomic.Bool
 }
@@ -112,15 +113,17 @@ func New(backend desktop.Backend, admission Admission, logger *slog.Logger, clea
 	}
 	s.accepting.Store(true)
 	s.mux = http.NewServeMux()
-	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(s.concurrencyLimitMiddleware(http.HandlerFunc(s.commandHandler)))))))
+	s.mux.Handle("/v1/rb", s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(s.concurrencyLimitMiddleware(http.HandlerFunc(s.commandHandler))))))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
+	s.handler = securityHeadersMiddleware(s.mux)
 	return s, nil
 }
 
-// Handler returns the server's dedicated mux.
-func (s *Server) Handler() *http.ServeMux {
-	return s.mux
+// Handler returns the server handler with the common response headers applied
+// to every route, including the mux's 404 path.
+func (s *Server) Handler() http.Handler {
+	return s.handler
 }
 
 // SetReady changes the readiness state. It does not imply that a lease exists
@@ -151,7 +154,6 @@ func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
 	if !healthMethodAllowed(w, r) {
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -159,7 +161,6 @@ func (s *Server) readyHandler(w http.ResponseWriter, r *http.Request) {
 	if !healthMethodAllowed(w, r) {
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	if !s.Ready() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -260,12 +261,15 @@ func requestSource(r *http.Request) string {
 	return "unknown"
 }
 
-// securityHeadersMiddleware adds security-related headers to responses.
+// securityHeadersMiddleware applies the common response policy to every
+// route, including the mux's 404 path and admission failures.
 func securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+		header := w.Header()
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Content-Security-Policy", "default-src 'self'")
+		header.Set("Cache-Control", "no-store")
 
 		next.ServeHTTP(w, r)
 	})
@@ -293,7 +297,8 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		s.logger.Debug("invalid command body", "error", err)
+		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 	if _, err := io.Copy(io.Discard, r.Body); err != nil {
@@ -301,6 +306,7 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
+		s.logger.Debug("command body read failed", "error", err)
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
@@ -312,7 +318,8 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	authorizationErr := s.authorizer.AuthorizeActions(principal, cmd.Action)
 	if errors.Is(authorizationErr, authz.ErrUnknownAction) {
-		http.Error(w, authorizationErr.Error(), http.StatusInternalServerError)
+		s.logger.Debug("unknown command action", "principal", principal.ID, "action", cmd.Action)
+		http.Error(w, "unknown action", http.StatusInternalServerError)
 		return
 	}
 	if authorizationErr != nil {
@@ -323,7 +330,8 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 
 	err := executeCommand(r.Context(), cmd, s.backend)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.logger.Error("command execution failed", "principal", principal.ID, "action", cmd.Action, "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 

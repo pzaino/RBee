@@ -135,6 +135,18 @@ queueing. Health probes do not consume command slots.
 Both limits are applied after authentication and rate admission, so
 unauthenticated or rate-limited traffic cannot occupy command capacity.
 
+## Response policy
+
+Every response, including health probes, unknown paths and admission failures,
+carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Content-Security-Policy: default-src 'self'` and `Cache-Control: no-store`.
+
+Malformed request bodies return a generic 400, oversized bodies 413, and
+backend execution failures a generic 500. Decoder and native error details are
+logged server-side, with the principal and action where available, and are not
+returned to clients. Authentication, authorization, rate-limit and concurrency
+failures remain generic.
+
 ## mTLS identities
 
 The `mtls` profile requires a client certificate chain that verifies against

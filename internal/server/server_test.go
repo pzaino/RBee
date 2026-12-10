@@ -512,21 +512,6 @@ func TestLegacyCommandHandlerRecognisedActions(t *testing.T) {
 	}
 }
 
-func TestLegacyCommandHandlerSetsSecurityHeaders(t *testing.T) {
-	rr := serveLegacy(t, desktopfake.New(), http.MethodPost, `{"action":"click"}`)
-
-	want := map[string]string{
-		"X-Content-Type-Options":  "nosniff",
-		"X-Frame-Options":         "DENY",
-		"Content-Security-Policy": "default-src 'self'",
-	}
-	for header, value := range want {
-		if got := rr.Header().Get(header); got != value {
-			t.Errorf("%s = %q, want %q", header, got, value)
-		}
-	}
-}
-
 func TestLegacyCommandHandlerRejectsNonPost(t *testing.T) {
 	backend := desktopfake.New()
 	rr := serveLegacy(t, backend, http.MethodGet, "")
@@ -549,15 +534,15 @@ func TestLegacyCommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
 	}
-	if rr.Body.Len() == 0 {
-		t.Fatal("expected a legacy decoder error response body")
+	if body := strings.TrimSpace(rr.Body.String()); body != "invalid request body" {
+		t.Fatalf("body = %q, want generic error", body)
+	}
+	if strings.Contains(rr.Body.String(), "unexpected") {
+		t.Fatalf("decoder error leaked: %q", rr.Body.String())
 	}
 	if got := backend.Operations(); len(got) != 0 {
 		t.Fatalf("backend operations = %#v, want none", got)
 	}
-
-	// The raw decoder error is legacy information disclosure, not a promise.
-	t.Logf("legacy decoder response: %q", rr.Body.String())
 }
 
 func TestLegacyCommandHandlerRejectsUnknownActionWithoutNativeCall(t *testing.T) {
@@ -621,16 +606,15 @@ func TestLegacyCommandHandlerPropagatesBackendErrors(t *testing.T) {
 			if rr.Code != http.StatusInternalServerError {
 				t.Fatalf("status = %d, want %d", rr.Code, http.StatusInternalServerError)
 			}
-			if strings.Contains(rr.Body.String(), "Command executed") {
-				t.Fatal("native failure was reported as success")
+			if body := strings.TrimSpace(rr.Body.String()); body != "internal error" {
+				t.Fatalf("body = %q, want generic error", body)
+			}
+			if strings.Contains(rr.Body.String(), "injected operation failure") {
+				t.Fatalf("native error leaked: %q", rr.Body.String())
 			}
 			if got := backend.Operations(); !slices.Equal(got, []desktopfake.Operation{tt.want}) {
 				t.Fatalf("backend operations = %#v, want %#v", got, []desktopfake.Operation{tt.want})
 			}
-
-			// Raw native error text is legacy information disclosure, not a
-			// permanent error contract.
-			t.Logf("legacy native-error response: %q", rr.Body.String())
 		})
 	}
 }
