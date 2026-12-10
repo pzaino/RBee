@@ -28,9 +28,18 @@ import (
 
 	"github.com/pzaino/RBee/internal/desktop"
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
+	"github.com/pzaino/RBee/internal/security"
 
 	"golang.org/x/time/rate"
 )
+
+func allowAuthenticator(*http.Request) (security.Principal, error) {
+	return security.Principal{ID: "test-principal", Desktops: []string{"test-desktop"}, Scopes: []string{security.ScopeInputMouse, security.ScopeInputKeyboard}}, nil
+}
+
+func denyAuthenticator(*http.Request) (security.Principal, error) {
+	return security.Principal{}, errors.New("synthetic credential failure")
+}
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -48,7 +57,7 @@ func newTestServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter)
 func newTestServerWithLogger(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, logger, testCleanup)
+	s, err := New(backend, limiter, logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -58,7 +67,17 @@ func newTestServerWithLogger(t *testing.T, backend desktop.Backend, limiter *rat
 func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, cleanup func(context.Context) error) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, testLogger(), cleanup)
+	s, err := New(backend, limiter, testLogger(), cleanup, security.AuthenticatorFunc(allowAuthenticator))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return s
+}
+
+func newTestServerWithAuth(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, auth security.Authenticator) *Server {
+	t.Helper()
+
+	s, err := New(backend, limiter, testLogger(), testCleanup, auth)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -90,17 +109,21 @@ func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *ht
 }
 
 func TestNewRejectsNilDependencies(t *testing.T) {
-	if _, err := New(nil, permissiveLimiter(), testLogger(), testCleanup); err == nil {
+	auth := security.AuthenticatorFunc(allowAuthenticator)
+	if _, err := New(nil, permissiveLimiter(), testLogger(), testCleanup, auth); err == nil {
 		t.Fatal("New accepted a nil desktop backend")
 	}
-	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup); err == nil {
+	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup, auth); err == nil {
 		t.Fatal("New accepted a nil rate limiter")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), nil, testCleanup); err == nil {
+	if _, err := New(desktopfake.New(), permissiveLimiter(), nil, testCleanup, auth); err == nil {
 		t.Fatal("New accepted a nil logger")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), nil); err == nil {
+	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), nil, auth); err == nil {
 		t.Fatal("New accepted a nil cleanup hook")
+	}
+	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), testCleanup, nil); err == nil {
+		t.Fatal("New accepted a nil authenticator")
 	}
 }
 
@@ -119,6 +142,28 @@ func TestServerUsesDedicatedMux(t *testing.T) {
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/not-rbee", nil))
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("unknown path status = %d, want %d", rr.Code, http.StatusNotFound)
+	}
+}
+
+func TestUnauthenticatedCommandRejected(t *testing.T) {
+	backend := desktopfake.New()
+	s := newTestServerWithAuth(t, backend, permissiveLimiter(), security.AuthenticatorFunc(denyAuthenticator))
+
+	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
+	}
+	if got := rr.Header().Get("WWW-Authenticate"); got != "Bearer" {
+		t.Fatalf("WWW-Authenticate = %q", got)
+	}
+	if strings.Contains(rr.Body.String(), "synthetic credential failure") {
+		t.Fatalf("authentication error leaked: %q", rr.Body.String())
+	}
+	if got := backend.Operations(); len(got) != 0 {
+		t.Fatalf("backend operations = %#v, want none", got)
+	}
+	if rr := serveRequest(t, s, http.MethodGet, "/healthz", ""); rr.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want %d", rr.Code, http.StatusOK)
 	}
 }
 

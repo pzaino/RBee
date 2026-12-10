@@ -25,6 +25,7 @@ import (
 
 	"github.com/pzaino/RBee/internal/config"
 	"github.com/pzaino/RBee/internal/desktop/native"
+	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/internal/server"
 
 	"golang.org/x/time/rate"
@@ -45,8 +46,16 @@ func main() {
 	if err != nil {
 		log.Fatalf("Invalid configuration: %v", err)
 	}
+	profile, err := security.LoadProfile(cfg.Security)
+	if err != nil {
+		log.Fatalf("Invalid security profile: %v", err)
+	}
 	if err := startupPolicyError(cfg); err != nil {
 		log.Fatalf("Refusing to start: %v", err)
+	}
+	authenticator, err := security.NewAuthenticator(profile)
+	if err != nil {
+		log.Fatalf("Failed to initialise authentication: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
@@ -59,7 +68,7 @@ func main() {
 		log.Fatalf("Failed to initialise desktop backend: %v", err)
 	}
 
-	api, err := server.New(backend, limiter, slog.Default(), legacyCleanup)
+	api, err := server.New(backend, limiter, slog.Default(), legacyCleanup, authenticator)
 	if err != nil {
 		log.Fatalf("Failed to initialise API: %v", err)
 	}
@@ -72,6 +81,10 @@ func main() {
 	listener, err := net.Listen("tcp", listenAddress(cfg.Server.Host, cfg.Server.Port))
 	if err != nil {
 		log.Fatalf("Failed to listen on %s: %v", listenAddress(cfg.Server.Host, cfg.Server.Port), err)
+	}
+	if err := security.ValidateBind(profile, cfg.Server.AllowRemote, listener.Addr(), tlsConfig != nil); err != nil {
+		_ = listener.Close()
+		log.Fatalf("Unsafe listener: %v", err)
 	}
 
 	srv := newHTTPServer(cfg, api.Handler())

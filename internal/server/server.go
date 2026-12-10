@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 
 	"github.com/pzaino/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/security"
 
 	"golang.org/x/time/rate"
 )
@@ -44,13 +45,14 @@ type Server struct {
 	limiter   *rate.Limiter
 	logger    *slog.Logger
 	cleanup   func(context.Context) error
+	auth      security.Authenticator
 	mux       *http.ServeMux
 	ready     atomic.Bool
 	accepting atomic.Bool
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
-func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cleanup func(context.Context) error) (*Server, error) {
+func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cleanup func(context.Context) error, auth security.Authenticator) (*Server, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("nil desktop backend")
 	}
@@ -63,11 +65,14 @@ func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cl
 	if cleanup == nil {
 		return nil, fmt.Errorf("nil cleanup hook")
 	}
+	if auth == nil {
+		return nil, fmt.Errorf("nil authenticator")
+	}
 
-	s := &Server{backend: backend, limiter: limiter, logger: logger, cleanup: cleanup}
+	s := &Server{backend: backend, limiter: limiter, logger: logger, cleanup: cleanup, auth: auth}
 	s.accepting.Store(true)
 	s.mux = http.NewServeMux()
-	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler))))
+	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.authMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler)))))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	return s, nil
@@ -129,6 +134,19 @@ func healthMethodAllowed(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Allow", "GET, HEAD")
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	return false
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		principal, err := s.auth.Authenticate(r)
+		if err != nil {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		ctx := security.WithPrincipal(r.Context(), principal)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 // rateLimitMiddleware is a middleware for rate limiting.

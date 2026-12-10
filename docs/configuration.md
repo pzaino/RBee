@@ -36,9 +36,10 @@ values; use restricted credential files.
 
 In this revision, `server.allow_remote=true` is refused at startup and `mtls` is
 refused until client-certificate verification is implemented. Token
-authentication is not yet enforced; the service must remain loopback-only and
-must not be treated as a production security boundary. The validator accepts
-the wider settings for the later security work.
+authentication is enforced for the legacy command route; the credentials file
+must exist, be non-empty and not be accessible by group or other users. Desktop
+grants and scopes are loaded but not yet enforced, so the service must remain
+loopback-only and is not a production security boundary. See `docs/security.md`.
 
 ## File format
 
