@@ -25,6 +25,7 @@ import (
 
 	"github.com/pzaino/RBee/internal/config"
 	"github.com/pzaino/RBee/internal/desktop/native"
+	"github.com/pzaino/RBee/internal/ratelimit"
 	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/internal/server"
 
@@ -61,14 +62,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer stop()
 
-	limiter := rate.NewLimiter(rate.Limit(cfg.RateLimit.PerClient), cfg.RateLimit.Burst)
+	admission, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rate.Limit(cfg.RateLimit.PreAuthPerSecond),
+		PreAuthBurst:          cfg.RateLimit.PreAuthBurst,
+		PerPrincipalPerSecond: rate.Limit(cfg.RateLimit.PerClient),
+		PerPrincipalBurst:     cfg.RateLimit.Burst,
+		GlobalPerSecond:       rate.Limit(cfg.RateLimit.GlobalPerSecond),
+		GlobalBurst:           cfg.RateLimit.GlobalBurst,
+	})
+	if err != nil {
+		log.Fatalf("Invalid rate limits: %v", err)
+	}
 
 	backend, err := native.New()
 	if err != nil {
 		log.Fatalf("Failed to initialise desktop backend: %v", err)
 	}
 
-	api, err := server.New(backend, limiter, slog.Default(), legacyCleanup, authenticator, cfg.Desktop.ID)
+	api, err := server.New(backend, admission, slog.Default(), legacyCleanup, authenticator, cfg.Desktop.ID)
 	if err != nil {
 		log.Fatalf("Failed to initialise API: %v", err)
 	}

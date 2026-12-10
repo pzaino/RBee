@@ -1,0 +1,270 @@
+// Copyright 2023 Paolo Fabio Zaino
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package server
+
+import (
+	"bytes"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
+	"github.com/pzaino/RBee/internal/ratelimit"
+	"github.com/pzaino/RBee/internal/security"
+
+	"golang.org/x/time/rate"
+)
+
+func bearerIdentityAuthenticator(*http.Request) (security.Principal, error) {
+	return security.Principal{
+		ID:       "test-principal",
+		Desktops: []string{testDesktopID},
+		Scopes:   []string{security.ScopeInputMouse, security.ScopeInputKeyboard},
+	}, nil
+}
+
+func serveCommandWithToken(t *testing.T, s *Server, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	return rr
+}
+
+func TestPreAuthLimitRejectsBeforeAuthentication(t *testing.T) {
+	backend := desktopfake.New()
+	admission := &fakeAdmission{}
+	var authCalls atomic.Int64
+	auth := security.AuthenticatorFunc(func(*http.Request) (security.Principal, error) {
+		authCalls.Add(1)
+		return security.Principal{
+			ID:       "test-principal",
+			Desktops: []string{testDesktopID},
+			Scopes:   []string{security.ScopeInputMouse},
+		}, nil
+	})
+	s := newTestServerWithAuth(t, backend, admission, auth)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	req.RemoteAddr = "203.0.113.7:4567"
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusTooManyRequests)
+	}
+	if got := authCalls.Load(); got != 0 {
+		t.Fatalf("authenticator calls = %d, want 0 before pre-auth admission", got)
+	}
+	if ops := backend.Operations(); len(ops) != 0 {
+		t.Fatalf("desktop backend was called after pre-auth rejection: %v", ops)
+	}
+	preAuthKeys, _ := admission.keys()
+	if !slices.Equal(preAuthKeys, []string{"203.0.113.7"}) {
+		t.Fatalf("pre-auth keys = %v, want the connection source", preAuthKeys)
+	}
+}
+
+func TestAuthenticationFailureSkipsPostAuthBudgets(t *testing.T) {
+	admission := permissiveAdmission()
+	s := newTestServerWithAuth(t, desktopfake.New(), admission, security.AuthenticatorFunc(denyAuthenticator))
+
+	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
+	}
+
+	preAuth, principal, global := admission.counts()
+	if preAuth != 1 {
+		t.Fatalf("pre-auth calls = %d, want 1", preAuth)
+	}
+	if principal != 0 || global != 0 {
+		t.Fatalf("post-auth calls = principal %d, global %d; want 0", principal, global)
+	}
+}
+
+func TestForwardedHeadersDoNotSelectPreAuthKey(t *testing.T) {
+	admission := permissiveAdmission()
+	s := newTestServer(t, desktopfake.New(), admission)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	req.RemoteAddr = "203.0.113.7:4567"
+	req.Header.Set("X-Forwarded-For", "198.51.100.9")
+	req.Header.Set("X-Real-IP", "198.51.100.10")
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	preAuthKeys, _ := admission.keys()
+	if !slices.Equal(preAuthKeys, []string{"203.0.113.7"}) {
+		t.Fatalf("pre-auth keys = %v, want the connection source", preAuthKeys)
+	}
+}
+
+func TestPrincipalBudgetsAreIndependentOverHTTP(t *testing.T) {
+	limits, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rate.Limit(1_000_000),
+		PreAuthBurst:          1000,
+		PerPrincipalPerSecond: rate.Limit(0.000001),
+		PerPrincipalBurst:     1,
+		GlobalPerSecond:       rate.Limit(1_000_000),
+		GlobalBurst:           1000,
+	})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+
+	auth := security.AuthenticatorFunc(func(r *http.Request) (security.Principal, error) {
+		identity := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if identity == "" {
+			return security.Principal{}, errors.New("missing identity")
+		}
+		return security.Principal{
+			ID:       identity,
+			Desktops: []string{testDesktopID},
+			Scopes:   []string{security.ScopeInputMouse},
+		}, nil
+	})
+	backend := desktopfake.New()
+	s := newTestServerWithAuth(t, backend, limits, auth)
+
+	if rr := serveCommandWithToken(t, s, "engine-alpha", `{"action":"click"}`); rr.Code != http.StatusOK {
+		t.Fatalf("alpha first status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if rr := serveCommandWithToken(t, s, "engine-alpha", `{"action":"click"}`); rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("alpha second status = %d, want %d", rr.Code, http.StatusTooManyRequests)
+	}
+	if rr := serveCommandWithToken(t, s, "engine-beta", `{"action":"click"}`); rr.Code != http.StatusOK {
+		t.Fatalf("beta first status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if ops := backend.Operations(); len(ops) != 2 {
+		t.Fatalf("backend operations = %d, want 2 successful commands", len(ops))
+	}
+}
+
+func TestGlobalBudgetIsSharedOverHTTP(t *testing.T) {
+	limits, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rate.Limit(1_000_000),
+		PreAuthBurst:          1000,
+		PerPrincipalPerSecond: rate.Limit(1_000_000),
+		PerPrincipalBurst:     1000,
+		GlobalPerSecond:       rate.Limit(0.000001),
+		GlobalBurst:           1,
+	})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+
+	auth := security.AuthenticatorFunc(func(r *http.Request) (security.Principal, error) {
+		identity := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if identity == "" {
+			return security.Principal{}, errors.New("missing identity")
+		}
+		return security.Principal{
+			ID:       identity,
+			Desktops: []string{testDesktopID},
+			Scopes:   []string{security.ScopeInputMouse},
+		}, nil
+	})
+	backend := desktopfake.New()
+	s := newTestServerWithAuth(t, backend, limits, auth)
+
+	if rr := serveCommandWithToken(t, s, "engine-alpha", `{"action":"click"}`); rr.Code != http.StatusOK {
+		t.Fatalf("alpha status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if rr := serveCommandWithToken(t, s, "engine-beta", `{"action":"click"}`); rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("beta status = %d, want %d", rr.Code, http.StatusTooManyRequests)
+	}
+	if ops := backend.Operations(); len(ops) != 1 {
+		t.Fatalf("backend operations = %d, want 1", len(ops))
+	}
+}
+
+func TestPrincipalRateLimitLogIsStructured(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	admission := &fakeAdmission{preAuthAllowed: true, principalAllowed: false, globalAllowed: true}
+
+	s, err := New(desktopfake.New(), admission, logger, testCleanup, security.AuthenticatorFunc(bearerIdentityAuthenticator), testDesktopID)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusTooManyRequests)
+	}
+
+	_, principal, global := admission.counts()
+	if principal != 1 || global != 0 {
+		t.Fatalf("admission calls = principal %d, global %d; want 1 and 0", principal, global)
+	}
+
+	logged := logBuf.String()
+	for _, want := range []string{`"msg":"rate limit exceeded"`, `"scope":"principal"`, `"principal":"test-principal"`} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log %q does not contain %q", logged, want)
+		}
+	}
+	if strings.Contains(logged, "click") {
+		t.Fatalf("rate-limit log contains request data: %q", logged)
+	}
+}
+
+func TestRequestSourceUsesConnectionAddress(t *testing.T) {
+	tests := []struct {
+		remoteAddr string
+		want       string
+	}{
+		{remoteAddr: "192.0.2.1:1234", want: "192.0.2.1"},
+		{remoteAddr: "[2001:db8::1]:443", want: "2001:db8::1"},
+		{remoteAddr: "not-a-host-port", want: "not-a-host-port"},
+		{remoteAddr: "", want: "unknown"},
+	}
+
+	for _, tt := range tests {
+		req := httptest.NewRequest(http.MethodPost, "/v1/rb", nil)
+		req.RemoteAddr = tt.remoteAddr
+		if got := requestSource(req); got != tt.want {
+			t.Fatalf("requestSource(%q) = %q, want %q", tt.remoteAddr, got, tt.want)
+		}
+	}
+}
+
+func TestAuthenticatedLimitRequiresPrincipalInContext(t *testing.T) {
+	admission := permissiveAdmission()
+	s := newTestServer(t, desktopfake.New(), admission)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	rr := httptest.NewRecorder()
+	s.authenticatedLimitMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("next handler was called without a principal")
+	})).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
+	}
+}

@@ -170,6 +170,27 @@ do not call the native desktop backend, and readiness is independent of whether
 a lease currently exists. Current readiness reflects startup initialisation, not
 a continuing display probe.
 
+## Rate limiting
+
+The command route is admitted in three stages:
+
+1. `rate_limit.pre_auth_per_second` and `rate_limit.pre_auth_burst` bound each
+   connection source before authentication. The source is the TCP peer address;
+   forwarding headers are not trusted.
+2. `rate_limit.per_client` and `rate_limit.burst` bound each authenticated
+   principal independently.
+3. `rate_limit.global_per_second` and `rate_limit.global_burst` cap all
+   authenticated command requests on the server.
+
+A rejected request receives 429 before decoding or executing a command. Health
+probes are exempt. Keyed limiter state is held in memory and bounded to
+4096 keys per stage; entries idle for ten minutes are reclaimed when the table
+reaches capacity.
+
+`-ratelimit RATE,BURST` overrides the per-principal budget only; the
+pre-authentication and global budgets are configured through the file or
+environment.
+
 ## Validation
 
 The loader rejects:

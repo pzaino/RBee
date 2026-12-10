@@ -23,14 +23,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync/atomic"
 
 	"github.com/pzaino/RBee/internal/authz"
 	"github.com/pzaino/RBee/internal/desktop"
 	"github.com/pzaino/RBee/internal/security"
-
-	"golang.org/x/time/rate"
 )
 
 type command struct {
@@ -40,11 +39,19 @@ type command struct {
 	Y      int    `json:"y"`
 }
 
+// Admission bounds command traffic. The pre-authentication stage keys by
+// connection source; the other stages apply only to authenticated requests.
+type Admission interface {
+	AllowPreAuth(source string) bool
+	AllowPrincipal(principalID string) bool
+	AllowGlobal() bool
+}
+
 // Server owns the legacy HTTP routes, the injected desktop backend, the
-// per-instance request limiter and the structured logger.
+// admission stages and the structured logger.
 type Server struct {
 	backend    desktop.Backend
-	limiter    *rate.Limiter
+	admission  Admission
 	logger     *slog.Logger
 	cleanup    func(context.Context) error
 	auth       security.Authenticator
@@ -57,12 +64,12 @@ type Server struct {
 // New validates the injected dependencies and builds one dedicated mux.
 // desktopID is the configured desktop identity that principals must be
 // granted to use the command route.
-func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cleanup func(context.Context) error, auth security.Authenticator, desktopID string) (*Server, error) {
+func New(backend desktop.Backend, admission Admission, logger *slog.Logger, cleanup func(context.Context) error, auth security.Authenticator, desktopID string) (*Server, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("nil desktop backend")
 	}
-	if limiter == nil {
-		return nil, fmt.Errorf("nil rate limiter")
+	if admission == nil {
+		return nil, fmt.Errorf("nil admission controller")
 	}
 	if logger == nil {
 		return nil, fmt.Errorf("nil logger")
@@ -78,10 +85,10 @@ func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cl
 		return nil, fmt.Errorf("invalid desktop id: %w", err)
 	}
 
-	s := &Server{backend: backend, limiter: limiter, logger: logger, cleanup: cleanup, auth: auth, authorizer: authorizer}
+	s := &Server{backend: backend, admission: admission, logger: logger, cleanup: cleanup, auth: auth, authorizer: authorizer}
 	s.accepting.Store(true)
 	s.mux = http.NewServeMux()
-	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.authMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler)))))
+	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(http.HandlerFunc(s.commandHandler))))))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	return s, nil
@@ -158,16 +165,59 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// rateLimitMiddleware is a middleware for rate limiting.
-func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
+// preAuthLimitMiddleware bounds traffic from one connection source before any
+// authentication work is performed.
+func (s *Server) preAuthLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.limiter.Allow() {
-			s.logger.Debug("rate limit exceeded")
-			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		if !s.admission.AllowPreAuth(requestSource(r)) {
+			s.rejectRateLimit(w, "pre_auth")
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// authenticatedLimitMiddleware applies the independent per-principal budget
+// before the shared global budget, so one exhausted identity does not consume
+// global capacity.
+func (s *Server) authenticatedLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		principal, ok := security.PrincipalFromContext(r.Context())
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if !s.admission.AllowPrincipal(principal.ID) {
+			s.rejectRateLimit(w, "principal", "principal", principal.ID)
+			return
+		}
+		if !s.admission.AllowGlobal() {
+			s.rejectRateLimit(w, "global")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) rejectRateLimit(w http.ResponseWriter, scope string, attrs ...any) {
+	args := make([]any, 0, 2+len(attrs))
+	args = append(args, "scope", scope)
+	args = append(args, attrs...)
+	s.logger.Debug("rate limit exceeded", args...)
+	http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+}
+
+// requestSource returns the connection's source host. Forwarding headers are
+// deliberately not trusted.
+func requestSource(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "unknown"
 }
 
 // securityHeadersMiddleware adds security-related headers to responses.

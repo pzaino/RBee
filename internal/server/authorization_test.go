@@ -38,7 +38,7 @@ func principalAuthenticator(id string, desktops, scopes []string) security.Authe
 func TestCommandRequiresDesktopGrant(t *testing.T) {
 	backend := desktopfake.New()
 	auth := principalAuthenticator("engine-1", []string{"other-desktop"}, []string{security.ScopeInputMouse, security.ScopeInputKeyboard})
-	s := newTestServerWithAuth(t, backend, permissiveLimiter(), auth)
+	s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusForbidden {
@@ -69,7 +69,7 @@ func TestCommandRequiresActionScope(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			backend := desktopfake.New()
 			auth := principalAuthenticator("engine-1", []string{testDesktopID}, tt.scopes)
-			s := newTestServerWithAuth(t, backend, permissiveLimiter(), auth)
+			s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
 			rr := serveServer(t, s, http.MethodPost, `{"action":"`+tt.action+`"}`)
 			if rr.Code != http.StatusForbidden {
@@ -85,7 +85,7 @@ func TestCommandRequiresActionScope(t *testing.T) {
 func TestCommandWithGrantedScopeReachesBackend(t *testing.T) {
 	backend := desktopfake.New()
 	auth := principalAuthenticator("engine-1", []string{testDesktopID}, []string{security.ScopeInputMouse})
-	s := newTestServerWithAuth(t, backend, permissiveLimiter(), auth)
+	s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusOK {
@@ -103,7 +103,7 @@ func TestCommandWithGrantedScopeReachesBackend(t *testing.T) {
 func TestUnknownActionIsRejectedWithoutExecution(t *testing.T) {
 	backend := desktopfake.New()
 	auth := principalAuthenticator("engine-1", []string{testDesktopID}, []string{security.ScopeInputMouse, security.ScopeInputKeyboard})
-	s := newTestServerWithAuth(t, backend, permissiveLimiter(), auth)
+	s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"not_an_action"}`)
 	if rr.Code != http.StatusInternalServerError {
@@ -130,7 +130,7 @@ func TestExecuteCommandRejectsUnknownAction(t *testing.T) {
 
 func TestCommandRequiresAuthenticatedPrincipalInContext(t *testing.T) {
 	backend := desktopfake.New()
-	s := newTestServer(t, backend, permissiveLimiter())
+	s := newTestServer(t, backend, permissiveAdmission())
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
 	rr := httptest.NewRecorder()
@@ -150,7 +150,7 @@ func TestForbiddenCommandIsLoggedWithoutCredentialData(t *testing.T) {
 	backend := desktopfake.New()
 	auth := principalAuthenticator("engine-denied", []string{"other-desktop"}, []string{security.ScopeInputMouse})
 
-	s, err := New(backend, permissiveLimiter(), logger, testCleanup, auth, testDesktopID)
+	s, err := New(backend, permissiveAdmission(), logger, testCleanup, auth, testDesktopID)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

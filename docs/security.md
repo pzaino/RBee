@@ -108,6 +108,20 @@ are rejected without a native call.
 Denied requests are logged with the principal identifier and action. Credential
 material is never logged.
 
+## Rate limiting
+
+The command route is admitted in three stages. A source-keyed limiter is applied
+before authentication, an independent per-principal budget follows
+authentication, and a shared global budget caps authenticated commands. A
+rejected request receives 429 and never reaches the desktop backend.
+
+The source key is the TCP peer address. `X-Forwarded-For`, `X-Real-IP` and
+similar forwarding headers are not trusted, because the listener is not placed
+behind a trusted proxy. Keyed limiter state is held in memory and bounded to
+4096 keys per stage; entries idle for ten minutes are reclaimed when the table
+reaches capacity, so source churn cannot grow it without limit. Health probes
+are exempt from all three stages.
+
 ## mTLS identities
 
 The `mtls` profile requires a client certificate chain that verifies against

@@ -24,13 +24,12 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/pzaino/RBee/internal/desktop"
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 	"github.com/pzaino/RBee/internal/security"
-
-	"golang.org/x/time/rate"
 )
 
 const testDesktopID = "test-desktop"
@@ -51,43 +50,90 @@ func testCleanup(context.Context) error {
 	return nil
 }
 
-func newTestServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter) *Server {
-	t.Helper()
-	return newTestServerWithLogger(t, backend, limiter, testLogger())
+type fakeAdmission struct {
+	mu               sync.Mutex
+	preAuthAllowed   bool
+	principalAllowed bool
+	globalAllowed    bool
+	preAuthKeys      []string
+	principalKeys    []string
+	preAuthCalls     int
+	principalCalls   int
+	globalCalls      int
 }
 
-func newTestServerWithLogger(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) *Server {
+func permissiveAdmission() *fakeAdmission {
+	return &fakeAdmission{preAuthAllowed: true, principalAllowed: true, globalAllowed: true}
+}
+
+func (f *fakeAdmission) AllowPreAuth(source string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.preAuthCalls++
+	f.preAuthKeys = append(f.preAuthKeys, source)
+	return f.preAuthAllowed
+}
+
+func (f *fakeAdmission) AllowPrincipal(principalID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.principalCalls++
+	f.principalKeys = append(f.principalKeys, principalID)
+	return f.principalAllowed
+}
+
+func (f *fakeAdmission) AllowGlobal() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.globalCalls++
+	return f.globalAllowed
+}
+
+func (f *fakeAdmission) counts() (preAuth, principal, global int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.preAuthCalls, f.principalCalls, f.globalCalls
+}
+
+func (f *fakeAdmission) keys() (preAuth []string, principal []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.preAuthKeys...), append([]string(nil), f.principalKeys...)
+}
+
+func newTestServer(t *testing.T, backend desktop.Backend, admission Admission) *Server {
+	t.Helper()
+	return newTestServerWithLogger(t, backend, admission, testLogger())
+}
+
+func newTestServerWithLogger(t *testing.T, backend desktop.Backend, admission Admission, logger *slog.Logger) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testDesktopID)
+	s, err := New(backend, admission, logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testDesktopID)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	return s
 }
 
-func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, cleanup func(context.Context) error) *Server {
+func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, admission Admission, cleanup func(context.Context) error) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, testLogger(), cleanup, security.AuthenticatorFunc(allowAuthenticator), testDesktopID)
+	s, err := New(backend, admission, testLogger(), cleanup, security.AuthenticatorFunc(allowAuthenticator), testDesktopID)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	return s
 }
 
-func newTestServerWithAuth(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, auth security.Authenticator) *Server {
+func newTestServerWithAuth(t *testing.T, backend desktop.Backend, admission Admission, auth security.Authenticator) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, testLogger(), testCleanup, auth, testDesktopID)
+	s, err := New(backend, admission, testLogger(), testCleanup, auth, testDesktopID)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	return s
-}
-
-func permissiveLimiter() *rate.Limiter {
-	return rate.NewLimiter(rate.Limit(1000), 1000)
 }
 
 func serveRequest(t *testing.T, s *Server, method, path, body string) *httptest.ResponseRecorder {
@@ -107,33 +153,33 @@ func serveServer(t *testing.T, s *Server, method, body string) *httptest.Respons
 
 func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	return serveServer(t, newTestServer(t, backend, permissiveLimiter()), method, body)
+	return serveServer(t, newTestServer(t, backend, permissiveAdmission()), method, body)
 }
 
 func TestNewRejectsNilDependencies(t *testing.T) {
 	auth := security.AuthenticatorFunc(allowAuthenticator)
-	if _, err := New(nil, permissiveLimiter(), testLogger(), testCleanup, auth, testDesktopID); err == nil {
+	if _, err := New(nil, permissiveAdmission(), testLogger(), testCleanup, auth, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil desktop backend")
 	}
 	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup, auth, testDesktopID); err == nil {
-		t.Fatal("New accepted a nil rate limiter")
+		t.Fatal("New accepted a nil admission controller")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), nil, testCleanup, auth, testDesktopID); err == nil {
+	if _, err := New(desktopfake.New(), permissiveAdmission(), nil, testCleanup, auth, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil logger")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), nil, auth, testDesktopID); err == nil {
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), nil, auth, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil cleanup hook")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), testCleanup, nil, testDesktopID); err == nil {
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, nil, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil authenticator")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), testCleanup, auth, "  "); err == nil {
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, "  "); err == nil {
 		t.Fatal("New accepted a blank desktop id")
 	}
 }
 
 func TestServerUsesDedicatedMux(t *testing.T) {
-	s := newTestServer(t, desktopfake.New(), permissiveLimiter())
+	s := newTestServer(t, desktopfake.New(), permissiveAdmission())
 	if s.Handler() == http.DefaultServeMux {
 		t.Fatal("server reused http.DefaultServeMux")
 	}
@@ -152,7 +198,7 @@ func TestServerUsesDedicatedMux(t *testing.T) {
 
 func TestUnauthenticatedCommandRejected(t *testing.T) {
 	backend := desktopfake.New()
-	s := newTestServerWithAuth(t, backend, permissiveLimiter(), security.AuthenticatorFunc(denyAuthenticator))
+	s := newTestServerWithAuth(t, backend, permissiveAdmission(), security.AuthenticatorFunc(denyAuthenticator))
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusUnauthorized {
@@ -174,7 +220,7 @@ func TestUnauthenticatedCommandRejected(t *testing.T) {
 
 func TestHealthEndpoints(t *testing.T) {
 	backend := desktopfake.New()
-	s := newTestServer(t, backend, permissiveLimiter())
+	s := newTestServer(t, backend, permissiveAdmission())
 
 	rr := serveRequest(t, s, http.MethodGet, "/healthz", "")
 	if rr.Code != http.StatusOK {
@@ -218,7 +264,7 @@ func TestHealthEndpoints(t *testing.T) {
 
 func TestBeginShutdownRejectsNewCommands(t *testing.T) {
 	backend := desktopfake.New()
-	s := newTestServerWithCleanup(t, backend, permissiveLimiter(), testCleanup)
+	s := newTestServerWithCleanup(t, backend, permissiveAdmission(), testCleanup)
 	s.SetReady(true)
 
 	if rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusOK {
@@ -249,7 +295,7 @@ func TestBeginShutdownRejectsNewCommands(t *testing.T) {
 func TestCleanupHook(t *testing.T) {
 	cleanupErr := errors.New("cleanup failed")
 	called := false
-	s := newTestServerWithCleanup(t, desktopfake.New(), permissiveLimiter(), func(context.Context) error {
+	s := newTestServerWithCleanup(t, desktopfake.New(), permissiveAdmission(), func(context.Context) error {
 		called = true
 		return cleanupErr
 	})
@@ -264,7 +310,7 @@ func TestCleanupHook(t *testing.T) {
 }
 
 func TestHealthMethods(t *testing.T) {
-	s := newTestServer(t, desktopfake.New(), permissiveLimiter())
+	s := newTestServer(t, desktopfake.New(), permissiveAdmission())
 
 	for _, path := range []string{"/healthz", "/readyz"} {
 		rr := serveRequest(t, s, http.MethodPost, path, "")
@@ -277,8 +323,8 @@ func TestHealthMethods(t *testing.T) {
 	}
 }
 
-func TestHealthEndpointsAreNotRateLimited(t *testing.T) {
-	s := newTestServer(t, desktopfake.New(), rate.NewLimiter(rate.Limit(0), 0))
+func TestHealthEndpointsBypassAdmission(t *testing.T) {
+	s := newTestServer(t, desktopfake.New(), &fakeAdmission{})
 
 	if rr := serveRequest(t, s, http.MethodGet, "/healthz", ""); rr.Code != http.StatusOK {
 		t.Fatalf("healthz status = %d, want %d", rr.Code, http.StatusOK)
@@ -288,16 +334,20 @@ func TestHealthEndpointsAreNotRateLimited(t *testing.T) {
 	}
 }
 
-func TestServerRateLimiterIsPerInstance(t *testing.T) {
+func TestServerAdmissionIsPerInstance(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	blockedBackend := desktopfake.New()
-	blocked := newTestServerWithLogger(t, blockedBackend, rate.NewLimiter(rate.Limit(0), 0), logger)
+	blocked := newTestServerWithLogger(t, blockedBackend, &fakeAdmission{
+		preAuthAllowed:   true,
+		principalAllowed: true,
+		globalAllowed:    false,
+	}, logger)
 
 	rr := serveServer(t, blocked, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusTooManyRequests {
-		t.Fatalf("blocked limiter status = %d, want %d", rr.Code, http.StatusTooManyRequests)
+		t.Fatalf("blocked admission status = %d, want %d", rr.Code, http.StatusTooManyRequests)
 	}
 	if got := blockedBackend.Operations(); len(got) != 0 {
 		t.Fatalf("backend operations after rate rejection = %#v, want none", got)
@@ -312,11 +362,11 @@ func TestServerRateLimiterIsPerInstance(t *testing.T) {
 	}
 
 	allowedBackend := desktopfake.New()
-	allowed := newTestServer(t, allowedBackend, permissiveLimiter())
+	allowed := newTestServer(t, allowedBackend, permissiveAdmission())
 
 	rr = serveServer(t, allowed, http.MethodPost, `{"action":"click"}`)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("allowed limiter status = %d, want %d", rr.Code, http.StatusOK)
+		t.Fatalf("allowed admission status = %d, want %d", rr.Code, http.StatusOK)
 	}
 	want := []desktopfake.Operation{{Name: desktopfake.OpClick, Button: desktop.ButtonLeft}}
 	if got := allowedBackend.Operations(); !slices.Equal(got, want) {
@@ -327,8 +377,8 @@ func TestServerRateLimiterIsPerInstance(t *testing.T) {
 func TestServerDispatchesToInjectedBackends(t *testing.T) {
 	firstBackend := desktopfake.New()
 	secondBackend := desktopfake.New()
-	firstServer := newTestServer(t, firstBackend, permissiveLimiter())
-	secondServer := newTestServer(t, secondBackend, permissiveLimiter())
+	firstServer := newTestServer(t, firstBackend, permissiveAdmission())
+	secondServer := newTestServer(t, secondBackend, permissiveAdmission())
 
 	if rr := serveServer(t, firstServer, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusOK {
 		t.Fatalf("first server status = %d, want %d", rr.Code, http.StatusOK)
