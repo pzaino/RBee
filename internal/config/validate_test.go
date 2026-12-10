@@ -51,6 +51,13 @@ func TestValidateRejectsInvalidConfiguration(t *testing.T) {
 			c.Security.KeyFile = "/certs/server.key"
 			c.Security.CAFile = ""
 		}, want: "mtls"},
+		{name: "mtls missing credentials", mutate: func(c *Config) {
+			c.Security.Mode = "mtls"
+			c.Security.CertFile = "/certs/server.crt"
+			c.Security.KeyFile = "/certs/server.key"
+			c.Security.CAFile = "/certs/ca.crt"
+			c.Security.CredentialsFile = ""
+		}, want: "credentials_file"},
 		{name: "local token missing credentials", mutate: func(c *Config) { c.Security.CredentialsFile = "" }, want: "local_token"},
 		{name: "empty desktop id", mutate: func(c *Config) { c.Desktop.ID = "" }, want: "desktop.id"},
 		{name: "queue zero", mutate: func(c *Config) { c.Execution.QueueCapacity = 0 }, want: "queue_capacity"},

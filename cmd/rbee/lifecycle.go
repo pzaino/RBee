@@ -17,11 +17,13 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/pzaino/RBee/internal/config"
@@ -53,6 +55,20 @@ func loadTLSConfig(cfg config.SecurityConfig) (*tls.Config, error) {
 			return nil, fmt.Errorf("load TLS key pair: %w", err)
 		}
 		return tlsConfigForCertificate(certificate), nil
+	case "mtls":
+		certificate, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load TLS key pair: %w", err)
+		}
+		caPEM, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read client CA: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("client CA contains no certificates")
+		}
+		return mtlsConfigForCertificate(certificate, pool), nil
 	default:
 		return nil, fmt.Errorf("unsupported TLS mode %q", cfg.Mode)
 	}
@@ -63,6 +79,13 @@ func tlsConfigForCertificate(certificate tls.Certificate) *tls.Config {
 		Certificates: []tls.Certificate{certificate},
 		MinVersion:   tls.VersionTLS12,
 	}
+}
+
+func mtlsConfigForCertificate(certificate tls.Certificate, clientCAs *x509.CertPool) *tls.Config {
+	cfg := tlsConfigForCertificate(certificate)
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	cfg.ClientCAs = clientCAs
+	return cfg
 }
 
 func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConfig *tls.Config, shutdownTimeout, cleanupTimeout time.Duration, coordinator shutdownCoordinator) error {

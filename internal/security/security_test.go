@@ -17,6 +17,8 @@ package security
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -51,6 +53,25 @@ func credentialJSON(id, hash string) string {
 			}
 		]
 	}`, id, hash)
+}
+
+func certificateCredentialJSON(id, fingerprint string) string {
+	return fmt.Sprintf(`{
+		"version": 1,
+		"certificates": [
+			{
+				"id": %q,
+				"certificate_sha256": %q,
+				"desktops": ["vdi-1"],
+				"scopes": ["desktop.read", "lease.manage", "input.mouse", "input.keyboard"]
+			}
+		]
+	}`, id, fingerprint)
+}
+
+func certificateFingerprint(certificate *x509.Certificate) string {
+	sum := sha256.Sum256(certificate.Raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func writeFile(t *testing.T, content string, mode os.FileMode) string {
@@ -140,6 +161,91 @@ func TestAuthenticateIsCaseInsensitiveForScheme(t *testing.T) {
 	}
 }
 
+func TestLoadMTLSAuthenticator(t *testing.T) {
+	clientCert := &x509.Certificate{Raw: []byte("client-certificate-der")}
+	path := writeFile(t, certificateCredentialJSON("engine-mtls", certificateFingerprint(clientCert)), 0o600)
+
+	authenticator, err := LoadMTLSAuthenticator(path)
+	if err != nil {
+		t.Fatalf("LoadMTLSAuthenticator: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/rb", nil)
+	req.TLS = &tls.ConnectionState{
+		VerifiedChains: [][]*x509.Certificate{{clientCert}},
+	}
+	principal, err := authenticator.Authenticate(req)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	if principal.ID != "engine-mtls" {
+		t.Fatalf("principal id = %q", principal.ID)
+	}
+}
+
+func TestMTLSAuthenticatorRejectsUnverifiedOrUnknownCertificates(t *testing.T) {
+	clientCert := &x509.Certificate{Raw: []byte("client-certificate-der")}
+	unknownCert := &x509.Certificate{Raw: []byte("unknown-certificate-der")}
+	path := writeFile(t, certificateCredentialJSON("engine-mtls", certificateFingerprint(clientCert)), 0o600)
+	authenticator, err := LoadMTLSAuthenticator(path)
+	if err != nil {
+		t.Fatalf("LoadMTLSAuthenticator: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		tls  *tls.ConnectionState
+	}{
+		{name: "no TLS state"},
+		{name: "no verified chain", tls: &tls.ConnectionState{}},
+		{name: "empty verified chain", tls: &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{}}}},
+		{name: "unknown certificate", tls: &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{unknownCert}}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/rb", nil)
+			req.TLS = tt.tls
+			req.Header.Set("Authorization", "Bearer "+testToken)
+			if _, err := authenticator.Authenticate(req); !errors.Is(err, ErrUnauthenticated) {
+				t.Fatalf("Authenticate error = %v, want ErrUnauthenticated", err)
+			}
+		})
+	}
+}
+
+func TestMTLSCredentialsValidation(t *testing.T) {
+	clientCert := &x509.Certificate{Raw: []byte("client-certificate-der")}
+	fingerprint := certificateFingerprint(clientCert)
+
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{name: "no certificates", content: `{"version": 1}`, want: "at least one certificate"},
+		{name: "invalid id", content: certificateCredentialJSON("bad id", fingerprint), want: "invalid certificate principal id"},
+		{name: "invalid fingerprint", content: certificateCredentialJSON("engine-mtls", "bad"), want: "certificate_sha256"},
+		{name: "duplicate digest", content: fmt.Sprintf(`{"version":1,"certificates":[
+			{"id":"engine-one","certificate_sha256":%q,"desktops":["vdi-1"],"scopes":["desktop.read"]},
+			{"id":"engine-two","certificate_sha256":%q,"desktops":["vdi-2"],"scopes":["desktop.read"]}
+		]}`, fingerprint, fingerprint), want: "duplicate certificate digest"},
+		{name: "unknown scope", content: `{"version":1,"certificates":[{"id":"engine-mtls","certificate_sha256":"` + fingerprint + `","desktops":["vdi-1"],"scopes":["desktop.write"]}]}`, want: "unsupported scope"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeFile(t, tt.content, 0o600)
+			_, err := LoadMTLSAuthenticator(path)
+			if err == nil {
+				t.Fatal("LoadMTLSAuthenticator unexpectedly succeeded")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %q, want substring %q", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestCredentialsValidation(t *testing.T) {
 	hash := hashToken(testToken)
 	valid := credentialJSON("engine-1", hash)
@@ -222,7 +328,7 @@ func TestLoadProfile(t *testing.T) {
 		want Mode
 	}{
 		{name: "tls token", cfg: config.SecurityConfig{Mode: "tls_token", CertFile: cert, KeyFile: key, CredentialsFile: credentials}, want: ModeTLSToken},
-		{name: "mtls", cfg: config.SecurityConfig{Mode: "mtls", CertFile: cert, KeyFile: key, CAFile: ca}, want: ModeMTLS},
+		{name: "mtls", cfg: config.SecurityConfig{Mode: "mtls", CertFile: cert, KeyFile: key, CAFile: ca, CredentialsFile: credentials}, want: ModeMTLS},
 		{name: "local token", cfg: config.SecurityConfig{Mode: "local_token", CredentialsFile: credentials}, want: ModeLocalToken},
 	}
 	for _, tt := range tests {
@@ -257,18 +363,43 @@ func TestLoadProfileRejectsMissingFiles(t *testing.T) {
 	}
 }
 
+func TestLoadProfileRejectsMissingMTLSCredentials(t *testing.T) {
+	cert := writeFile(t, "certificate", 0o600)
+	key := writeFile(t, "key", 0o600)
+	ca := writeFile(t, "ca", 0o600)
+	_, err := LoadProfile(config.SecurityConfig{
+		Mode:     "mtls",
+		CertFile: cert,
+		KeyFile:  key,
+		CAFile:   ca,
+	})
+	if err == nil || !strings.Contains(err.Error(), "credentials") {
+		t.Fatalf("LoadProfile error = %v, want missing credentials", err)
+	}
+}
+
 func TestNewAuthenticator(t *testing.T) {
 	credentials := writeCredentials(t)
 	authenticator, err := NewAuthenticator(Profile{Mode: ModeLocalToken, CredentialsFile: credentials})
 	if err != nil {
-		t.Fatalf("NewAuthenticator: %v", err)
+		t.Fatalf("NewAuthenticator token: %v", err)
 	}
 	if authenticator == nil {
-		t.Fatal("NewAuthenticator returned nil")
+		t.Fatal("NewAuthenticator returned nil for token profile")
+	}
+
+	clientCert := &x509.Certificate{Raw: []byte("client-certificate-der")}
+	mtlsCredentials := writeFile(t, certificateCredentialJSON("engine-mtls", certificateFingerprint(clientCert)), 0o600)
+	authenticator, err = NewAuthenticator(Profile{Mode: ModeMTLS, CredentialsFile: mtlsCredentials})
+	if err != nil {
+		t.Fatalf("NewAuthenticator mtls: %v", err)
+	}
+	if authenticator == nil {
+		t.Fatal("NewAuthenticator returned nil for mtls profile")
 	}
 
 	if _, err := NewAuthenticator(Profile{Mode: ModeMTLS}); err == nil {
-		t.Fatal("NewAuthenticator unexpectedly accepted mtls")
+		t.Fatal("NewAuthenticator unexpectedly accepted mtls without mappings")
 	}
 }
 

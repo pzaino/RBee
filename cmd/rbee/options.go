@@ -133,8 +133,5 @@ func startupPolicyError(cfg config.Config) error {
 	if cfg.Server.AllowRemote {
 		return fmt.Errorf("remote access is not enabled in this build; keep server.allow_remote false")
 	}
-	if cfg.Security.Mode == "mtls" {
-		return fmt.Errorf("security mode mtls is not implemented yet")
-	}
 	return nil
 }

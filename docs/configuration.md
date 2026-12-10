@@ -34,12 +34,13 @@ values. Malformed ports, rates, durations and unknown `-sslmode` values are
 startup errors. Secrets and token material are never accepted as command-line
 values; use restricted credential files.
 
-In this revision, `server.allow_remote=true` is refused at startup and `mtls` is
-refused until client-certificate verification is implemented. Token
+In this revision, `server.allow_remote=true` is refused at startup. Token
 authentication is enforced for the legacy command route; the credentials file
-must exist, be non-empty and not be accessible by group or other users. Desktop
-grants and scopes are loaded but not yet enforced, so the service must remain
-loopback-only and is not a production security boundary. See `docs/security.md`.
+must exist, be non-empty and not be accessible by group or other users. mTLS
+verifies client certificates against `ca_file` and maps their fingerprints
+through the `certificates` section of `credentials_file`. Desktop grants and
+scopes are loaded but not yet enforced, so the service must remain loopback-only
+and is not a production security boundary. See `docs/security.md`.
 
 ## File format
 
@@ -196,5 +197,6 @@ The loader rejects:
 `security.mode` accepts `tls_token`, `mtls` or `local_token`.
 
 - `tls_token` requires `cert_file`, `key_file` and `credentials_file`.
-- `mtls` requires `cert_file`, `key_file` and `ca_file`.
+- `mtls` requires `cert_file`, `key_file`, `ca_file` and `credentials_file`
+  containing certificate mappings.
 - `local_token` requires `credentials_file` and is loopback-only.

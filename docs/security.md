@@ -13,9 +13,9 @@ regular files, or, for credential files, accessible by group or other users.
 | `mtls` | TLS | client certificate from the configured CA |
 
 `local_token` is never accepted on a non-loopback listener. `tls_token` and
-`mtls` require TLS. In this revision, remote listeners and `mtls` are refused at
-startup until the remaining authorization and peer-verification work is
-complete.
+`mtls` require TLS. In this revision, remote listeners are refused at startup
+until the remaining authorization and lease work is complete; mTLS is accepted
+on loopback with verified client certificates.
 
 ## Listener checks
 
@@ -38,6 +38,14 @@ The credentials file is a single strict JSON object:
       "desktops": ["vdi-1"],
       "scopes": ["desktop.read", "lease.manage", "input.mouse", "input.keyboard"]
     }
+  ],
+  "certificates": [
+    {
+      "id": "engine-mtls-1",
+      "certificate_sha256": "64 lowercase hexadecimal characters",
+      "desktops": ["vdi-1"],
+      "scopes": ["desktop.read", "lease.manage", "input.mouse", "input.keyboard"]
+    }
   ]
 }
 ```
@@ -47,8 +55,10 @@ Rules:
 - unknown fields, extra documents and trailing data are rejected;
 - version must be `1`;
 - at least one principal is required;
-- principal IDs must be unique and match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`;
-- token digests must be unique;
+- principal IDs must be unique within each section and match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`;
+- token digests must be unique, and certificate digests must be unique;
+- every certificate principal follows the same desktop and scope rules as a
+  token principal;
 - each desktop list and scope list must be non-empty and free of duplicates;
 - the only accepted scopes are `desktop.read`, `lease.manage`, `input.mouse`
   and `input.keyboard`;
@@ -77,6 +87,27 @@ never echo the token.
 
 Health endpoints stay public and never call the native backend.
 
+## mTLS identities
+
+The `mtls` profile requires a client certificate chain that verifies against
+`security.ca_file`. The server uses `RequireAndVerifyClientCert`; a missing,
+untrusted or expired certificate fails the TLS handshake before HTTP routing.
+
+After verification, RBee maps the SHA-256 fingerprint of the verified leaf
+certificate's DER encoding to an explicitly provisioned principal in the
+`certificates` section of `credentials_file`. Common Name and Subject
+Alternative Name values are not used as identity. There is no bearer-token
+fallback for the mTLS profile.
+
+Compute a client certificate fingerprint with:
+
+```sh
+openssl x509 -in client.crt -outform DER | sha256sum | cut -d' ' -f1
+```
+
+Certificate mappings, trust roots and client certificates rotate and revoke by
+editing the files and restarting the service. There is no hot reload.
+
 ## TLS policy
 
 TLS listeners require version 1.2 or newer. TLS 1.3 is preferred through the
@@ -95,8 +126,10 @@ To rotate a token:
 3. distribute the new token through the trusted management channel;
 4. remove the old principal or digest and restart again.
 
-To revoke a token, remove its principal from the file and restart. A process
-restart terminates existing connections; there is no separate token-expiry or
+To revoke a token, remove its principal from the file and restart. Certificate
+mappings and trust roots follow the same restart-based model; replacing
+`ca_file` or a `certificates` entry requires a restart. A process restart
+terminates existing connections; there is no separate token-expiry or
 online-revocation mechanism yet.
 
 ## Current limitations
@@ -104,11 +137,13 @@ online-revocation mechanism yet.
 - The credentials file records desktop grants and scopes, but scope and desktop
   authorization checks are not yet enforced. A valid token can currently invoke
   the legacy command route.
-- Remote access and `mtls` are refused at startup.
+- Remote access is refused at startup; mTLS is currently loopback-only.
 - No lease binding exists yet.
-- Token rotation and revocation are restart-based; there is no hot reload or
-  token-expiry field.
-- TLS certificate trust, expiry and client-peer verification are not complete.
+- Token and certificate mapping rotation/revocation are restart-based; there is
+  no hot reload or token-expiry field.
+- Client certificate chain verification and expiry are enforced by TLS; server
+  certificate verification settings for production clients remain in the client
+  SDK work.
 - The service must remain loopback-only and is not a production security
   boundary until the remaining authentication, authorization and lease work is
   complete.

@@ -139,8 +139,8 @@ func TestStartupPolicyError(t *testing.T) {
 
 	mtls := cfg
 	mtls.Security.Mode = "mtls"
-	if err := startupPolicyError(mtls); err == nil {
-		t.Fatal("mtls unexpectedly allowed")
+	if err := startupPolicyError(mtls); err != nil {
+		t.Fatalf("mtls policy error = %v, want nil", err)
 	}
 }
 

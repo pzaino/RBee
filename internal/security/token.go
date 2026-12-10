@@ -86,8 +86,9 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 }
 
 type credentialsDocument struct {
-	Version    int                    `json:"version"`
-	Principals []credentialsPrincipal `json:"principals"`
+	Version      int                    `json:"version"`
+	Principals   []credentialsPrincipal `json:"principals"`
+	Certificates []certificatePrincipal `json:"certificates"`
 }
 
 type credentialsPrincipal struct {
@@ -95,6 +96,13 @@ type credentialsPrincipal struct {
 	TokenSHA256 string   `json:"token_sha256"`
 	Desktops    []string `json:"desktops"`
 	Scopes      []string `json:"scopes"`
+}
+
+type certificatePrincipal struct {
+	ID                string   `json:"id"`
+	CertificateSHA256 string   `json:"certificate_sha256"`
+	Desktops          []string `json:"desktops"`
+	Scopes            []string `json:"scopes"`
 }
 
 type tokenRecord struct {
@@ -157,7 +165,7 @@ func LoadTokenAuthenticator(path string) (*TokenAuthenticator, error) {
 			}
 		}
 
-		hash, err := decodeTokenHash(record.TokenSHA256)
+		hash, err := decodeHash(record.TokenSHA256, "token_sha256")
 		if err != nil {
 			return nil, fmt.Errorf("principal %q: %w", record.ID, err)
 		}
@@ -200,6 +208,94 @@ func (a *TokenAuthenticator) Authenticate(r *http.Request) (Principal, error) {
 	return *matched, nil
 }
 
+// MTLSAuthenticator maps a verified client certificate fingerprint to a
+// provisioned principal. It never falls back to bearer authentication.
+type MTLSAuthenticator struct {
+	principals map[[sha256.Size]byte]Principal
+}
+
+// LoadMTLSAuthenticator reads and validates certificate identity mappings.
+func LoadMTLSAuthenticator(path string) (*MTLSAuthenticator, error) {
+	if err := requireCredentialsFile(path); err != nil {
+		return nil, err
+	}
+	data, err := readCredentialsFile(path)
+	if err != nil {
+		return nil, err
+	}
+	document, err := decodeCredentials(data)
+	if err != nil {
+		return nil, err
+	}
+	if document.Version != 1 {
+		return nil, fmt.Errorf("credentials version must be 1")
+	}
+	if len(document.Certificates) == 0 {
+		return nil, fmt.Errorf("credentials must contain at least one certificate principal")
+	}
+
+	authenticator := &MTLSAuthenticator{
+		principals: make(map[[sha256.Size]byte]Principal, len(document.Certificates)),
+	}
+	seenIDs := make(map[string]bool, len(document.Certificates))
+
+	for _, record := range document.Certificates {
+		if !principalIDPattern.MatchString(record.ID) {
+			return nil, fmt.Errorf("credentials contain an invalid certificate principal id")
+		}
+		if seenIDs[record.ID] {
+			return nil, fmt.Errorf("credentials contain duplicate certificate principal id %q", record.ID)
+		}
+		seenIDs[record.ID] = true
+
+		if err := nonEmptyList(record.Desktops, "desktop grant"); err != nil {
+			return nil, fmt.Errorf("certificate principal %q: %w", record.ID, err)
+		}
+		if err := nonEmptyList(record.Scopes, "scope grant"); err != nil {
+			return nil, fmt.Errorf("certificate principal %q: %w", record.ID, err)
+		}
+		for _, scope := range record.Scopes {
+			if !validScope(scope) {
+				return nil, fmt.Errorf("certificate principal %q has unsupported scope %q", record.ID, scope)
+			}
+		}
+
+		hash, err := decodeHash(record.CertificateSHA256, "certificate_sha256")
+		if err != nil {
+			return nil, fmt.Errorf("certificate principal %q: %w", record.ID, err)
+		}
+		if _, exists := authenticator.principals[hash]; exists {
+			return nil, fmt.Errorf("credentials contain a duplicate certificate digest")
+		}
+		authenticator.principals[hash] = Principal{
+			ID:       record.ID,
+			Desktops: append([]string(nil), record.Desktops...),
+			Scopes:   append([]string(nil), record.Scopes...),
+		}
+	}
+
+	return authenticator, nil
+}
+
+// Authenticate maps the first leaf from the verified client chain to a
+// principal. Authorization headers are deliberately ignored.
+func (a *MTLSAuthenticator) Authenticate(r *http.Request) (Principal, error) {
+	if r == nil || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+		return Principal{}, ErrUnauthenticated
+	}
+	leaf := r.TLS.VerifiedChains[0][0]
+	if leaf == nil || len(leaf.Raw) == 0 {
+		return Principal{}, ErrUnauthenticated
+	}
+
+	fingerprint := sha256.Sum256(leaf.Raw)
+	principal, ok := a.principals[fingerprint]
+	if !ok {
+		return Principal{}, ErrUnauthenticated
+	}
+	return clonePrincipal(principal), nil
+}
+
 func readCredentialsFile(path string) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -239,14 +335,14 @@ func decodeCredentials(data []byte) (credentialsDocument, error) {
 	return document, nil
 }
 
-func decodeTokenHash(value string) ([sha256.Size]byte, error) {
+func decodeHash(value, field string) ([sha256.Size]byte, error) {
 	var hash [sha256.Size]byte
 	if len(value) != sha256.Size*2 {
-		return hash, fmt.Errorf("token_sha256 must be %d hexadecimal characters", sha256.Size*2)
+		return hash, fmt.Errorf("%s must be %d hexadecimal characters", field, sha256.Size*2)
 	}
 	decoded, err := hex.DecodeString(value)
 	if err != nil || len(decoded) != sha256.Size {
-		return hash, fmt.Errorf("token_sha256 is not valid hexadecimal")
+		return hash, fmt.Errorf("%s is not valid hexadecimal", field)
 	}
 	copy(hash[:], decoded)
 	return hash, nil

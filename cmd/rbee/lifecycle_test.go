@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -96,12 +97,26 @@ func TestTLSVersionPolicy(t *testing.T) {
 	}
 }
 
+func TestMTLSConfigRequiresClientCertificate(t *testing.T) {
+	clientCAs := x509.NewCertPool()
+	cfg := mtlsConfigForCertificate(tls.Certificate{}, clientCAs)
+	if cfg.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatalf("ClientAuth = %d, want RequireAndVerifyClientCert", cfg.ClientAuth)
+	}
+	if cfg.ClientCAs != clientCAs {
+		t.Fatal("ClientCAs was not applied")
+	}
+	if cfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("MinVersion = %d, want TLS 1.2", cfg.MinVersion)
+	}
+}
+
 func TestLoadTLSConfigRejectsUnsupportedMode(t *testing.T) {
 	security := config.Default().Security
-	security.Mode = "mtls"
+	security.Mode = "bogus"
 
 	if _, err := loadTLSConfig(security); err == nil {
-		t.Fatal("loadTLSConfig unexpectedly accepted mtls")
+		t.Fatal("loadTLSConfig unexpectedly accepted an unsupported mode")
 	}
 }
 

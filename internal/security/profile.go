@@ -77,6 +77,9 @@ func LoadProfile(cfg config.SecurityConfig) (Profile, error) {
 		if err := requireFile(profile.CAFile, "client CA"); err != nil {
 			return Profile{}, err
 		}
+		if err := requireCredentialsFile(profile.CredentialsFile); err != nil {
+			return Profile{}, err
+		}
 	case ModeLocalToken:
 		if err := requireCredentialsFile(profile.CredentialsFile); err != nil {
 			return Profile{}, err
@@ -88,14 +91,14 @@ func LoadProfile(cfg config.SecurityConfig) (Profile, error) {
 	return profile, nil
 }
 
-// NewAuthenticator builds the authenticator for a profile. mTLS remains an
-// explicit unsupported error until peer verification is implemented.
+// NewAuthenticator builds the authenticator for a profile. mTLS maps verified
+// certificate fingerprints and never falls back to bearer authentication.
 func NewAuthenticator(profile Profile) (Authenticator, error) {
 	switch profile.Mode {
 	case ModeTLSToken, ModeLocalToken:
 		return LoadTokenAuthenticator(profile.CredentialsFile)
 	case ModeMTLS:
-		return nil, fmt.Errorf("mtls authentication is not implemented")
+		return LoadMTLSAuthenticator(profile.CredentialsFile)
 	default:
 		return nil, fmt.Errorf("unsupported security mode %q", profile.Mode)
 	}

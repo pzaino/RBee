@@ -68,8 +68,8 @@ func (c Config) Validate() error {
 			return fmt.Errorf("security.mode tls_token requires cert_file, key_file and credentials_file")
 		}
 	case "mtls":
-		if c.Security.CertFile == "" || c.Security.KeyFile == "" || c.Security.CAFile == "" {
-			return fmt.Errorf("security.mode mtls requires cert_file, key_file and ca_file")
+		if c.Security.CertFile == "" || c.Security.KeyFile == "" || c.Security.CAFile == "" || c.Security.CredentialsFile == "" {
+			return fmt.Errorf("security.mode mtls requires cert_file, key_file, ca_file and credentials_file")
 		}
 	case "local_token":
 		if c.Security.CredentialsFile == "" {
