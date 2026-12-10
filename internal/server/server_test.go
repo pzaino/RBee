@@ -34,6 +34,14 @@ import (
 
 const testDesktopID = "test-desktop"
 
+func testServerConfig() Config {
+	return Config{
+		DesktopID:             testDesktopID,
+		MaxBodyBytes:          64 << 10,
+		MaxConcurrentRequests: 64,
+	}
+}
+
 func allowAuthenticator(*http.Request) (security.Principal, error) {
 	return security.Principal{ID: "test-principal", Desktops: []string{testDesktopID}, Scopes: []string{security.ScopeInputMouse, security.ScopeInputKeyboard}}, nil
 }
@@ -109,7 +117,7 @@ func newTestServer(t *testing.T, backend desktop.Backend, admission Admission) *
 func newTestServerWithLogger(t *testing.T, backend desktop.Backend, admission Admission, logger *slog.Logger) *Server {
 	t.Helper()
 
-	s, err := New(backend, admission, logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testDesktopID)
+	s, err := New(backend, admission, logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -119,7 +127,7 @@ func newTestServerWithLogger(t *testing.T, backend desktop.Backend, admission Ad
 func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, admission Admission, cleanup func(context.Context) error) *Server {
 	t.Helper()
 
-	s, err := New(backend, admission, testLogger(), cleanup, security.AuthenticatorFunc(allowAuthenticator), testDesktopID)
+	s, err := New(backend, admission, testLogger(), cleanup, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -129,7 +137,17 @@ func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, admission A
 func newTestServerWithAuth(t *testing.T, backend desktop.Backend, admission Admission, auth security.Authenticator) *Server {
 	t.Helper()
 
-	s, err := New(backend, admission, testLogger(), testCleanup, auth, testDesktopID)
+	s, err := New(backend, admission, testLogger(), testCleanup, auth, testServerConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return s
+}
+
+func newTestServerWithConfig(t *testing.T, backend desktop.Backend, admission Admission, cfg Config) *Server {
+	t.Helper()
+
+	s, err := New(backend, admission, testLogger(), testCleanup, security.AuthenticatorFunc(allowAuthenticator), cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -158,23 +176,35 @@ func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *ht
 
 func TestNewRejectsNilDependencies(t *testing.T) {
 	auth := security.AuthenticatorFunc(allowAuthenticator)
-	if _, err := New(nil, permissiveAdmission(), testLogger(), testCleanup, auth, testDesktopID); err == nil {
+	if _, err := New(nil, permissiveAdmission(), testLogger(), testCleanup, auth, testServerConfig()); err == nil {
 		t.Fatal("New accepted a nil desktop backend")
 	}
-	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup, auth, testDesktopID); err == nil {
+	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup, auth, testServerConfig()); err == nil {
 		t.Fatal("New accepted a nil admission controller")
 	}
-	if _, err := New(desktopfake.New(), permissiveAdmission(), nil, testCleanup, auth, testDesktopID); err == nil {
+	if _, err := New(desktopfake.New(), permissiveAdmission(), nil, testCleanup, auth, testServerConfig()); err == nil {
 		t.Fatal("New accepted a nil logger")
 	}
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), nil, auth, testDesktopID); err == nil {
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), nil, auth, testServerConfig()); err == nil {
 		t.Fatal("New accepted a nil cleanup hook")
 	}
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, nil, testDesktopID); err == nil {
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, nil, testServerConfig()); err == nil {
 		t.Fatal("New accepted a nil authenticator")
 	}
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, "  "); err == nil {
+	blankDesktop := testServerConfig()
+	blankDesktop.DesktopID = "  "
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, blankDesktop); err == nil {
 		t.Fatal("New accepted a blank desktop id")
+	}
+	zeroBody := testServerConfig()
+	zeroBody.MaxBodyBytes = 0
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, zeroBody); err == nil {
+		t.Fatal("New accepted a zero body limit")
+	}
+	zeroConcurrency := testServerConfig()
+	zeroConcurrency.MaxConcurrentRequests = 0
+	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, zeroConcurrency); err == nil {
+		t.Fatal("New accepted a zero concurrency limit")
 	}
 }
 

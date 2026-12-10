@@ -150,7 +150,7 @@ func TestForbiddenCommandIsLoggedWithoutCredentialData(t *testing.T) {
 	backend := desktopfake.New()
 	auth := principalAuthenticator("engine-denied", []string{"other-desktop"}, []string{security.ScopeInputMouse})
 
-	s, err := New(backend, permissiveAdmission(), logger, testCleanup, auth, testDesktopID)
+	s, err := New(backend, permissiveAdmission(), logger, testCleanup, auth, testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

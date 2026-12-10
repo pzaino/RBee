@@ -155,7 +155,8 @@ rejected with 503, in-flight HTTP handlers are drained up to
 a shutdown or cleanup failure exits with an error. The current legacy command
 surface holds no inputs, so its cleanup hook confirms no tracked state after
 the HTTP drain. Executor and native held-input cleanup will replace that hook.
-Body-size and concurrent-request limits remain separate admission work.
+Body-size and concurrent-request limits are applied on the command route as
+described below.
 
 ## Health endpoints
 
@@ -190,6 +191,12 @@ reaches capacity.
 `-ratelimit RATE,BURST` overrides the per-principal budget only; the
 pre-authentication and global budgets are configured through the file or
 environment.
+
+The command route also enforces `server.max_body_bytes` over the complete
+request body and `server.max_concurrent_requests` for command handlers in
+flight. An oversized body receives 413 before authorization or execution.
+Excess concurrency receives 503 with `Retry-After: 1` instead of queueing.
+Health probes are exempt from command concurrency admission.
 
 ## Validation
 

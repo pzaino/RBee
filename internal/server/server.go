@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -47,24 +48,32 @@ type Admission interface {
 	AllowGlobal() bool
 }
 
+// Config carries the fixed request-admission settings for one server.
+type Config struct {
+	DesktopID             string
+	MaxBodyBytes          int64
+	MaxConcurrentRequests int
+}
+
 // Server owns the legacy HTTP routes, the injected desktop backend, the
 // admission stages and the structured logger.
 type Server struct {
-	backend    desktop.Backend
-	admission  Admission
-	logger     *slog.Logger
-	cleanup    func(context.Context) error
-	auth       security.Authenticator
-	authorizer *authz.Authorizer
-	mux        *http.ServeMux
-	ready      atomic.Bool
-	accepting  atomic.Bool
+	backend      desktop.Backend
+	admission    Admission
+	logger       *slog.Logger
+	cleanup      func(context.Context) error
+	auth         security.Authenticator
+	authorizer   *authz.Authorizer
+	maxBodyBytes int64
+	slots        chan struct{}
+	mux          *http.ServeMux
+	ready        atomic.Bool
+	accepting    atomic.Bool
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
-// desktopID is the configured desktop identity that principals must be
-// granted to use the command route.
-func New(backend desktop.Backend, admission Admission, logger *slog.Logger, cleanup func(context.Context) error, auth security.Authenticator, desktopID string) (*Server, error) {
+// DesktopID is the configured desktop identity principals must be granted.
+func New(backend desktop.Backend, admission Admission, logger *slog.Logger, cleanup func(context.Context) error, auth security.Authenticator, cfg Config) (*Server, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("nil desktop backend")
 	}
@@ -80,15 +89,30 @@ func New(backend desktop.Backend, admission Admission, logger *slog.Logger, clea
 	if auth == nil {
 		return nil, fmt.Errorf("nil authenticator")
 	}
-	authorizer, err := authz.New(desktopID)
+	if cfg.MaxBodyBytes < 1 {
+		return nil, fmt.Errorf("max body bytes must be positive")
+	}
+	if cfg.MaxConcurrentRequests < 1 {
+		return nil, fmt.Errorf("max concurrent requests must be positive")
+	}
+	authorizer, err := authz.New(cfg.DesktopID)
 	if err != nil {
 		return nil, fmt.Errorf("invalid desktop id: %w", err)
 	}
 
-	s := &Server{backend: backend, admission: admission, logger: logger, cleanup: cleanup, auth: auth, authorizer: authorizer}
+	s := &Server{
+		backend:      backend,
+		admission:    admission,
+		logger:       logger,
+		cleanup:      cleanup,
+		auth:         auth,
+		authorizer:   authorizer,
+		maxBodyBytes: cfg.MaxBodyBytes,
+		slots:        make(chan struct{}, cfg.MaxConcurrentRequests),
+	}
 	s.accepting.Store(true)
 	s.mux = http.NewServeMux()
-	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(http.HandlerFunc(s.commandHandler))))))
+	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(s.concurrencyLimitMiddleware(http.HandlerFunc(s.commandHandler)))))))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	return s, nil
@@ -199,6 +223,22 @@ func (s *Server) authenticatedLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// concurrencyLimitMiddleware bounds command handlers that are in flight. A
+// request that cannot acquire a slot is shed immediately instead of queueing.
+func (s *Server) concurrencyLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case s.slots <- struct{}{}:
+			defer func() { <-s.slots }()
+			next.ServeHTTP(w, r)
+		default:
+			s.logger.Debug("concurrent request limit reached")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		}
+	})
+}
+
 func (s *Server) rejectRateLimit(w http.ResponseWriter, scope string, attrs ...any) {
 	args := make([]any, 0, 2+len(attrs))
 	args = append(args, "scope", scope)
@@ -241,10 +281,27 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.ContentLength > s.maxBodyBytes {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
+
 	var cmd command
-	err := json.NewDecoder(r.Body).Decode(&cmd)
-	if err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+		if isBodyTooLarge(err) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		if isBodyTooLarge(err) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
 
@@ -264,7 +321,7 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = executeCommand(r.Context(), cmd, s.backend)
+	err := executeCommand(r.Context(), cmd, s.backend)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -275,6 +332,11 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.logger.Error("error writing response", "error", err)
 	}
+}
+
+func isBodyTooLarge(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.As(err, &maxBytesErr)
 }
 
 func executeCommand(ctx context.Context, cmd command, backend desktop.Backend) error {

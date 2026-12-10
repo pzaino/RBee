@@ -208,7 +208,7 @@ func TestPrincipalRateLimitLogIsStructured(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	admission := &fakeAdmission{preAuthAllowed: true, principalAllowed: false, globalAllowed: true}
 
-	s, err := New(desktopfake.New(), admission, logger, testCleanup, security.AuthenticatorFunc(bearerIdentityAuthenticator), testDesktopID)
+	s, err := New(desktopfake.New(), admission, logger, testCleanup, security.AuthenticatorFunc(bearerIdentityAuthenticator), testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -122,6 +122,19 @@ behind a trusted proxy. Keyed limiter state is held in memory and bounded to
 reaches capacity, so source churn cannot grow it without limit. Health probes
 are exempt from all three stages.
 
+## Request limits
+
+The legacy command route enforces `server.max_body_bytes` over the complete
+request body, including trailing data after the first JSON value. A body that
+exceeds the limit receives 413 before authorization or execution.
+
+`server.max_concurrent_requests` bounds command handlers in flight. A request
+that cannot acquire a slot is shed with 503 and `Retry-After: 1` instead of
+queueing. Health probes do not consume command slots.
+
+Both limits are applied after authentication and rate admission, so
+unauthenticated or rate-limited traffic cannot occupy command capacity.
+
 ## mTLS identities
 
 The `mtls` profile requires a client certificate chain that verifies against
