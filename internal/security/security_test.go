@@ -154,6 +154,11 @@ func TestCredentialsValidation(t *testing.T) {
 		{name: "extra document", content: valid + `{}`, want: "more than one"},
 		{name: "trailing data", content: valid + "garbage", want: "trailing data"},
 		{name: "empty", content: "   ", want: "empty"},
+		{name: "empty principal id", content: credentialJSON("", hash), want: "invalid principal id"},
+		{name: "principal id with space", content: credentialJSON("bad id", hash), want: "invalid principal id"},
+		{name: "principal id with slash", content: credentialJSON("engine/1", hash), want: "invalid principal id"},
+		{name: "principal id leading punctuation", content: credentialJSON("-engine", hash), want: "invalid principal id"},
+		{name: "principal id too long", content: credentialJSON(strings.Repeat("a", 65), hash), want: "invalid principal id"},
 		{name: "wrong version", content: strings.Replace(valid, `"version": 1`, `"version": 2`, 1), want: "version"},
 		{name: "no principals", content: `{"version": 1, "principals": []}`, want: "at least one"},
 		{name: "duplicate id", content: fmt.Sprintf(`{"version":1,"principals":[

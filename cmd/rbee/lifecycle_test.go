@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -82,6 +83,16 @@ func TestLoadTLSConfigRejectsMissingFiles(t *testing.T) {
 
 	if _, err := loadTLSConfig(security); err == nil {
 		t.Fatal("loadTLSConfig unexpectedly accepted missing certificate files")
+	}
+}
+
+func TestTLSVersionPolicy(t *testing.T) {
+	cfg := tlsConfigForCertificate(tls.Certificate{})
+	if cfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("MinVersion = %d, want TLS 1.2", cfg.MinVersion)
+	}
+	if cfg.MaxVersion != 0 {
+		t.Fatalf("MaxVersion = %d, want highest supported (TLS 1.3 preferred)", cfg.MaxVersion)
 	}
 }
 

@@ -52,12 +52,16 @@ func loadTLSConfig(cfg config.SecurityConfig) (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load TLS key pair: %w", err)
 		}
-		return &tls.Config{
-			Certificates: []tls.Certificate{certificate},
-			MinVersion:   tls.VersionTLS12,
-		}, nil
+		return tlsConfigForCertificate(certificate), nil
 	default:
 		return nil, fmt.Errorf("unsupported TLS mode %q", cfg.Mode)
+	}
+}
+
+func tlsConfigForCertificate(certificate tls.Certificate) *tls.Config {
+	return &tls.Config{
+		Certificates: []tls.Certificate{certificate},
+		MinVersion:   tls.VersionTLS12,
 	}
 }
 

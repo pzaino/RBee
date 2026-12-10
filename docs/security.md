@@ -47,7 +47,8 @@ Rules:
 - unknown fields, extra documents and trailing data are rejected;
 - version must be `1`;
 - at least one principal is required;
-- principal IDs and token digests must be unique;
+- principal IDs must be unique and match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`;
+- token digests must be unique;
 - each desktop list and scope list must be non-empty and free of duplicates;
 - the only accepted scopes are `desktop.read`, `lease.manage`, `input.mouse`
   and `input.keyboard`;
@@ -55,9 +56,9 @@ Rules:
   Unix-like systems);
 - files over 1 MiB are rejected.
 
-Only the SHA-256 digest of a bearer token is stored. Generate a token with a
-cryptographic random source and compute its digest without placing the token in
-the configuration file:
+Only the SHA-256 digest of a bearer token is stored. Bearer tokens must be at
+least 32 bytes. Generate a token with a cryptographic random source and compute
+its digest without placing the token in the configuration file:
 
 ```sh
 token="$(openssl rand -base64 48 | tr -d '\n')"
@@ -76,6 +77,28 @@ never echo the token.
 
 Health endpoints stay public and never call the native backend.
 
+## TLS policy
+
+TLS listeners require version 1.2 or newer. TLS 1.3 is preferred through the
+default maximum-version policy; there is no configuration that enables older
+protocol versions.
+
+## Rotation and revocation
+
+The credentials file is read at startup; there is no hot reload.
+
+To rotate a token:
+
+1. add a new principal with a new token digest, or replace the existing
+   principal's digest;
+2. restart the service;
+3. distribute the new token through the trusted management channel;
+4. remove the old principal or digest and restart again.
+
+To revoke a token, remove its principal from the file and restart. A process
+restart terminates existing connections; there is no separate token-expiry or
+online-revocation mechanism yet.
+
 ## Current limitations
 
 - The credentials file records desktop grants and scopes, but scope and desktop
@@ -83,6 +106,8 @@ Health endpoints stay public and never call the native backend.
   the legacy command route.
 - Remote access and `mtls` are refused at startup.
 - No lease binding exists yet.
+- Token rotation and revocation are restart-based; there is no hot reload or
+  token-expiry field.
 - TLS certificate trust, expiry and client-peer verification are not complete.
 - The service must remain loopback-only and is not a production security
   boundary until the remaining authentication, authorization and lease work is

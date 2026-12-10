@@ -26,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -33,6 +34,8 @@ const (
 	maxCredentialsFileBytes = 1 << 20
 	minTokenLength          = 32
 )
+
+var principalIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // ErrUnauthenticated is returned for any missing, malformed or unknown
 // credential. Callers must not expose credential details.
@@ -134,8 +137,8 @@ func LoadTokenAuthenticator(path string) (*TokenAuthenticator, error) {
 	seenHashes := make(map[[sha256.Size]byte]bool, len(document.Principals))
 
 	for _, record := range document.Principals {
-		if strings.TrimSpace(record.ID) == "" {
-			return nil, fmt.Errorf("credentials principal id must not be empty")
+		if !principalIDPattern.MatchString(record.ID) {
+			return nil, fmt.Errorf("credentials contain an invalid principal id")
 		}
 		if seenIDs[record.ID] {
 			return nil, fmt.Errorf("credentials contain duplicate principal id %q", record.ID)
