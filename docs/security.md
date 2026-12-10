@@ -87,6 +87,27 @@ never echo the token.
 
 Health endpoints stay public and never call the native backend.
 
+## Authorization
+
+Every authenticated command is checked against the principal's provisioned
+desktop grants and scopes. The configured `desktop.id` must appear in the
+principal's `desktops` list, and the action's scope must appear in its `scopes`
+list. A missing grant or scope is refused with 403 before any native call.
+
+| Action | Required scope |
+|---|---|
+| `moveMouse`, `click`, `right_click` | `input.mouse` |
+| `type`, `keyTap` | `input.keyboard` |
+
+`desktop.read` and `lease.manage` belong to the read and lease endpoints and
+are enforced there once those endpoints exist. The authorization policy is
+written to check every constituent command of a batch as a whole, so one denied
+command will deny the whole batch when batch requests are added. Unknown actions
+are rejected without a native call.
+
+Denied requests are logged with the principal identifier and action. Credential
+material is never logged.
+
 ## mTLS identities
 
 The `mtls` profile requires a client certificate chain that verifies against
@@ -134,9 +155,9 @@ online-revocation mechanism yet.
 
 ## Current limitations
 
-- The credentials file records desktop grants and scopes, but scope and desktop
-  authorization checks are not yet enforced. A valid token can currently invoke
-  the legacy command route.
+- The legacy command route enforces desktop grants and input scopes.
+  `desktop.read` and `lease.manage` have no endpoints yet, so they are not
+  exercised.
 - Remote access is refused at startup; mTLS is currently loopback-only.
 - No lease binding exists yet.
 - Token and certificate mapping rotation/revocation are restart-based; there is
@@ -145,5 +166,5 @@ online-revocation mechanism yet.
   certificate verification settings for production clients remain in the client
   SDK work.
 - The service must remain loopback-only and is not a production security
-  boundary until the remaining authentication, authorization and lease work is
+  boundary until the remaining admission, lease and read-endpoint work is
   complete.

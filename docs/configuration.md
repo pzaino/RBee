@@ -39,7 +39,9 @@ authentication is enforced for the legacy command route; the credentials file
 must exist, be non-empty and not be accessible by group or other users. mTLS
 verifies client certificates against `ca_file` and maps their fingerprints
 through the `certificates` section of `credentials_file`. Desktop grants and
-scopes are loaded but not yet enforced, so the service must remain loopback-only
+action scopes are enforced for the command route: the configured `desktop.id`
+must be granted to the principal, mouse actions require `input.mouse`, and
+keyboard actions require `input.keyboard`. The service must remain loopback-only
 and is not a production security boundary. See `docs/security.md`.
 
 ## File format

@@ -68,7 +68,7 @@ func main() {
 		log.Fatalf("Failed to initialise desktop backend: %v", err)
 	}
 
-	api, err := server.New(backend, limiter, slog.Default(), legacyCleanup, authenticator)
+	api, err := server.New(backend, limiter, slog.Default(), legacyCleanup, authenticator, cfg.Desktop.ID)
 	if err != nil {
 		log.Fatalf("Failed to initialise API: %v", err)
 	}

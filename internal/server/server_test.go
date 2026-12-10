@@ -33,8 +33,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
+const testDesktopID = "test-desktop"
+
 func allowAuthenticator(*http.Request) (security.Principal, error) {
-	return security.Principal{ID: "test-principal", Desktops: []string{"test-desktop"}, Scopes: []string{security.ScopeInputMouse, security.ScopeInputKeyboard}}, nil
+	return security.Principal{ID: "test-principal", Desktops: []string{testDesktopID}, Scopes: []string{security.ScopeInputMouse, security.ScopeInputKeyboard}}, nil
 }
 
 func denyAuthenticator(*http.Request) (security.Principal, error) {
@@ -57,7 +59,7 @@ func newTestServer(t *testing.T, backend desktop.Backend, limiter *rate.Limiter)
 func newTestServerWithLogger(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator))
+	s, err := New(backend, limiter, logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testDesktopID)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -67,7 +69,7 @@ func newTestServerWithLogger(t *testing.T, backend desktop.Backend, limiter *rat
 func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, cleanup func(context.Context) error) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, testLogger(), cleanup, security.AuthenticatorFunc(allowAuthenticator))
+	s, err := New(backend, limiter, testLogger(), cleanup, security.AuthenticatorFunc(allowAuthenticator), testDesktopID)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -77,7 +79,7 @@ func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, limiter *ra
 func newTestServerWithAuth(t *testing.T, backend desktop.Backend, limiter *rate.Limiter, auth security.Authenticator) *Server {
 	t.Helper()
 
-	s, err := New(backend, limiter, testLogger(), testCleanup, auth)
+	s, err := New(backend, limiter, testLogger(), testCleanup, auth, testDesktopID)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -110,20 +112,23 @@ func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *ht
 
 func TestNewRejectsNilDependencies(t *testing.T) {
 	auth := security.AuthenticatorFunc(allowAuthenticator)
-	if _, err := New(nil, permissiveLimiter(), testLogger(), testCleanup, auth); err == nil {
+	if _, err := New(nil, permissiveLimiter(), testLogger(), testCleanup, auth, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil desktop backend")
 	}
-	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup, auth); err == nil {
+	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup, auth, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil rate limiter")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), nil, testCleanup, auth); err == nil {
+	if _, err := New(desktopfake.New(), permissiveLimiter(), nil, testCleanup, auth, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil logger")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), nil, auth); err == nil {
+	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), nil, auth, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil cleanup hook")
 	}
-	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), testCleanup, nil); err == nil {
+	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), testCleanup, nil, testDesktopID); err == nil {
 		t.Fatal("New accepted a nil authenticator")
+	}
+	if _, err := New(desktopfake.New(), permissiveLimiter(), testLogger(), testCleanup, auth, "  "); err == nil {
+		t.Fatal("New accepted a blank desktop id")
 	}
 }
 

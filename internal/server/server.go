@@ -20,11 +20,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"sync/atomic"
 
+	"github.com/pzaino/RBee/internal/authz"
 	"github.com/pzaino/RBee/internal/desktop"
 	"github.com/pzaino/RBee/internal/security"
 
@@ -41,18 +43,21 @@ type command struct {
 // Server owns the legacy HTTP routes, the injected desktop backend, the
 // per-instance request limiter and the structured logger.
 type Server struct {
-	backend   desktop.Backend
-	limiter   *rate.Limiter
-	logger    *slog.Logger
-	cleanup   func(context.Context) error
-	auth      security.Authenticator
-	mux       *http.ServeMux
-	ready     atomic.Bool
-	accepting atomic.Bool
+	backend    desktop.Backend
+	limiter    *rate.Limiter
+	logger     *slog.Logger
+	cleanup    func(context.Context) error
+	auth       security.Authenticator
+	authorizer *authz.Authorizer
+	mux        *http.ServeMux
+	ready      atomic.Bool
+	accepting  atomic.Bool
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
-func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cleanup func(context.Context) error, auth security.Authenticator) (*Server, error) {
+// desktopID is the configured desktop identity that principals must be
+// granted to use the command route.
+func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cleanup func(context.Context) error, auth security.Authenticator, desktopID string) (*Server, error) {
 	if backend == nil {
 		return nil, fmt.Errorf("nil desktop backend")
 	}
@@ -68,8 +73,12 @@ func New(backend desktop.Backend, limiter *rate.Limiter, logger *slog.Logger, cl
 	if auth == nil {
 		return nil, fmt.Errorf("nil authenticator")
 	}
+	authorizer, err := authz.New(desktopID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid desktop id: %w", err)
+	}
 
-	s := &Server{backend: backend, limiter: limiter, logger: logger, cleanup: cleanup, auth: auth}
+	s := &Server{backend: backend, limiter: limiter, logger: logger, cleanup: cleanup, auth: auth, authorizer: authorizer}
 	s.accepting.Store(true)
 	s.mux = http.NewServeMux()
 	s.mux.Handle("/v1/rb", securityHeadersMiddleware(s.authMiddleware(s.rateLimitMiddleware(http.HandlerFunc(s.commandHandler)))))
@@ -186,6 +195,22 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	err := json.NewDecoder(r.Body).Decode(&cmd)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	authorizationErr := s.authorizer.AuthorizeActions(principal, cmd.Action)
+	if errors.Is(authorizationErr, authz.ErrUnknownAction) {
+		http.Error(w, authorizationErr.Error(), http.StatusInternalServerError)
+		return
+	}
+	if authorizationErr != nil {
+		s.logger.Warn("command forbidden", "principal", principal.ID, "action", cmd.Action, "error", authorizationErr)
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
