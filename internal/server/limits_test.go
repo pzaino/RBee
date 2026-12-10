@@ -27,6 +27,7 @@ import (
 
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 	"github.com/pzaino/RBee/internal/security"
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 const clickCommandBody = `{"action":"click"}`
@@ -84,12 +85,7 @@ func TestCommandRejectsDeclaredOversizedBody(t *testing.T) {
 	s := newBodyLimitServer(t, backend, int64(len(clickCommandBody)-1))
 
 	rr := serveServer(t, s, http.MethodPost, clickCommandBody)
-	if rr.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusRequestEntityTooLarge)
-	}
-	if body := strings.TrimSpace(rr.Body.String()); body != "request body too large" {
-		t.Fatalf("body = %q", body)
-	}
+	assertErrorResponse(t, rr, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge)
 	assertSecurityHeaders(t, rr)
 	if ops := backend.Operations(); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an oversized body: %v", ops)
@@ -105,9 +101,7 @@ func TestCommandRejectsStreamedOversizedBody(t *testing.T) {
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
-	if rr.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusRequestEntityTooLarge)
-	}
+	assertErrorResponse(t, rr, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge)
 	if ops := backend.Operations(); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an oversized stream: %v", ops)
 	}
@@ -123,9 +117,7 @@ func TestCommandRejectsOversizedTrailingBody(t *testing.T) {
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
-	if rr.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusRequestEntityTooLarge)
-	}
+	assertErrorResponse(t, rr, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge)
 	if ops := backend.Operations(); len(ops) != 0 {
 		t.Fatalf("desktop backend was called despite oversized trailing data: %v", ops)
 	}
@@ -140,12 +132,7 @@ func TestCommandRejectsBodyDrainFailure(t *testing.T) {
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-	if body := strings.TrimSpace(rr.Body.String()); body != "invalid request body" {
-		t.Fatalf("body = %q", body)
-	}
+	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
 	if ops := backend.Operations(); len(ops) != 0 {
 		t.Fatalf("desktop backend was called after a body read failure: %v", ops)
 	}
@@ -181,9 +168,7 @@ func TestCommandAcceptsBodyAtLimit(t *testing.T) {
 	s := newBodyLimitServer(t, backend, int64(len(clickCommandBody)))
 
 	rr := serveServer(t, s, http.MethodPost, clickCommandBody)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
-	}
+	assertSuccessResponse(t, rr)
 	if ops := backend.Operations(); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
 		t.Fatalf("backend operations = %v, want one click", ops)
 	}
@@ -217,9 +202,7 @@ func TestConcurrencyLimitShedsExcessCommands(t *testing.T) {
 	}
 
 	second := serveServer(t, s, http.MethodPost, clickCommandBody)
-	if second.Code != http.StatusServiceUnavailable {
-		t.Fatalf("second command status = %d, want %d", second.Code, http.StatusServiceUnavailable)
-	}
+	assertErrorResponse(t, second, http.StatusServiceUnavailable, api.ErrorUnavailable)
 	if got := second.Header().Get("Retry-After"); got != "1" {
 		t.Fatalf("Retry-After = %q, want %q", got, "1")
 	}

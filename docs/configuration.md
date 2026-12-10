@@ -35,7 +35,7 @@ startup errors. Secrets and token material are never accepted as command-line
 values; use restricted credential files.
 
 In this revision, `server.allow_remote=true` is refused at startup. Token
-authentication is enforced for the legacy command route; the credentials file
+authentication is enforced for the command route; the credentials file
 must exist, be non-empty and not be accessible by group or other users. mTLS
 verifies client certificates against `ca_file` and maps their fingerprints
 through the `certificates` section of `credentials_file`. Desktop grants and
@@ -99,6 +99,10 @@ The configuration file is a single JSON object.
 
 `desktop.id` and the credential paths required by the selected security mode
 have no safe defaults. A configuration that omits them fails validation.
+
+`api.enable_v1` is reserved for a future legacy-compatibility route split and
+currently has no effect. The command route is always registered and follows
+`docs/api.md`.
 
 ## Environment overrides
 

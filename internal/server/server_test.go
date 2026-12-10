@@ -30,6 +30,7 @@ import (
 	"github.com/pzaino/RBee/internal/desktop"
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 	"github.com/pzaino/RBee/internal/security"
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 const testDesktopID = "test-desktop"
@@ -39,6 +40,7 @@ func testServerConfig() Config {
 		DesktopID:             testDesktopID,
 		MaxBodyBytes:          64 << 10,
 		MaxConcurrentRequests: 64,
+		AuthScheme:            "Bearer",
 	}
 }
 
@@ -499,12 +501,7 @@ func TestLegacyCommandHandlerRecognisedActions(t *testing.T) {
 			backend := desktopfake.New()
 			rr := serveLegacy(t, backend, http.MethodPost, tt.body)
 
-			if rr.Code != http.StatusOK {
-				t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
-			}
-			if got := rr.Body.String(); got != "Command executed" {
-				t.Fatalf("body = %q, want %q", got, "Command executed")
-			}
+			assertSuccessResponse(t, rr)
 			if got := backend.Operations(); !slices.Equal(got, tt.want) {
 				t.Errorf("backend operations = %#v, want %#v", got, tt.want)
 			}
@@ -516,12 +513,7 @@ func TestLegacyCommandHandlerRejectsNonPost(t *testing.T) {
 	backend := desktopfake.New()
 	rr := serveLegacy(t, backend, http.MethodGet, "")
 
-	if rr.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusMethodNotAllowed)
-	}
-	if got := rr.Body.String(); got != "Only POST method is accepted\n" {
-		t.Fatalf("body = %q", got)
-	}
+	assertErrorResponse(t, rr, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed)
 	if got := backend.Operations(); len(got) != 0 {
 		t.Fatalf("backend operations = %#v, want none", got)
 	}
@@ -531,12 +523,7 @@ func TestLegacyCommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T)
 	backend := desktopfake.New()
 	rr := serveLegacy(t, backend, http.MethodPost, `{"action":`)
 
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-	if body := strings.TrimSpace(rr.Body.String()); body != "invalid request body" {
-		t.Fatalf("body = %q, want generic error", body)
-	}
+	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
 	if strings.Contains(rr.Body.String(), "unexpected") {
 		t.Fatalf("decoder error leaked: %q", rr.Body.String())
 	}
@@ -603,12 +590,7 @@ func TestLegacyCommandHandlerPropagatesBackendErrors(t *testing.T) {
 			backend.FailNext(tt.op, errors.New("injected operation failure"))
 			rr := serveLegacy(t, backend, http.MethodPost, tt.body)
 
-			if rr.Code != http.StatusInternalServerError {
-				t.Fatalf("status = %d, want %d", rr.Code, http.StatusInternalServerError)
-			}
-			if body := strings.TrimSpace(rr.Body.String()); body != "internal error" {
-				t.Fatalf("body = %q, want generic error", body)
-			}
+			assertErrorResponse(t, rr, http.StatusInternalServerError, api.ErrorInternal)
 			if strings.Contains(rr.Body.String(), "injected operation failure") {
 				t.Fatalf("native error leaked: %q", rr.Body.String())
 			}

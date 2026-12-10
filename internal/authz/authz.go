@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/pzaino/RBee/internal/security"
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 var (
@@ -34,12 +35,12 @@ var (
 )
 
 // actionScopes maps every supported command to the scope it requires.
-var actionScopes = map[string]string{
-	"moveMouse":   security.ScopeInputMouse,
-	"click":       security.ScopeInputMouse,
-	"right_click": security.ScopeInputMouse,
-	"type":        security.ScopeInputKeyboard,
-	"keyTap":      security.ScopeInputKeyboard,
+var actionScopes = map[api.Action]string{
+	api.ActionMoveMouse:  security.ScopeInputMouse,
+	api.ActionClick:      security.ScopeInputMouse,
+	api.ActionRightClick: security.ScopeInputMouse,
+	api.ActionType:       security.ScopeInputKeyboard,
+	api.ActionKeyTap:     security.ScopeInputKeyboard,
 }
 
 // Authorizer applies one desktop ID to the principals it checks. It is
@@ -79,7 +80,7 @@ func (a *Authorizer) Authorize(principal security.Principal, scopes ...string) e
 // AuthorizeActions checks the desktop grant and the scope of every action.
 // One denied constituent action denies the whole set, which is the rule batch
 // requests must follow.
-func (a *Authorizer) AuthorizeActions(principal security.Principal, actions ...string) error {
+func (a *Authorizer) AuthorizeActions(principal security.Principal, actions ...api.Action) error {
 	if len(actions) == 0 {
 		return fmt.Errorf("%w: no actions", ErrForbidden)
 	}

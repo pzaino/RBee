@@ -79,10 +79,15 @@ func main() {
 		log.Fatalf("Failed to initialise desktop backend: %v", err)
 	}
 
+	authScheme := "Bearer"
+	if profile.Mode == security.ModeMTLS {
+		authScheme = ""
+	}
 	api, err := server.New(backend, admission, slog.Default(), legacyCleanup, authenticator, server.Config{
 		DesktopID:             cfg.Desktop.ID,
 		MaxBodyBytes:          cfg.Server.MaxBodyBytes,
 		MaxConcurrentRequests: cfg.Server.MaxConcurrentRequests,
+		AuthScheme:            authScheme,
 	})
 	if err != nil {
 		log.Fatalf("Failed to initialise API: %v", err)

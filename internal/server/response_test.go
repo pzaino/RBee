@@ -16,6 +16,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -25,7 +26,44 @@ import (
 
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 	"github.com/pzaino/RBee/internal/security"
+	"github.com/pzaino/RBee/pkg/api"
 )
+
+func assertSuccessResponse(t *testing.T, rr *httptest.ResponseRecorder) {
+	t.Helper()
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if got := rr.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	var response api.Result
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode success response: %v", err)
+	}
+	if response.Status != api.StatusOK {
+		t.Fatalf("status = %q, want %q", response.Status, api.StatusOK)
+	}
+}
+
+func assertErrorResponse(t *testing.T, rr *httptest.ResponseRecorder, wantStatus int, wantCode api.ErrorCode) {
+	t.Helper()
+
+	if rr.Code != wantStatus {
+		t.Fatalf("status = %d, want %d", rr.Code, wantStatus)
+	}
+	if got := rr.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	var response api.ErrorResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if response.Error.Code != wantCode {
+		t.Fatalf("error code = %q, want %q", response.Error.Code, wantCode)
+	}
+}
 
 func assertSecurityHeaders(t *testing.T, rr *httptest.ResponseRecorder) {
 	t.Helper()
@@ -81,6 +119,20 @@ func TestResponseHeadersApplyToAdmissionFailures(t *testing.T) {
 		assertSecurityHeaders(t, rr)
 	})
 
+	t.Run("unauthorized without bearer challenge", func(t *testing.T) {
+		cfg := testServerConfig()
+		cfg.AuthScheme = ""
+		s, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, security.AuthenticatorFunc(denyAuthenticator), cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
+		assertErrorResponse(t, rr, http.StatusUnauthorized, api.ErrorUnauthorized)
+		if got := rr.Header().Get("WWW-Authenticate"); got != "" {
+			t.Fatalf("WWW-Authenticate = %q, want no bearer challenge", got)
+		}
+	})
+
 	t.Run("rate limited", func(t *testing.T) {
 		s := newTestServer(t, desktopfake.New(), &fakeAdmission{})
 		rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
@@ -124,12 +176,7 @@ func TestBackendExecutionErrorIsLoggedAndRedacted(t *testing.T) {
 	}
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
-	if rr.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusInternalServerError)
-	}
-	if body := strings.TrimSpace(rr.Body.String()); body != "internal error" {
-		t.Fatalf("body = %q, want generic error", body)
-	}
+	assertErrorResponse(t, rr, http.StatusInternalServerError, api.ErrorInternal)
 	if strings.Contains(rr.Body.String(), "native backend detail") {
 		t.Fatalf("native error leaked: %q", rr.Body.String())
 	}
@@ -152,12 +199,7 @@ func TestMalformedBodyErrorIsLoggedAndRedacted(t *testing.T) {
 	}
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":`)
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-	if body := strings.TrimSpace(rr.Body.String()); body != "invalid request body" {
-		t.Fatalf("body = %q, want generic error", body)
-	}
+	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
 	if strings.Contains(strings.ToLower(rr.Body.String()), "unexpected") {
 		t.Fatalf("decoder error leaked: %q", rr.Body.String())
 	}

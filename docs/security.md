@@ -81,7 +81,7 @@ it in configuration, command-line flags, browser page context or logs.
 ## Authentication
 
 `local_token` and `tls_token` require `Authorization: Bearer <token>` on the
-legacy command route. Missing, malformed or unknown credentials receive 401 with
+command route. Missing, malformed or unknown credentials receive 401 with
 `WWW-Authenticate: Bearer`. Authentication errors are deliberately generic and
 never echo the token.
 
@@ -124,7 +124,7 @@ are exempt from all three stages.
 
 ## Request limits
 
-The legacy command route enforces `server.max_body_bytes` over the complete
+The command route enforces `server.max_body_bytes` over the complete
 request body, including trailing data after the first JSON value. A body that
 exceeds the limit receives 413 before authorization or execution.
 
@@ -141,11 +141,13 @@ Every response, including health probes, unknown paths and admission failures,
 carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Content-Security-Policy: default-src 'self'` and `Cache-Control: no-store`.
 
-Malformed request bodies return a generic 400, oversized bodies 413, and
-backend execution failures a generic 500. Decoder and native error details are
-logged server-side, with the principal and action where available, and are not
-returned to clients. Authentication, authorization, rate-limit and concurrency
-failures remain generic.
+Command responses follow the JSON contract in `docs/api.md`. Failures carry a
+stable `error.code`; messages are informational. Malformed bodies return
+`invalid_request`, oversized bodies `request_too_large`, unknown actions
+`invalid_action`, and backend failures `internal_error`. Decoder and native
+error details are logged server-side, with the principal and action where
+available, and are not returned to clients. Authentication, authorization,
+rate-limit and concurrency failures use their own stable codes.
 
 ## mTLS identities
 
@@ -194,7 +196,7 @@ online-revocation mechanism yet.
 
 ## Current limitations
 
-- The legacy command route enforces desktop grants and input scopes.
+- The command route enforces desktop grants and input scopes.
   `desktop.read` and `lease.manage` have no endpoints yet, so they are not
   exercised.
 - Remote access is refused at startup; mTLS is currently loopback-only.

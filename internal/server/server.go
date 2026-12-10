@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -31,14 +30,8 @@ import (
 	"github.com/pzaino/RBee/internal/authz"
 	"github.com/pzaino/RBee/internal/desktop"
 	"github.com/pzaino/RBee/internal/security"
+	"github.com/pzaino/RBee/pkg/api"
 )
-
-type command struct {
-	Action string `json:"action"`
-	Value  string `json:"value"`
-	X      int    `json:"x"`
-	Y      int    `json:"y"`
-}
 
 // Admission bounds command traffic. The pre-authentication stage keys by
 // connection source; the other stages apply only to authenticated requests.
@@ -53,6 +46,7 @@ type Config struct {
 	DesktopID             string
 	MaxBodyBytes          int64
 	MaxConcurrentRequests int
+	AuthScheme            string
 }
 
 // Server owns the legacy HTTP routes, the injected desktop backend, the
@@ -63,6 +57,7 @@ type Server struct {
 	logger       *slog.Logger
 	cleanup      func(context.Context) error
 	auth         security.Authenticator
+	authScheme   string
 	authorizer   *authz.Authorizer
 	maxBodyBytes int64
 	slots        chan struct{}
@@ -107,6 +102,7 @@ func New(backend desktop.Backend, admission Admission, logger *slog.Logger, clea
 		logger:       logger,
 		cleanup:      cleanup,
 		auth:         auth,
+		authScheme:   cfg.AuthScheme,
 		authorizer:   authorizer,
 		maxBodyBytes: cfg.MaxBodyBytes,
 		slots:        make(chan struct{}, cfg.MaxConcurrentRequests),
@@ -116,6 +112,7 @@ func New(backend desktop.Backend, admission Admission, logger *slog.Logger, clea
 	s.mux.Handle("/v1/rb", s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(s.concurrencyLimitMiddleware(http.HandlerFunc(s.commandHandler))))))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
+	s.mux.HandleFunc("/", s.notFoundHandler)
 	s.handler = securityHeadersMiddleware(s.mux)
 	return s, nil
 }
@@ -151,14 +148,14 @@ func (s *Server) Cleanup(ctx context.Context) error {
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
-	if !healthMethodAllowed(w, r) {
+	if !s.healthMethodAllowed(w, r) {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) readyHandler(w http.ResponseWriter, r *http.Request) {
-	if !healthMethodAllowed(w, r) {
+	if !s.healthMethodAllowed(w, r) {
 		return
 	}
 	if !s.Ready() {
@@ -168,21 +165,27 @@ func (s *Server) readyHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func healthMethodAllowed(w http.ResponseWriter, r *http.Request) bool {
+func (s *Server) healthMethodAllowed(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		return true
 	}
 	w.Header().Set("Allow", "GET, HEAD")
-	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
 	return false
+}
+
+func (s *Server) notFoundHandler(w http.ResponseWriter, _ *http.Request) {
+	s.writeError(w, http.StatusNotFound, api.ErrorNotFound, "not found")
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, err := s.auth.Authenticate(r)
 		if err != nil {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			if s.authScheme != "" {
+				w.Header().Set("WWW-Authenticate", s.authScheme)
+			}
+			s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 			return
 		}
 		ctx := security.WithPrincipal(r.Context(), principal)
@@ -209,7 +212,7 @@ func (s *Server) authenticatedLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, ok := security.PrincipalFromContext(r.Context())
 		if !ok {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 			return
 		}
 		if !s.admission.AllowPrincipal(principal.ID) {
@@ -235,9 +238,21 @@ func (s *Server) concurrencyLimitMiddleware(next http.Handler) http.Handler {
 		default:
 			s.logger.Debug("concurrent request limit reached")
 			w.Header().Set("Retry-After", "1")
-			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 		}
 	})
+}
+
+func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		s.logger.Error("error writing response", "error", err)
+	}
+}
+
+func (s *Server) writeError(w http.ResponseWriter, status int, code api.ErrorCode, message string) {
+	s.writeJSON(w, status, api.ErrorResponse{Error: api.ErrorDetail{Code: code, Message: message}})
 }
 
 func (s *Server) rejectRateLimit(w http.ResponseWriter, scope string, attrs ...any) {
@@ -245,7 +260,7 @@ func (s *Server) rejectRateLimit(w http.ResponseWriter, scope string, attrs ...a
 	args = append(args, "scope", scope)
 	args = append(args, attrs...)
 	s.logger.Debug("rate limit exceeded", args...)
-	http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+	s.writeError(w, http.StatusTooManyRequests, api.ErrorRateLimited, "too many requests")
 }
 
 // requestSource returns the connection's source host. Forwarding headers are
@@ -277,69 +292,55 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.accepting.Load() {
-		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 		return
 	}
-	if r.Method != "POST" {
-		http.Error(w, "Only POST method is accepted", http.StatusMethodNotAllowed)
+	if r.Method != http.MethodPost {
+		s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
 		return
 	}
 
 	if r.ContentLength > s.maxBodyBytes {
-		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
 
-	var cmd command
-	if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+	cmd, err := api.DecodeCommand(r.Body)
+	if err != nil {
 		if isBodyTooLarge(err) {
-			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 			return
 		}
 		s.logger.Debug("invalid command body", "error", err)
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
-	if _, err := io.Copy(io.Discard, r.Body); err != nil {
-		if isBodyTooLarge(err) {
-			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		s.logger.Debug("command body read failed", "error", err)
-		http.Error(w, "invalid request body", http.StatusBadRequest)
+	if err := cmd.Validate(); err != nil {
+		s.logger.Debug("invalid command action", "action", string(cmd.Action))
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidAction, "unknown action")
 		return
 	}
 
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return
 	}
 	authorizationErr := s.authorizer.AuthorizeActions(principal, cmd.Action)
-	if errors.Is(authorizationErr, authz.ErrUnknownAction) {
-		s.logger.Debug("unknown command action", "principal", principal.ID, "action", cmd.Action)
-		http.Error(w, "unknown action", http.StatusInternalServerError)
-		return
-	}
 	if authorizationErr != nil {
-		s.logger.Warn("command forbidden", "principal", principal.ID, "action", cmd.Action, "error", authorizationErr)
-		http.Error(w, "forbidden", http.StatusForbidden)
+		s.logger.Warn("command forbidden", "principal", principal.ID, "action", string(cmd.Action), "error", authorizationErr)
+		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
 
-	err := executeCommand(r.Context(), cmd, s.backend)
-	if err != nil {
-		s.logger.Error("command execution failed", "principal", principal.ID, "action", cmd.Action, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+	if err := executeCommand(r.Context(), cmd, s.backend); err != nil {
+		s.logger.Error("command execution failed", "principal", principal.ID, "action", string(cmd.Action), "error", err)
+		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
-	_, err = w.Write([]byte("Command executed"))
-	if err != nil {
-		s.logger.Error("error writing response", "error", err)
-	}
+	s.writeJSON(w, http.StatusOK, api.Result{Status: api.StatusOK})
 }
 
 func isBodyTooLarge(err error) bool {
@@ -347,19 +348,19 @@ func isBodyTooLarge(err error) bool {
 	return errors.As(err, &maxBytesErr)
 }
 
-func executeCommand(ctx context.Context, cmd command, backend desktop.Backend) error {
+func executeCommand(ctx context.Context, cmd api.Command, backend desktop.Backend) error {
 	switch cmd.Action {
-	case "moveMouse":
+	case api.ActionMoveMouse:
 		return backend.Move(ctx, desktop.Point{X: cmd.X, Y: cmd.Y})
-	case "click":
+	case api.ActionClick:
 		return backend.Click(ctx, desktop.ButtonLeft)
-	case "right_click":
+	case api.ActionRightClick:
 		return backend.Click(ctx, desktop.ButtonRight)
-	case "type":
+	case api.ActionType:
 		return backend.Type(ctx, cmd.Value)
-	case "keyTap":
+	case api.ActionKeyTap:
 		return backend.KeyTap(ctx, cmd.Value)
 	default:
-		return fmt.Errorf("unknown action: %s", cmd.Action)
+		return fmt.Errorf("unknown action")
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/pzaino/RBee/internal/security"
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 const testDesktop = "vdi-test"
@@ -103,26 +104,26 @@ func TestAuthorizeActionsMapsScopes(t *testing.T) {
 	}
 
 	all := testPrincipal([]string{testDesktop}, []string{security.ScopeInputMouse, security.ScopeInputKeyboard})
-	for _, action := range []string{"moveMouse", "click", "right_click", "type", "keyTap"} {
+	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick, api.ActionType, api.ActionKeyTap} {
 		if err := authorizer.AuthorizeActions(all, action); err != nil {
 			t.Fatalf("action %q: %v", action, err)
 		}
 	}
 
 	mouseOnly := testPrincipal([]string{testDesktop}, []string{security.ScopeInputMouse})
-	for _, action := range []string{"moveMouse", "click", "right_click"} {
+	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick} {
 		if err := authorizer.AuthorizeActions(mouseOnly, action); err != nil {
 			t.Fatalf("mouse action %q: %v", action, err)
 		}
 	}
-	for _, action := range []string{"type", "keyTap"} {
+	for _, action := range []api.Action{api.ActionType, api.ActionKeyTap} {
 		if err := authorizer.AuthorizeActions(mouseOnly, action); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("keyboard action %q error = %v, want ErrForbidden", action, err)
 		}
 	}
 
 	keyboardOnly := testPrincipal([]string{testDesktop}, []string{security.ScopeInputKeyboard})
-	for _, action := range []string{"moveMouse", "click", "right_click"} {
+	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick} {
 		if err := authorizer.AuthorizeActions(keyboardOnly, action); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("mouse action %q error = %v, want ErrForbidden", action, err)
 		}

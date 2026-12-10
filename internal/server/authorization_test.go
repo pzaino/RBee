@@ -26,6 +26,7 @@ import (
 	"github.com/pzaino/RBee/internal/desktop"
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 	"github.com/pzaino/RBee/internal/security"
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 func principalAuthenticator(id string, desktops, scopes []string) security.Authenticator {
@@ -41,12 +42,7 @@ func TestCommandRequiresDesktopGrant(t *testing.T) {
 	s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
-	if rr.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusForbidden)
-	}
-	if body := strings.TrimSpace(rr.Body.String()); body != "forbidden" {
-		t.Fatalf("body = %q, want %q", body, "forbidden")
-	}
+	assertErrorResponse(t, rr, http.StatusForbidden, api.ErrorForbidden)
 	if ops := backend.Operations(); len(ops) != 0 {
 		t.Fatalf("desktop backend was called without a desktop grant: %v", ops)
 	}
@@ -72,9 +68,7 @@ func TestCommandRequiresActionScope(t *testing.T) {
 			s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
 			rr := serveServer(t, s, http.MethodPost, `{"action":"`+tt.action+`"}`)
-			if rr.Code != http.StatusForbidden {
-				t.Fatalf("status = %d, want %d", rr.Code, http.StatusForbidden)
-			}
+			assertErrorResponse(t, rr, http.StatusForbidden, api.ErrorForbidden)
 			if ops := backend.Operations(); len(ops) != 0 {
 				t.Fatalf("desktop backend was called without the %s scope: %v", tt.action, ops)
 			}
@@ -88,12 +82,7 @@ func TestCommandWithGrantedScopeReachesBackend(t *testing.T) {
 	s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusOK)
-	}
-	if body := rr.Body.String(); body != "Command executed" {
-		t.Fatalf("body = %q, want %q", body, "Command executed")
-	}
+	assertSuccessResponse(t, rr)
 	ops := backend.Operations()
 	if len(ops) != 1 || ops[0].Name != desktopfake.OpClick || ops[0].Button != desktop.ButtonLeft {
 		t.Fatalf("backend operations = %v, want one left click", ops)
@@ -106,12 +95,7 @@ func TestUnknownActionIsRejectedWithoutExecution(t *testing.T) {
 	s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"not_an_action"}`)
-	if rr.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusInternalServerError)
-	}
-	if body := strings.TrimSpace(rr.Body.String()); body != "unknown action" {
-		t.Fatalf("body = %q", body)
-	}
+	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidAction)
 	if ops := backend.Operations(); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an unknown action: %v", ops)
 	}
@@ -119,8 +103,8 @@ func TestUnknownActionIsRejectedWithoutExecution(t *testing.T) {
 
 func TestExecuteCommandRejectsUnknownAction(t *testing.T) {
 	backend := desktopfake.New()
-	err := executeCommand(context.Background(), command{Action: "not_an_action"}, backend)
-	if err == nil || err.Error() != "unknown action: not_an_action" {
+	err := executeCommand(context.Background(), api.Command{Action: "not_an_action"}, backend)
+	if err == nil || err.Error() != "unknown action" {
 		t.Fatalf("error = %v, want unknown action", err)
 	}
 	if ops := backend.Operations(); len(ops) != 0 {
