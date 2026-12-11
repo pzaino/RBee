@@ -14,8 +14,8 @@ regular files, or, for credential files, accessible by group or other users.
 
 `local_token` is never accepted on a non-loopback listener. `tls_token` and
 `mtls` require TLS. In this revision, remote listeners are refused at startup
-until the remaining client and hardening work is complete; mTLS is accepted on
-loopback with verified client certificates.
+until the remaining hardening work is complete; mTLS is accepted on loopback
+with verified client certificates.
 
 ## Listener checks
 
@@ -340,5 +340,9 @@ return 503. Geometry reads do not require or consume a lease.
   redirects; a supplied HTTP client is copied and its redirect policy is
   overridden without mutating the caller's value. A supplied transport remains a
   trusted infrastructure boundary.
+- `pkg/client` supports v2 lease acquisition, renewal, release, status, command
+  and batch submission, geometry and capabilities. `WithLease` returns a bound
+  copy rather than mutating a shared client. It does not renew leases
+  automatically; callers must renew before expiry or handle `409 lease_expired`.
 - The service must remain loopback-only and is not a production security
-  boundary until the remaining client and hardening work is complete.
+  boundary until the remaining hardening work is complete.

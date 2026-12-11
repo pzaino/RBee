@@ -201,6 +201,228 @@ func TestOutcomeNotFound(t *testing.T) {
 	}
 }
 
+func TestAcquireLease(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/sessions" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			http.Error(w, "unexpected content type", http.StatusBadRequest)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) != 0 {
+			http.Error(w, "unexpected body", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"lease_id":"lease-1","desktop_id":"vdi-1","instance_id":"i-1","generation":1,"state":"leased","expires_at":"2026-12-11T15:04:05Z"}`)
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	lease, err := c.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if lease.LeaseID != "lease-1" || lease.DesktopID != "vdi-1" || lease.State != "leased" {
+		t.Fatalf("lease = %#v", lease)
+	}
+}
+
+func TestLeaseLifecycleRequests(t *testing.T) {
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer token" {
+			http.Error(w, "unexpected authorization", http.StatusUnauthorized)
+			return
+		}
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/v2/sessions/lease-1/lease":
+			_, _ = io.WriteString(w, `{"lease_id":"lease-1","desktop_id":"vdi-1","instance_id":"i-1","generation":1,"state":"leased","expires_at":"2026-12-11T15:05:05Z"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/sessions/lease-1":
+			_, _ = io.WriteString(w, `{"lease_id":"lease-1","desktop_id":"vdi-1","instance_id":"i-1","generation":1,"state":"leased","expires_at":"2026-12-11T15:05:05Z"}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/v2/sessions/lease-1":
+			_, _ = io.WriteString(w, `{"lease_id":"lease-1","desktop_id":"vdi-1","instance_id":"i-1","generation":1,"state":"released","expires_at":"2026-12-11T15:05:05Z"}`)
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL, BearerToken: "token"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.RenewLease(context.Background(), "lease-1"); err != nil {
+		t.Fatalf("RenewLease: %v", err)
+	}
+	if _, err := c.LeaseStatus(context.Background(), "lease-1"); err != nil {
+		t.Fatalf("LeaseStatus: %v", err)
+	}
+	released, err := c.ReleaseLease(context.Background(), "lease-1")
+	if err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if released.State != "released" {
+		t.Fatalf("released = %#v", released)
+	}
+	want := []string{
+		"PUT /v2/sessions/lease-1/lease",
+		"GET /v2/sessions/lease-1",
+		"DELETE /v2/sessions/lease-1",
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %#v, want %#v", calls, want)
+	}
+	for i := range want {
+		if calls[i] != want[i] {
+			t.Fatalf("call %d = %q, want %q", i, calls[i], want[i])
+		}
+	}
+}
+
+func TestWithLeaseAndExecuteV2(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/commands" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		if got := r.Header.Get(api.LeaseHeader); got != "lease-1" {
+			http.Error(w, "unexpected lease header", http.StatusBadRequest)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		if body["action"] != "click" || body["x"] != float64(0) || body["y"] != float64(0) {
+			http.Error(w, "targeted click was not encoded at 0,0", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
+	}))
+	defer server.Close()
+
+	base, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if base.LeaseID() != "" {
+		t.Fatalf("base lease id = %q", base.LeaseID())
+	}
+	leased, err := base.WithLease("lease-1")
+	if err != nil {
+		t.Fatalf("WithLease: %v", err)
+	}
+	if base.LeaseID() != "" || leased.LeaseID() != "lease-1" {
+		t.Fatalf("lease ids = %q, %q", base.LeaseID(), leased.LeaseID())
+	}
+	command := api.Command{Action: api.ActionClick}
+	command.SetTarget(0, 0)
+	if _, err := leased.ExecuteV2(context.Background(), command); err != nil {
+		t.Fatalf("ExecuteV2: %v", err)
+	}
+	if _, err := base.ExecuteV2(context.Background(), command); !errors.Is(err, ErrLeaseRequired) {
+		t.Fatalf("ExecuteV2 without lease error = %v", err)
+	}
+	if _, err := base.WithLease(""); !errors.Is(err, ErrLeaseRequired) {
+		t.Fatalf("WithLease empty error = %v", err)
+	}
+	if _, err := base.WithLease("bad lease"); err == nil {
+		t.Fatal("WithLease accepted an invalid lease id")
+	}
+}
+
+func TestExecuteBatchV2(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/commands/batch" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok","results":[{"index":0,"status":"ok"},{"index":1,"status":"ok"}]}`)
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	result, err := c.ExecuteBatchV2(context.Background(), []api.Command{
+		{Action: api.ActionMoveMouse, X: 1, Y: 2},
+		{Action: api.ActionClick},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteBatchV2: %v", err)
+	}
+	if result.Status != api.StatusOK || len(result.Results) != 2 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestGeometryAndCapabilities(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/geometry":
+			_, _ = io.WriteString(w, `{"desktop_id":"vdi-1","instance_id":"i-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":2}`)
+		case "/v2/capabilities":
+			_, _ = io.WriteString(w, `{"instance_id":"i-1","desktop_id":"vdi-1","api_versions":["v2"],"actions":["click"],"printable_ascii":true,"lease_management":true,"idempotency":true,"targeted_click":true,"live_geometry":true}`)
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	geometry, err := c.Geometry(context.Background())
+	if err != nil {
+		t.Fatalf("Geometry: %v", err)
+	}
+	if geometry.DisplayBounds.Width != 800 || geometry.GeometryGeneration != 2 {
+		t.Fatalf("geometry = %#v", geometry)
+	}
+	capabilities, err := c.Capabilities(context.Background())
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+	if len(capabilities.APIVersions) != 1 || capabilities.APIVersions[0] != "v2" || !capabilities.TargetedClick {
+		t.Fatalf("capabilities = %#v", capabilities)
+	}
+}
+
+func TestLeaseConflictAPIError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":{"code":"lease_conflict","message":"lease conflict"}}`)
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = c.AcquireLease(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict || apiErr.Code != api.ErrorLeaseConflict {
+		t.Fatalf("AcquireLease error = %v", err)
+	}
+}
+
 func TestExecute(t *testing.T) {
 	server := httptest.NewServer(okCommandHandler(t, commandPath, "Bearer token-value"))
 	defer server.Close()
@@ -934,4 +1156,73 @@ func writeTestFile(t *testing.T, dir, name string, contents []byte) string {
 		t.Fatalf("write %s: %v", name, err)
 	}
 	return path
+}
+
+func TestLeaseMethodsRejectInvalidIDs(t *testing.T) {
+	c, err := New(Config{BaseURL: "http://127.0.0.1:3000"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := c.RenewLease(ctx, ""); !errors.Is(err, ErrLeaseRequired) {
+		t.Fatalf("RenewLease empty error = %v", err)
+	}
+	if _, err := c.ReleaseLease(ctx, ""); !errors.Is(err, ErrLeaseRequired) {
+		t.Fatalf("ReleaseLease empty error = %v", err)
+	}
+	if _, err := c.LeaseStatus(ctx, ""); !errors.Is(err, ErrLeaseRequired) {
+		t.Fatalf("LeaseStatus empty error = %v", err)
+	}
+	if _, err := c.RenewLease(ctx, "bad lease"); err == nil {
+		t.Fatal("RenewLease accepted an invalid id")
+	}
+}
+
+func TestV2ClientProtocolErrors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/sessions":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{}`)
+		case "/v2/geometry":
+			_, _ = io.WriteString(w, `{}`)
+		case "/v2/capabilities":
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.AcquireLease(context.Background()); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("AcquireLease error = %v, want ErrProtocol", err)
+	}
+	if _, err := c.Geometry(context.Background()); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Geometry error = %v, want ErrProtocol", err)
+	}
+	if _, err := c.Capabilities(context.Background()); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("Capabilities error = %v, want ErrProtocol", err)
+	}
+}
+
+func TestV2BatchRequiresLease(t *testing.T) {
+	c, err := New(Config{BaseURL: "http://127.0.0.1:3000"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.ExecuteBatchV2(context.Background(), []api.Command{{Action: api.ActionClick}}); !errors.Is(err, ErrLeaseRequired) {
+		t.Fatalf("ExecuteBatchV2 error = %v", err)
+	}
+	leased, err := c.WithLease("lease-1")
+	if err != nil {
+		t.Fatalf("WithLease: %v", err)
+	}
+	if _, err := leased.ExecuteV2WithRequestID(context.Background(), api.Command{Action: api.ActionClick}, "bad request"); err == nil {
+		t.Fatal("invalid request id was accepted")
+	}
 }

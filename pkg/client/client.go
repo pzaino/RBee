@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package client implements a typed HTTP client for the RBee command and
-// batch APIs. It validates requests locally, decodes stable API errors and
-// provides bearer-token and TLS/mTLS transport support.
+// Package client implements a typed HTTP client for the RBee v2 command,
+// batch, lease and geometry APIs. It validates requests locally, decodes stable
+// API errors and provides bearer-token and TLS/mTLS transport support. The v1
+// helpers remain available for deployments that opt into the legacy routes.
 package client
 
 import (
@@ -40,14 +41,24 @@ import (
 const (
 	commandPath      = "/v1/rb"
 	batchPath        = "/v1/rb/batch"
+	v2CommandPath    = "/v2/commands"
+	v2BatchPath      = "/v2/commands/batch"
+	sessionsPath     = "/v2/sessions"
+	geometryPath     = "/v2/geometry"
+	capabilitiesPath = "/v2/capabilities"
+	requestsPath     = "/v2/requests/"
 	maxResponseBytes = 1 << 20
-	defaultTimeout   = 15 * time.Second
+	defaultTimeout   = 20 * time.Second
 	userAgent        = "rbee-client"
 )
 
-// ErrProtocol is returned when a response does not match the documented API
-// contract. Transport and API errors are reported separately.
-var ErrProtocol = errors.New("unexpected rbee response")
+var (
+	// ErrProtocol is returned when a response does not match the documented API
+	// contract. Transport and API errors are reported separately.
+	ErrProtocol = errors.New("unexpected rbee response")
+	// ErrLeaseRequired reports a command attempted without a lease identifier.
+	ErrLeaseRequired = errors.New("lease id required")
+)
 
 // Config configures a Client.
 type Config struct {
@@ -56,7 +67,7 @@ type Config struct {
 	// BearerToken is sent as Authorization: Bearer. It is refused over
 	// plaintext non-loopback HTTP.
 	BearerToken string
-	// LeaseID is sent as X-RBee-Lease-ID for the lease-bound v1 adapter.
+	// LeaseID is sent as X-RBee-Lease-ID for command and batch requests.
 	LeaseID string
 	// HTTPClient, when set, is used as-is and owns transport and TLS policy.
 	// It cannot be combined with TLSConfig or Timeout.
@@ -65,7 +76,7 @@ type Config struct {
 	// CA pool and client certificate for mTLS.
 	TLSConfig *tls.Config
 	// Timeout bounds requests made with the internal HTTP client. Zero uses
-	// ten seconds.
+	// 20 seconds.
 	Timeout time.Duration
 }
 
@@ -122,15 +133,8 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	leaseID := strings.TrimSpace(cfg.LeaseID)
-	if leaseID != "" {
-		if len(leaseID) > 128 {
-			return nil, fmt.Errorf("lease id is too long")
-		}
-		for _, r := range leaseID {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
-				return nil, fmt.Errorf("lease id contains invalid characters")
-			}
-		}
+	if err := validateLeaseID(leaseID); err != nil {
+		return nil, err
 	}
 	if cfg.TLSConfig != nil && cfg.TLSConfig.InsecureSkipVerify {
 		return nil, fmt.Errorf("TLSConfig must not disable certificate verification")
@@ -206,6 +210,174 @@ func (c *Client) ExecuteWithRequestID(ctx context.Context, command api.Command, 
 	return result, nil
 }
 
+// ExecuteV2 sends one command through the primary v2 route. The client must
+// already carry a lease, usually installed with WithLease.
+func (c *Client) ExecuteV2(ctx context.Context, command api.Command) (api.Result, error) {
+	return c.ExecuteV2WithRequestID(ctx, command, "")
+}
+
+// ExecuteV2WithRequestID sends one v2 command with an idempotency key.
+func (c *Client) ExecuteV2WithRequestID(ctx context.Context, command api.Command, requestID string) (api.Result, error) {
+	if err := command.Validate(); err != nil {
+		return api.Result{}, err
+	}
+	if err := c.requireLease(); err != nil {
+		return api.Result{}, err
+	}
+
+	var result api.Result
+	if err := c.postWithRequestID(ctx, v2CommandPath, command, &result, requestID); err != nil {
+		return api.Result{}, err
+	}
+	if result.Status != api.StatusOK {
+		return api.Result{}, fmt.Errorf("%w: unexpected command status %q", ErrProtocol, result.Status)
+	}
+	return result, nil
+}
+
+// ExecuteBatchV2 sends an ordered batch through the primary v2 route.
+func (c *Client) ExecuteBatchV2(ctx context.Context, commands []api.Command) (api.BatchResult, error) {
+	return c.ExecuteBatchV2WithRequestID(ctx, commands, "")
+}
+
+// ExecuteBatchV2WithRequestID sends an ordered v2 batch with an idempotency
+// key.
+func (c *Client) ExecuteBatchV2WithRequestID(ctx context.Context, commands []api.Command, requestID string) (api.BatchResult, error) {
+	request := api.BatchRequest{Commands: commands}
+	if err := request.Validate(); err != nil {
+		return api.BatchResult{}, err
+	}
+	if err := c.requireLease(); err != nil {
+		return api.BatchResult{}, err
+	}
+
+	var result api.BatchResult
+	if err := c.postWithRequestID(ctx, v2BatchPath, request, &result, requestID); err != nil {
+		return api.BatchResult{}, err
+	}
+	if err := validateBatchResult(result, len(commands)); err != nil {
+		return api.BatchResult{}, err
+	}
+	return result, nil
+}
+
+// AcquireLease requests exclusive desktop ownership using the client's
+// authenticated identity.
+func (c *Client) AcquireLease(ctx context.Context) (api.LeaseDescriptor, error) {
+	var lease api.LeaseDescriptor
+	if err := c.request(ctx, http.MethodPost, sessionsPath, struct{}{}, &lease, ""); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	if err := validateLeaseDescriptor(lease); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	return lease, nil
+}
+
+// RenewLease extends the named lease.
+func (c *Client) RenewLease(ctx context.Context, leaseID string) (api.LeaseDescriptor, error) {
+	leaseID = strings.TrimSpace(leaseID)
+	if leaseID == "" {
+		return api.LeaseDescriptor{}, ErrLeaseRequired
+	}
+	if err := validateLeaseID(leaseID); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	var lease api.LeaseDescriptor
+	path := sessionsPath + "/" + url.PathEscape(leaseID) + "/lease"
+	if err := c.request(ctx, http.MethodPut, path, struct{}{}, &lease, ""); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	if err := validateLeaseDescriptor(lease); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	return lease, nil
+}
+
+// ReleaseLease releases the named lease after server-side cleanup.
+func (c *Client) ReleaseLease(ctx context.Context, leaseID string) (api.LeaseDescriptor, error) {
+	leaseID = strings.TrimSpace(leaseID)
+	if leaseID == "" {
+		return api.LeaseDescriptor{}, ErrLeaseRequired
+	}
+	if err := validateLeaseID(leaseID); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	var lease api.LeaseDescriptor
+	path := sessionsPath + "/" + url.PathEscape(leaseID)
+	if err := c.request(ctx, http.MethodDelete, path, struct{}{}, &lease, ""); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	if err := validateLeaseDescriptor(lease); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	return lease, nil
+}
+
+// LeaseStatus reads an active or recently released lease.
+func (c *Client) LeaseStatus(ctx context.Context, leaseID string) (api.LeaseDescriptor, error) {
+	leaseID = strings.TrimSpace(leaseID)
+	if leaseID == "" {
+		return api.LeaseDescriptor{}, ErrLeaseRequired
+	}
+	if err := validateLeaseID(leaseID); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	var lease api.LeaseDescriptor
+	path := sessionsPath + "/" + url.PathEscape(leaseID)
+	if err := c.request(ctx, http.MethodGet, path, nil, &lease, ""); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	if err := validateLeaseDescriptor(lease); err != nil {
+		return api.LeaseDescriptor{}, err
+	}
+	return lease, nil
+}
+
+// Geometry reads the live desktop geometry.
+func (c *Client) Geometry(ctx context.Context) (api.DesktopGeometry, error) {
+	var geometry api.DesktopGeometry
+	if err := c.request(ctx, http.MethodGet, geometryPath, nil, &geometry, ""); err != nil {
+		return api.DesktopGeometry{}, err
+	}
+	if geometry.DesktopID == "" || geometry.DisplayBounds.Width <= 0 || geometry.DisplayBounds.Height <= 0 {
+		return api.DesktopGeometry{}, fmt.Errorf("%w: invalid geometry response", ErrProtocol)
+	}
+	return geometry, nil
+}
+
+// Capabilities reads the server's advertised API versions and features.
+func (c *Client) Capabilities(ctx context.Context) (api.Capabilities, error) {
+	var capabilities api.Capabilities
+	if err := c.request(ctx, http.MethodGet, capabilitiesPath, nil, &capabilities, ""); err != nil {
+		return api.Capabilities{}, err
+	}
+	if len(capabilities.APIVersions) == 0 || capabilities.DesktopID == "" {
+		return api.Capabilities{}, fmt.Errorf("%w: invalid capabilities response", ErrProtocol)
+	}
+	return capabilities, nil
+}
+
+// WithLease returns a copy of the client bound to leaseID. The original client
+// is unchanged, so callers can share a base client across sessions safely.
+func (c *Client) WithLease(leaseID string) (*Client, error) {
+	leaseID = strings.TrimSpace(leaseID)
+	if leaseID == "" {
+		return nil, ErrLeaseRequired
+	}
+	if err := validateLeaseID(leaseID); err != nil {
+		return nil, err
+	}
+	copy := *c
+	copy.leaseID = leaseID
+	return &copy, nil
+}
+
+// LeaseID returns the lease currently attached to the client.
+func (c *Client) LeaseID() string {
+	return c.leaseID
+}
+
 // ExecuteBatch sends an ordered batch. Whole-batch rejections return an
 // *APIError; accepted batches return their per-command outcomes even when the
 // overall status is failed. The result is validated against the documented
@@ -243,7 +415,7 @@ func (c *Client) Outcome(ctx context.Context, requestID string) (api.RequestOutc
 	}
 
 	var outcome api.RequestOutcome
-	if err := c.request(ctx, http.MethodGet, "/v2/requests/"+url.PathEscape(requestID), nil, &outcome, ""); err != nil {
+	if err := c.request(ctx, http.MethodGet, requestsPath+url.PathEscape(requestID), nil, &outcome, ""); err != nil {
 		return api.RequestOutcome{}, err
 	}
 	if outcome.RequestID != requestID {
@@ -325,6 +497,35 @@ func (c *Client) request(ctx context.Context, method, path string, payload, resu
 	}
 	if err := json.Unmarshal(data, result); err != nil {
 		return fmt.Errorf("%w: decode response: %v", ErrProtocol, err)
+	}
+	return nil
+}
+
+func validateLeaseID(leaseID string) error {
+	if leaseID == "" {
+		return nil
+	}
+	if len(leaseID) > 128 {
+		return fmt.Errorf("lease id is too long")
+	}
+	for _, r := range leaseID {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
+			return fmt.Errorf("lease id contains invalid characters")
+		}
+	}
+	return nil
+}
+
+func validateLeaseDescriptor(lease api.LeaseDescriptor) error {
+	if lease.LeaseID == "" || lease.DesktopID == "" || lease.State == "" {
+		return fmt.Errorf("%w: invalid lease response", ErrProtocol)
+	}
+	return nil
+}
+
+func (c *Client) requireLease() error {
+	if strings.TrimSpace(c.leaseID) == "" {
+		return ErrLeaseRequired
 	}
 	return nil
 }

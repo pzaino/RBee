@@ -246,6 +246,172 @@ func TestContractV2BatchAndRequestID(t *testing.T) {
 	}
 }
 
+func TestContractV2ClientLeaseLifecycle(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend := newContractServer(t, fixture.auth, v2ServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	base := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	lease, err := base.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if lease.LeaseID == "" || lease.DesktopID != testDesktop || lease.State != "leased" {
+		t.Fatalf("lease = %#v", lease)
+	}
+	leased, err := base.WithLease(lease.LeaseID)
+	if err != nil {
+		t.Fatalf("WithLease: %v", err)
+	}
+
+	capabilities, err := leased.Capabilities(context.Background())
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+	if len(capabilities.APIVersions) != 1 || capabilities.APIVersions[0] != "v2" || !capabilities.TargetedClick {
+		t.Fatalf("capabilities = %#v", capabilities)
+	}
+	geometry, err := leased.Geometry(context.Background())
+	if err != nil {
+		t.Fatalf("Geometry: %v", err)
+	}
+	if geometry.DisplayBounds.Width != 800 || geometry.DisplayBounds.Height != 600 {
+		t.Fatalf("geometry = %#v", geometry)
+	}
+
+	targeted := api.Command{Action: api.ActionClick}
+	targeted.SetTarget(14, 15)
+	if _, err := leased.ExecuteV2(context.Background(), targeted); err != nil {
+		t.Fatalf("ExecuteV2: %v", err)
+	}
+
+	requestID := "v2-client-request"
+	click := api.Command{Action: api.ActionClick}
+	for i := 0; i < 2; i++ {
+		if _, err := leased.ExecuteV2WithRequestID(context.Background(), click, requestID); err != nil {
+			t.Fatalf("ExecuteV2WithRequestID attempt %d: %v", i, err)
+		}
+	}
+	outcome, err := leased.Outcome(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.Status != "completed" || outcome.Completed != 1 || outcome.Total != 1 {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+
+	if _, err := leased.RenewLease(context.Background(), lease.LeaseID); err != nil {
+		t.Fatalf("RenewLease: %v", err)
+	}
+	released, err := leased.ReleaseLease(context.Background(), lease.LeaseID)
+	if err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if released.State != "released" {
+		t.Fatalf("released = %#v", released)
+	}
+	_, err = leased.ExecuteV2(context.Background(), click)
+	requireAPIError(t, err, http.StatusConflict, api.ErrorLeaseRequired)
+
+	want := []desktopfake.Operation{
+		{Name: desktopfake.OpMove, Point: desktop.Point{X: 14, Y: 15}},
+		{Name: desktopfake.OpClick, Button: desktop.ButtonLeft},
+		{Name: desktopfake.OpClick, Button: desktop.ButtonLeft},
+	}
+	if ops := inputOperations(backend); !slices.Equal(ops, want) {
+		t.Fatalf("operations = %#v, want %#v", ops, want)
+	}
+}
+
+func TestContractV2ClientLeaseConflict(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, _ := newContractServer(t, fixture.auth, v2ServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	full := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	lease, err := full.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireLease full: %v", err)
+	}
+	keyboard := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.keyboard})
+	_, err = keyboard.AcquireLease(context.Background())
+	requireAPIError(t, err, http.StatusConflict, api.ErrorLeaseConflict)
+	if _, err := full.ReleaseLease(context.Background(), lease.LeaseID); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if _, err := keyboard.AcquireLease(context.Background()); err != nil {
+		t.Fatalf("AcquireLease after release: %v", err)
+	}
+}
+
+func TestContractTLSV2ClientLeaseLifecycle(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend := newContractServer(t, fixture.auth, v2ServerConfig(), nil)
+	httpServer := httptest.NewTLSServer(srv.Handler())
+	defer httpServer.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(httpServer.Certificate())
+	c := newClient(t, client.Config{
+		BaseURL:     httpServer.URL,
+		BearerToken: fixture.full,
+		TLSConfig:   &tls.Config{RootCAs: pool},
+	})
+	lease, err := c.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	leased, err := c.WithLease(lease.LeaseID)
+	if err != nil {
+		t.Fatalf("WithLease: %v", err)
+	}
+	if _, err := leased.ExecuteV2(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
+		t.Fatalf("ExecuteV2: %v", err)
+	}
+	if _, err := leased.ReleaseLease(context.Background(), lease.LeaseID); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
+		t.Fatalf("operations = %#v, want one click", ops)
+	}
+}
+
+func TestContractMTLSV2ClientLeaseLifecycle(t *testing.T) {
+	pki := newTestPKI(t)
+	auth := newMTLSAuthenticator(t, pki.clientFingerprint)
+	cfg := v2ServerConfig()
+	cfg.AuthScheme = ""
+	srv, backend := newContractServer(t, auth, cfg, nil)
+	httpServer := startMTLSServer(t, srv.Handler(), pki)
+
+	c := newClient(t, client.Config{
+		BaseURL: httpServer.URL,
+		TLSConfig: &tls.Config{
+			RootCAs:      pki.caPool,
+			Certificates: []tls.Certificate{pki.client},
+		},
+	})
+	lease, err := c.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	leased, err := c.WithLease(lease.LeaseID)
+	if err != nil {
+		t.Fatalf("WithLease: %v", err)
+	}
+	if _, err := leased.ExecuteV2(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
+		t.Fatalf("ExecuteV2: %v", err)
+	}
+	if _, err := leased.ReleaseLease(context.Background(), lease.LeaseID); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
+		t.Fatalf("operations = %#v, want one click", ops)
+	}
+}
+
 func TestContractCommandOverHTTP(t *testing.T) {
 	fixture := newTokenFixture(t)
 	srv, backend := newContractServer(t, fixture.auth, tokenServerConfig(), nil)
@@ -670,6 +836,12 @@ func tokenServerConfig() serverpkg.Config {
 		AuthScheme:            "Bearer",
 		EnableV1:              true,
 	}
+}
+
+func v2ServerConfig() serverpkg.Config {
+	cfg := tokenServerConfig()
+	cfg.EnableV1 = false
+	return cfg
 }
 
 func mtlsServerConfig() serverpkg.Config {

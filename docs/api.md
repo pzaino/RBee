@@ -359,21 +359,33 @@ that already ran. Clients must treat the per-command results as authoritative.
 
 ## Go client
 
-`pkg/client` currently targets the v1 command routes, so it requires
-`api.enable_v1=true`. The v2 client surface is added by the next client
-increment; v2 requests can be issued directly over HTTP in the meantime.
-
-`pkg/client` implements the v1 contract:
+`pkg/client` implements the v2 lease, command, batch, geometry, capability and
+outcome contracts. The v1 helpers remain available for deployments that set
+`api.enable_v1=true`.
 
 ```go
-leaseID := acquireLease(...) // POST /v2/sessions, see Desktop leases
-c, err := client.New(client.Config{
+base, err := client.New(client.Config{
 	BaseURL:     "http://127.0.0.1:3000",
 	BearerToken: token,
-	LeaseID:     leaseID,
 })
-result, err := c.ExecuteWithRequestID(ctx, api.Command{Action: api.ActionClick}, requestID)
-outcome, err := c.Outcome(ctx, requestID)
+lease, err := base.AcquireLease(ctx)
+leased, err := base.WithLease(lease.LeaseID)
+
+result, err := leased.ExecuteV2(ctx, api.Command{Action: api.ActionClick})
+batch, err := leased.ExecuteBatchV2(ctx, []api.Command{
+	{Action: api.ActionMoveMouse, X: 640, Y: 480},
+	{Action: api.ActionClick},
+})
+geometry, err := leased.Geometry(ctx)
+_, err = leased.ReleaseLease(ctx, lease.LeaseID)
+```
+
+A targeted v2 click is built explicitly:
+
+```go
+command := api.Command{Action: api.ActionClick}
+command.SetTarget(640, 480)
+result, err := leased.ExecuteV2(ctx, command)
 ```
 
 For TLS or mTLS, build a transport configuration and pass it to the client:
@@ -388,26 +400,32 @@ c, err := client.New(client.Config{
 
 Client properties:
 
-- `LeaseID` is validated as an ASCII lease identifier and sent as
-  `X-RBee-Lease-ID` on command and batch requests. Lease acquisition and
-  renewal are management operations outside the current client surface.
-- `ExecuteWithRequestID` and `ExecuteBatchWithRequestID` validate and send
+- `AcquireLease`, `RenewLease`, `ReleaseLease` and `LeaseStatus` manage the
+  exclusive desktop lease. The acquired descriptor includes the lease ID,
+  desktop, instance, generation, state and expiry.
+- `WithLease` returns a copy of the client bound to the lease; the original is
+  unchanged and remains safe for concurrent use across sessions.
+- `ExecuteV2` and `ExecuteBatchV2` use the primary v2 routes and require a
+  bound lease. The `...WithRequestID` variants validate and send
   `X-RBee-Request-ID`. `Outcome` reads the authoritative recorded result and
   accepts both terminal and `in_progress` responses.
-- `Execute` and `ExecuteBatch` remain available for requests without an
-  idempotency key; those requests have no replay protection.
+- `Geometry` reads live display bounds and generation. `Capabilities` reports
+  the enabled API versions and feature flags.
+- `Execute`, `ExecuteBatch`, `ExecuteWithRequestID` and
+  `ExecuteBatchWithRequestID` remain the v1 helpers and require
+  `api.enable_v1=true` on the server.
 - Plaintext HTTP is accepted only on loopback, with or without a token.
 - Redirects are disabled even when a caller supplies an HTTP client; the
   caller's client value is copied and not mutated.
 - Internally constructed transports do not use environment HTTP proxies.
 - `TLSConfig.InsecureSkipVerify` is rejected.
-- The default request timeout is 15 seconds, leaving response headroom beyond
-  the default 10-second server command timeout. Callers with custom server
-  budgets must set a suitable timeout.
+- The default request timeout is 20 seconds, leaving response headroom beyond
+  the default 10-second command timeout and 15-second lease-release budget.
+  Callers with custom server budgets must set a suitable timeout.
 - `*client.APIError` exposes the HTTP status, stable error code, message and
   `Retry-After` delay when present.
 - `client.ErrProtocol` marks a response that violates this contract.
-- `ExecuteBatch` validates batch result ordering: an `ok` prefix, at most one
+- `ExecuteBatchV2` validates batch result ordering: an `ok` prefix, at most one
   failed command with a stable error code, then only skipped commands. It
   returns the per-command outcomes with a nil error for an accepted batch,
   including a batch whose overall status is `failed`.
