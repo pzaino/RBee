@@ -68,6 +68,22 @@ Accepted jobs always publish an authoritative internal outcome; pre-admission
 rejection remains a separate error. A timer for a completed job cannot fence a
 later job.
 
+## Desktop leases
+
+One executor owns one desktop. A principal acquires an exclusive lease before
+submitting commands, and the same principal must present the lease on every
+command or batch. Acquisition fails while another lease exists.
+
+Release marks the lease `releasing`, cancels queued work and requests
+cancellation of the active native call. The lease is cleared only after the
+worker is idle and cleanup succeeds, so a new owner cannot inherit native state
+from the previous one. Expiry follows the same cleanup path. A release that
+cannot confirm quiescence or cleanup faults the executor and retains a `failed`
+lease record; it does not return the desktop to the available pool.
+
+Leases are process-local. The instance ID and lease generation are regenerated
+after restart, and a previous lease ID is never valid in a new process.
+
 ## Readiness, faults and cleanup
 
 `/healthz` stays available while native work is blocked. `/readyz` follows the

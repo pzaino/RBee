@@ -26,6 +26,22 @@ import (
 	"github.com/pzaino/RBee/pkg/api"
 )
 
+func testExecutorConfig(capacity int, timeout time.Duration) Config {
+	return Config{
+		QueueCapacity:  capacity,
+		CommandTimeout: timeout,
+		DesktopID:      "vdi-test",
+		LeaseDuration:  time.Minute,
+		CleanupTimeout: time.Second,
+	}
+}
+
+var testLeaseIDs = map[*Executor]string{}
+
+func submitTest(exec *Executor, ctx context.Context, commands []api.Command, _ string) (Outcome, error) {
+	return exec.SubmitLease(ctx, commands, "test", testLeaseIDs[exec])
+}
+
 func testGeometry() desktop.Info {
 	return desktop.Info{
 		DisplayBounds:      desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600},
@@ -36,7 +52,7 @@ func testGeometry() desktop.Info {
 func newProbedExecutor(t *testing.T, backend desktop.Backend, capacity int, timeout time.Duration) *Executor {
 	t.Helper()
 
-	exec, err := New(backend, Config{QueueCapacity: capacity, CommandTimeout: timeout})
+	exec, err := New(backend, testExecutorConfig(capacity, timeout))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -45,6 +61,11 @@ func newProbedExecutor(t *testing.T, backend desktop.Backend, capacity int, time
 	if err := exec.Probe(ctx); err != nil {
 		t.Fatalf("Probe: %v", err)
 	}
+	lease, err := exec.AcquireLease("test")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	testLeaseIDs[exec] = lease.ID
 	t.Cleanup(func() {
 		exec.BeginShutdown()
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -57,13 +78,13 @@ func newProbedExecutor(t *testing.T, backend desktop.Backend, capacity int, time
 
 func TestNewRejectsInvalidConfig(t *testing.T) {
 	backend := desktopfake.New()
-	if _, err := New(nil, Config{QueueCapacity: 1, CommandTimeout: time.Second}); err == nil {
+	if _, err := New(nil, testExecutorConfig(1, time.Second)); err == nil {
 		t.Fatal("New accepted a nil backend")
 	}
-	if _, err := New(backend, Config{QueueCapacity: 0, CommandTimeout: time.Second}); err == nil {
+	if _, err := New(backend, testExecutorConfig(0, time.Second)); err == nil {
 		t.Fatal("New accepted a zero queue capacity")
 	}
-	if _, err := New(backend, Config{QueueCapacity: 1, CommandTimeout: 0}); err == nil {
+	if _, err := New(backend, testExecutorConfig(1, 0)); err == nil {
 		t.Fatal("New accepted a zero timeout")
 	}
 }
@@ -72,7 +93,7 @@ func TestProbeMakesExecutorReady(t *testing.T) {
 	backend := desktopfake.New()
 	backend.SetInfo(testGeometry())
 
-	exec, err := New(backend, Config{QueueCapacity: 1, CommandTimeout: time.Second})
+	exec, err := New(backend, testExecutorConfig(1, time.Second))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -87,7 +108,7 @@ func TestProbeMakesExecutorReady(t *testing.T) {
 	if exec.Ready() {
 		t.Fatal("executor became ready before probe")
 	}
-	if _, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "test"); !errors.Is(err, ErrUnavailable) {
+	if _, err := exec.SubmitLease(context.Background(), []api.Command{{Action: api.ActionClick}}, "test", "unleased"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Submit before probe error = %v, want ErrUnavailable", err)
 	}
 
@@ -107,7 +128,7 @@ func TestProbeFailureFaultsExecutor(t *testing.T) {
 	injected := errors.New("display unavailable")
 	backend.FailNext(desktopfake.OpInfo, injected)
 
-	exec, err := New(backend, Config{QueueCapacity: 1, CommandTimeout: time.Second})
+	exec, err := New(backend, testExecutorConfig(1, time.Second))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -119,7 +140,7 @@ func TestProbeFailureFaultsExecutor(t *testing.T) {
 	if exec.Ready() {
 		t.Fatal("executor became ready after a failed probe")
 	}
-	if _, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "test"); !errors.Is(err, ErrUnavailable) {
+	if _, err := exec.SubmitLease(context.Background(), []api.Command{{Action: api.ActionClick}}, "test", "unleased"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Submit error = %v, want ErrUnavailable", err)
 	}
 	exec.BeginShutdown()
@@ -133,7 +154,7 @@ func TestSubmitRunsSingleJob(t *testing.T) {
 	backend.SetInfo(testGeometry())
 	exec := newProbedExecutor(t, backend, 2, time.Second)
 
-	outcome, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 10, Y: 20}}, "principal")
+	outcome, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 10, Y: 20}}, "principal")
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
@@ -157,7 +178,7 @@ func TestCompletedMultiCommandJobIsDispatched(t *testing.T) {
 	backend.SetInfo(testGeometry())
 	exec := newProbedExecutor(t, backend, 2, time.Second)
 
-	outcome, err := exec.Submit(context.Background(), []api.Command{
+	outcome, err := submitTest(exec, context.Background(), []api.Command{
 		{Action: api.ActionMoveMouse, X: 1, Y: 2},
 		{Action: api.ActionType, Value: "hello"},
 	}, "multi")
@@ -176,7 +197,7 @@ func TestDisplayUnavailableAfterPrefixPreservesCompletedCount(t *testing.T) {
 	exec := newProbedExecutor(t, backend, 2, time.Second)
 
 	backend.FailNext(desktopfake.OpType, desktop.ErrUnavailable)
-	outcome, err := exec.Submit(context.Background(), []api.Command{
+	outcome, err := submitTest(exec, context.Background(), []api.Command{
 		{Action: api.ActionMoveMouse, X: 1, Y: 2},
 		{Action: api.ActionType, Value: "hello"},
 	}, "prefix")
@@ -196,7 +217,7 @@ func TestGenericFirstStepErrorHasUnknownEffect(t *testing.T) {
 	exec := newProbedExecutor(t, backend, 2, time.Second)
 
 	backend.FailNext(desktopfake.OpMove, errors.New("synthetic native failure"))
-	outcome, err := exec.Submit(context.Background(), []api.Command{
+	outcome, err := submitTest(exec, context.Background(), []api.Command{
 		{Action: api.ActionMoveMouse, X: 1, Y: 2},
 	}, "generic")
 	if err != nil {
@@ -213,7 +234,7 @@ func TestUncertainNativeFailureFaultsExecutor(t *testing.T) {
 	exec := newProbedExecutor(t, backend, 2, time.Second)
 
 	backend.FailNext(desktopfake.OpMove, desktop.ErrUncertain)
-	outcome, err := exec.Submit(context.Background(), []api.Command{
+	outcome, err := submitTest(exec, context.Background(), []api.Command{
 		{Action: api.ActionMoveMouse, X: 1, Y: 2},
 	}, "uncertain")
 	if err != nil {
@@ -223,7 +244,7 @@ func TestUncertainNativeFailureFaultsExecutor(t *testing.T) {
 		t.Fatalf("outcome = %#v", outcome)
 	}
 	waitForState(t, exec, StateFaulted)
-	if _, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "after"); !errors.Is(err, ErrUnavailable) {
+	if _, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "after"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Submit after uncertainty error = %v, want ErrUnavailable", err)
 	}
 }
@@ -234,7 +255,7 @@ func TestOnlyOneStartupProbeIsAdmitted(t *testing.T) {
 	block := backend.BlockNext(desktopfake.OpInfo)
 	defer block.Release()
 
-	exec, err := New(backend, Config{QueueCapacity: 1, CommandTimeout: time.Second})
+	exec, err := New(backend, testExecutorConfig(1, time.Second))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -275,7 +296,7 @@ func TestQueueCapacityAndCancelledWaitingJob(t *testing.T) {
 
 	activeDone := make(chan struct{})
 	go func() {
-		_, _ = exec.Submit(context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "active")
+		_, _ = submitTest(exec, context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "active")
 		close(activeDone)
 	}()
 	waitForStarted(t, block.Started())
@@ -283,7 +304,7 @@ func TestQueueCapacityAndCancelledWaitingJob(t *testing.T) {
 	queuedCtx, queuedCancel := context.WithCancel(context.Background())
 	queuedDone := make(chan Outcome, 1)
 	go func() {
-		outcome, err := exec.Submit(queuedCtx, []api.Command{{Action: api.ActionClick}}, "queued")
+		outcome, err := submitTest(exec, queuedCtx, []api.Command{{Action: api.ActionClick}}, "queued")
 		if err != nil {
 			t.Errorf("queued Submit error = %v", err)
 		}
@@ -291,7 +312,7 @@ func TestQueueCapacityAndCancelledWaitingJob(t *testing.T) {
 	}()
 	waitForQueueLength(t, exec, 1)
 
-	if _, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "overflow"); !errors.Is(err, ErrQueueFull) {
+	if _, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "overflow"); !errors.Is(err, ErrQueueFull) {
 		t.Fatalf("overflow Submit error = %v, want ErrQueueFull", err)
 	}
 
@@ -304,7 +325,7 @@ func TestQueueCapacityAndCancelledWaitingJob(t *testing.T) {
 	<-activeDone
 
 	waitForQueueLength(t, exec, 0)
-	outcome, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "after")
+	outcome, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "after")
 	if err != nil {
 		t.Fatalf("Submit after cancellation: %v", err)
 	}
@@ -322,14 +343,14 @@ func TestDeadlineConsumedInQueue(t *testing.T) {
 	defer block.Release()
 	activeDone := make(chan struct{})
 	go func() {
-		_, _ = exec.Submit(context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "active")
+		_, _ = submitTest(exec, context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "active")
 		close(activeDone)
 	}()
 	waitForStarted(t, block.Started())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	expiredOutcome, err := exec.Submit(ctx, []api.Command{{Action: api.ActionClick}}, "expired")
+	expiredOutcome, err := submitTest(exec, ctx, []api.Command{{Action: api.ActionClick}}, "expired")
 	if err != nil {
 		t.Fatalf("Submit error = %v", err)
 	}
@@ -353,7 +374,7 @@ func TestBatchIsIndivisibleAndStopsOnFailure(t *testing.T) {
 	defer block.Release()
 	batchDone := make(chan Outcome, 1)
 	go func() {
-		outcome, _ := exec.Submit(context.Background(), []api.Command{
+		outcome, _ := submitTest(exec, context.Background(), []api.Command{
 			{Action: api.ActionMoveMouse, X: 1, Y: 1},
 			{Action: api.ActionType, Value: "hello"},
 		}, "batch")
@@ -363,7 +384,7 @@ func TestBatchIsIndivisibleAndStopsOnFailure(t *testing.T) {
 
 	singleDone := make(chan Outcome, 1)
 	go func() {
-		outcome, _ := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "single")
+		outcome, _ := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "single")
 		singleDone <- outcome
 	}()
 	waitForQueueLength(t, exec, 1)
@@ -391,7 +412,7 @@ func TestBatchIsIndivisibleAndStopsOnFailure(t *testing.T) {
 	}
 
 	backend.FailNext(desktopfake.OpMove, errors.New("synthetic move failure"))
-	outcome, err := exec.Submit(context.Background(), []api.Command{
+	outcome, err := submitTest(exec, context.Background(), []api.Command{
 		{Action: api.ActionMoveMouse, X: 2, Y: 2},
 		{Action: api.ActionType, Value: "not sent"},
 		{Action: api.ActionClick},
@@ -417,7 +438,7 @@ func TestConcurrentJobsSerialise(t *testing.T) {
 	done := make(chan struct{}, jobs)
 	for i := 0; i < jobs; i++ {
 		go func(i int) {
-			_, _ = exec.Submit(context.Background(), []api.Command{
+			_, _ = submitTest(exec, context.Background(), []api.Command{
 				{Action: api.ActionMoveMouse, X: i, Y: i},
 				{Action: api.ActionClick},
 			}, "concurrent")
@@ -445,7 +466,7 @@ func TestStuckBackendFaultsAndDoesNotStartAnotherCall(t *testing.T) {
 
 	outcomeCh := make(chan Outcome, 1)
 	go func() {
-		outcome, _ := exec.Submit(context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "stuck")
+		outcome, _ := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "stuck")
 		outcomeCh <- outcome
 	}()
 	waitForStarted(t, block.Started())
@@ -460,7 +481,7 @@ func TestStuckBackendFaultsAndDoesNotStartAnotherCall(t *testing.T) {
 	}
 
 	waitForState(t, exec, StateFaulted)
-	if _, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "after-fault"); !errors.Is(err, ErrUnavailable) {
+	if _, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "after-fault"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Submit after fault error = %v, want ErrUnavailable", err)
 	}
 
@@ -484,7 +505,7 @@ func TestDisplayLossFaultsExecutor(t *testing.T) {
 	exec := newProbedExecutor(t, backend, 2, time.Second)
 
 	backend.FailNext(desktopfake.OpMove, desktop.ErrUnavailable)
-	outcome, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "display-loss")
+	outcome, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "display-loss")
 	if err != nil {
 		t.Fatalf("Submit error = %v", err)
 	}
@@ -492,7 +513,7 @@ func TestDisplayLossFaultsExecutor(t *testing.T) {
 		t.Fatalf("outcome = %#v", outcome)
 	}
 	waitForState(t, exec, StateFaulted)
-	if _, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "after"); !errors.Is(err, ErrUnavailable) {
+	if _, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "after"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Submit after display loss error = %v, want ErrUnavailable", err)
 	}
 }
@@ -506,7 +527,7 @@ func TestShutdownCancelsActiveCooperativeJob(t *testing.T) {
 	defer block.Release()
 	done := make(chan struct{})
 	go func() {
-		_, _ = exec.Submit(context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "active")
+		_, _ = submitTest(exec, context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "active")
 		close(done)
 	}()
 	waitForStarted(t, block.Started())
@@ -537,14 +558,14 @@ func TestShutdownDrainsQueueAndCleanupRunsLast(t *testing.T) {
 	defer block.Release()
 	activeDone := make(chan struct{})
 	go func() {
-		_, _ = exec.Submit(context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "active")
+		_, _ = submitTest(exec, context.Background(), []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}, "active")
 		close(activeDone)
 	}()
 	waitForStarted(t, block.Started())
 
 	queuedDone := make(chan Outcome, 1)
 	go func() {
-		outcome, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "queued")
+		outcome, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "queued")
 		if err != nil {
 			t.Errorf("queued Submit error = %v", err)
 		}
@@ -557,7 +578,7 @@ func TestShutdownDrainsQueueAndCleanupRunsLast(t *testing.T) {
 	if queuedOutcome.Status != StatusUnavailable || !errors.Is(queuedOutcome.Err, ErrShuttingDown) {
 		t.Fatalf("queued outcome = %#v, want unavailable/shutdown", queuedOutcome)
 	}
-	if _, err := exec.Submit(context.Background(), []api.Command{{Action: api.ActionClick}}, "late"); !errors.Is(err, ErrShuttingDown) {
+	if _, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "late"); !errors.Is(err, ErrShuttingDown) {
 		t.Fatalf("late Submit error = %v, want ErrShuttingDown", err)
 	}
 

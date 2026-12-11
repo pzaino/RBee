@@ -34,6 +34,7 @@ func serveBatch(t *testing.T, s *Server, body string) *httptest.ResponseRecorder
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb/batch", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	attachTestLease(t, s, req)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 	return rr
@@ -189,6 +190,7 @@ func TestBatchRejectsStreamedOversizedBody(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb/batch", hiddenLengthReader{strings.NewReader(body)})
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
+	attachTestLease(t, s, req)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 

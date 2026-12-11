@@ -91,6 +91,9 @@ func main() {
 	exec, err := executor.New(backend, executor.Config{
 		QueueCapacity:  cfg.Execution.QueueCapacity,
 		CommandTimeout: cfg.Execution.CommandTimeout.Std(),
+		DesktopID:      cfg.Desktop.ID,
+		LeaseDuration:  cfg.Execution.LeaseDuration.Std(),
+		CleanupTimeout: cfg.Execution.CleanupTimeout.Std(),
 	})
 	if err != nil {
 		fatal("Failed to initialise executor", err)

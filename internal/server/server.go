@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net"
@@ -46,7 +47,13 @@ type Admission interface {
 // Execution is the serial native execution boundary.
 type Execution interface {
 	Ready() bool
-	Submit(context.Context, []api.Command, string) (executor.Outcome, error)
+	InstanceID() string
+	DesktopID() string
+	AcquireLease(string) (executor.Lease, error)
+	RenewLease(string, string) (executor.Lease, error)
+	ReleaseLease(context.Context, string, string) (executor.Lease, error)
+	LeaseStatus(string, string) (executor.Lease, error)
+	SubmitLease(context.Context, []api.Command, string, string) (executor.Outcome, error)
 	BeginShutdown()
 	Wait(context.Context) error
 	Cleanup(context.Context) error
@@ -132,6 +139,10 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 	s.mux = http.NewServeMux()
 	s.mux.Handle("/v1/rb", s.commandPipeline(http.HandlerFunc(s.commandHandler)))
 	s.mux.Handle("/v1/rb/batch", s.commandPipeline(http.HandlerFunc(s.batchHandler)))
+	s.mux.Handle("/v2/sessions", s.commandPipeline(http.HandlerFunc(s.createSessionHandler)))
+	s.mux.Handle("/v2/sessions/{lease_id}", s.commandPipeline(http.HandlerFunc(s.sessionHandler)))
+	s.mux.Handle("/v2/sessions/{lease_id}/lease", s.commandPipeline(http.HandlerFunc(s.renewSessionHandler)))
+	s.mux.Handle("/v2/capabilities", s.commandPipeline(http.HandlerFunc(s.capabilitiesHandler)))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	s.mux.HandleFunc("/", s.notFoundHandler)
@@ -385,7 +396,11 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outcome, err := s.exec.Submit(ctx, []api.Command{cmd}, principal.ID)
+	leaseID, ok := s.requireLease(w, r)
+	if !ok {
+		return
+	}
+	outcome, err := s.exec.SubmitLease(ctx, []api.Command{cmd}, principal.ID, leaseID)
 	if err != nil {
 		s.writeSubmitError(w, err)
 		return
@@ -422,6 +437,10 @@ func (s *Server) writeSubmitError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 	case errors.Is(err, executor.ErrShuttingDown), errors.Is(err, executor.ErrUnavailable):
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	case errors.Is(err, executor.ErrLeaseRequired), errors.Is(err, executor.ErrLeaseNotFound):
+		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
+	case errors.Is(err, executor.ErrLeaseExpired):
+		s.writeError(w, http.StatusConflict, api.ErrorLeaseExpired, "lease expired")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
 	default:
@@ -481,7 +500,11 @@ func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outcome, err := s.exec.Submit(ctx, batch.Commands, principal.ID)
+	leaseID, ok := s.requireLease(w, r)
+	if !ok {
+		return
+	}
+	outcome, err := s.exec.SubmitLease(ctx, batch.Commands, principal.ID, leaseID)
 	if err != nil {
 		s.writeSubmitError(w, err)
 		return
@@ -533,6 +556,217 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 	default:
 		s.logger.Error("batch execution failed", "principal", principalID, "error_class", "unknown_outcome")
 		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+	}
+}
+
+func (s *Server) requireLease(w http.ResponseWriter, r *http.Request) (string, bool) {
+	leaseID := strings.TrimSpace(r.Header.Get(api.LeaseHeader))
+	if leaseID == "" {
+		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
+		return "", false
+	}
+	if len(leaseID) > 128 {
+		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
+		return "", false
+	}
+	for _, ch := range leaseID {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-') {
+			s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
+			return "", false
+		}
+	}
+	return leaseID, true
+}
+
+func (s *Server) requireLeaseManage(w http.ResponseWriter, r *http.Request) (security.Principal, bool) {
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return security.Principal{}, false
+	}
+	if err := s.authorizer.Authorize(principal, security.ScopeLeaseManage); err != nil {
+		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
+		return security.Principal{}, false
+	}
+	return principal, true
+}
+
+func (s *Server) createSessionHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	principal, ok := s.requireLeaseManage(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireEmptyJSON(w, r) {
+		return
+	}
+
+	lease, err := s.exec.AcquireLease(principal.ID)
+	if err != nil {
+		s.writeLeaseError(w, err)
+		return
+	}
+	s.writeLease(w, http.StatusCreated, lease)
+}
+
+func (s *Server) renewSessionHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	principal, ok := s.requireLeaseManage(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireEmptyJSON(w, r) {
+		return
+	}
+	lease, err := s.exec.RenewLease(principal.ID, r.PathValue("lease_id"))
+	if err != nil {
+		s.writeLeaseError(w, err)
+		return
+	}
+	s.writeLease(w, http.StatusOK, lease)
+}
+
+func (s *Server) releaseSessionHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMethod(w, r, http.MethodDelete) {
+		return
+	}
+	principal, ok := s.requireLeaseManage(w, r)
+	if !ok {
+		return
+	}
+	if !s.requireEmptyJSON(w, r) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), s.commandTimeout)
+	defer cancel()
+	lease, err := s.exec.ReleaseLease(ctx, principal.ID, r.PathValue("lease_id"))
+	if err != nil {
+		s.writeLeaseError(w, err)
+		return
+	}
+	s.writeLease(w, http.StatusOK, lease)
+}
+
+func (s *Server) sessionHandler(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.sessionStatusHandler(w, r)
+	case http.MethodDelete:
+		s.releaseSessionHandler(w, r)
+	default:
+		w.Header().Set("Allow", "GET, DELETE")
+		s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) sessionStatusHandler(w http.ResponseWriter, r *http.Request) {
+	principal, ok := s.requireLeaseManage(w, r)
+	if !ok {
+		return
+	}
+	lease, err := s.exec.LeaseStatus(principal.ID, r.PathValue("lease_id"))
+	if err != nil {
+		s.writeLeaseError(w, err)
+		return
+	}
+	s.writeLease(w, http.StatusOK, lease)
+}
+
+func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return
+	}
+	if err := s.authorizer.Authorize(principal, security.ScopeDesktopRead); err != nil {
+		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, api.Capabilities{
+		InstanceID:      s.exec.InstanceID(),
+		DesktopID:       s.exec.DesktopID(),
+		APIVersions:     []string{"v1", "v2"},
+		Actions:         []string{"moveMouse", "click", "right_click", "type", "keyTap"},
+		PrintableASCII:  true,
+		LeaseManagement: true,
+	})
+}
+
+func (s *Server) requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method == method {
+		return true
+	}
+	w.Header().Set("Allow", method)
+	s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
+	return false
+}
+
+func (s *Server) requireEmptyJSON(w http.ResponseWriter, r *http.Request) bool {
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		s.writeError(w, http.StatusUnsupportedMediaType, api.ErrorUnsupportedMediaType, "unsupported media type")
+		return false
+	}
+	if r.ContentLength > s.maxBodyBytes {
+		s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
+		return false
+	}
+	body := http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
+	decoder := json.NewDecoder(body)
+	decoder.DisallowUnknownFields()
+	var empty *struct{}
+	if err := decoder.Decode(&empty); err != nil {
+		if isBodyTooLarge(err) {
+			s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
+			return false
+		}
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
+		return false
+	}
+	if empty == nil {
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
+		return false
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
+		return false
+	}
+	return true
+}
+
+func (s *Server) writeLease(w http.ResponseWriter, status int, lease executor.Lease) {
+	s.writeJSON(w, status, api.LeaseDescriptor{
+		LeaseID:    lease.ID,
+		DesktopID:  lease.DesktopID,
+		InstanceID: lease.InstanceID,
+		Generation: lease.Generation,
+		State:      string(lease.State),
+		ExpiresAt:  lease.ExpiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) writeLeaseError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, executor.ErrLeaseRequired):
+		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
+	case errors.Is(err, executor.ErrLeaseConflict):
+		s.writeError(w, http.StatusConflict, api.ErrorLeaseConflict, "lease conflict")
+	case errors.Is(err, executor.ErrLeaseExpired):
+		s.writeError(w, http.StatusConflict, api.ErrorLeaseExpired, "lease expired")
+	case errors.Is(err, executor.ErrLeaseNotFound):
+		s.writeError(w, http.StatusNotFound, api.ErrorNotFound, "not found")
+	case errors.Is(err, executor.ErrLeaseReleaseUnconfirmed):
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "release not confirmed")
+	case errors.Is(err, executor.ErrUnavailable), errors.Is(err, executor.ErrShuttingDown):
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	default:
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 	}
 }
 

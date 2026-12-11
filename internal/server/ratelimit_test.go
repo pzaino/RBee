@@ -48,6 +48,7 @@ func serveCommandWithToken(t *testing.T, s *Server, token, body string) *httptes
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	attachTestLease(t, s, req)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 	return rr
@@ -113,6 +114,7 @@ func TestForwardedHeadersDoNotSelectPreAuthKey(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "203.0.113.7:4567"
+	attachTestLease(t, s, req)
 	req.Header.Set("X-Forwarded-For", "198.51.100.9")
 	req.Header.Set("X-Real-IP", "198.51.100.10")
 	rr := httptest.NewRecorder()

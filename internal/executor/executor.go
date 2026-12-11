@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,29 +88,37 @@ var (
 type Config struct {
 	QueueCapacity  int
 	CommandTimeout time.Duration
+	DesktopID      string
+	LeaseDuration  time.Duration
+	CleanupTimeout time.Duration
 }
 
 // Snapshot is a point-in-time executor state for tests and diagnostics.
 type Snapshot struct {
-	State          State
-	QueueLen       int
-	Active         bool
-	Geometry       desktop.Info
-	GeometryLoaded bool
+	State           State
+	QueueLen        int
+	Active          bool
+	Geometry        desktop.Info
+	GeometryLoaded  bool
+	LeaseID         string
+	LeaseState      LeaseState
+	LeaseGeneration uint64
 }
 
 type job struct {
-	ctx         context.Context
-	commands    []api.Command
-	principalID string
-	probe       bool
-	result      chan Outcome
-	once        sync.Once
-	cancelled   bool
-	started     bool
-	completed   bool
-	progress    int
-	cancel      context.CancelFunc
+	ctx             context.Context
+	commands        []api.Command
+	principalID     string
+	leaseID         string
+	leaseGeneration uint64
+	probe           bool
+	result          chan Outcome
+	once            sync.Once
+	cancelled       bool
+	started         bool
+	completed       bool
+	progress        int
+	cancel          context.CancelFunc
 }
 
 func (j *job) finish(outcome Outcome) {
@@ -137,8 +146,19 @@ type Executor struct {
 	probeRequested bool
 	cleanupDone    bool
 	cleanupMu      sync.Mutex
+	releaseCount   int
 
-	commandTimeout time.Duration
+	commandTimeout  time.Duration
+	desktopID       string
+	leaseDuration   time.Duration
+	cleanupTimeout  time.Duration
+	instanceID      string
+	lease           *leaseRecord
+	leaseTimer      *time.Timer
+	leaseGeneration uint64
+	releasedLeases  map[string]Lease
+	releasedOrder   []string
+	now             func() time.Time
 }
 
 // New validates its dependencies and starts the serial worker.
@@ -152,6 +172,19 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 	if cfg.CommandTimeout <= 0 {
 		return nil, fmt.Errorf("command timeout must be positive")
 	}
+	if strings.TrimSpace(cfg.DesktopID) == "" {
+		return nil, fmt.Errorf("desktop id must not be empty")
+	}
+	if cfg.LeaseDuration <= 0 {
+		return nil, fmt.Errorf("lease duration must be positive")
+	}
+	if cfg.CleanupTimeout <= 0 {
+		return nil, fmt.Errorf("cleanup timeout must be positive")
+	}
+	instanceID, err := randomHex(16)
+	if err != nil {
+		return nil, fmt.Errorf("generate instance id: %w", err)
+	}
 
 	e := &Executor{
 		backend:        backend,
@@ -159,6 +192,12 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 		state:          StateStarting,
 		workerDone:     make(chan struct{}),
 		commandTimeout: cfg.CommandTimeout,
+		desktopID:      cfg.DesktopID,
+		leaseDuration:  cfg.LeaseDuration,
+		cleanupTimeout: cfg.CleanupTimeout,
+		instanceID:     instanceID,
+		releasedLeases: make(map[string]Lease),
+		now:            time.Now,
 	}
 	e.cond = sync.NewCond(&e.mu)
 	go e.worker()
@@ -200,12 +239,15 @@ func (e *Executor) Probe(ctx context.Context) error {
 // Submit admits one validated job. The queue capacity counts waiting jobs and
 // excludes the active one. A returned error means no native call was made for
 // this job.
-func (e *Executor) Submit(ctx context.Context, commands []api.Command, principalID string) (Outcome, error) {
+func (e *Executor) SubmitLease(ctx context.Context, commands []api.Command, principalID, leaseID string) (Outcome, error) {
 	if ctx == nil {
 		return Outcome{}, fmt.Errorf("submit: nil context")
 	}
 	if len(commands) == 0 {
 		return Outcome{}, fmt.Errorf("submit: empty command set")
+	}
+	if strings.TrimSpace(leaseID) == "" {
+		return Outcome{}, ErrLeaseRequired
 	}
 
 	jobCtx, cancel := context.WithTimeout(ctx, e.commandTimeout)
@@ -213,6 +255,7 @@ func (e *Executor) Submit(ctx context.Context, commands []api.Command, principal
 		ctx:         jobCtx,
 		commands:    append([]api.Command(nil), commands...),
 		principalID: principalID,
+		leaseID:     leaseID,
 		result:      make(chan Outcome, 1),
 		cancel:      cancel,
 	}
@@ -227,6 +270,12 @@ func (e *Executor) Submit(ctx context.Context, commands []api.Command, principal
 		}
 		return Outcome{}, ErrUnavailable
 	}
+	if err := e.leaseValidLocked(principalID, leaseID); err != nil {
+		e.mu.Unlock()
+		cancel()
+		return Outcome{}, err
+	}
+	j.leaseGeneration = e.lease.Generation
 	if len(e.queue) >= e.queueCapacity {
 		e.mu.Unlock()
 		cancel()
@@ -302,17 +351,29 @@ func (e *Executor) Ready() bool {
 	return e.state == StateReady
 }
 
+// InstanceID returns the process-local executor identity.
+func (e *Executor) InstanceID() string { return e.instanceID }
+
+// DesktopID returns the configured desktop identity.
+func (e *Executor) DesktopID() string { return e.desktopID }
+
 // Snapshot returns the current state.
 func (e *Executor) Snapshot() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return Snapshot{
+	snapshot := Snapshot{
 		State:          e.state,
 		QueueLen:       len(e.queue),
 		Active:         e.active != nil,
 		Geometry:       e.geometry,
 		GeometryLoaded: e.geometrySet,
 	}
+	if e.lease != nil {
+		snapshot.LeaseID = e.lease.ID
+		snapshot.LeaseState = e.lease.State
+		snapshot.LeaseGeneration = e.lease.Generation
+	}
+	return snapshot
 }
 
 // BeginShutdown stops admission, cancels queued jobs and leaves the active job
@@ -321,6 +382,13 @@ func (e *Executor) BeginShutdown() {
 	e.mu.Lock()
 	if e.state == StateStarting || e.state == StateReady {
 		e.state = StateDraining
+	}
+	if e.leaseTimer != nil {
+		e.leaseTimer.Stop()
+		e.leaseTimer = nil
+	}
+	if e.lease != nil {
+		e.lease.State = LeaseStateReleasing
 	}
 	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrShuttingDown)
 	active := e.active
@@ -339,15 +407,41 @@ func (e *Executor) Wait(ctx context.Context) error {
 	}
 	select {
 	case <-e.workerDone:
-		return nil
 	default:
+		select {
+		case <-e.workerDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	select {
-	case <-e.workerDone:
+
+	return e.waitReleases(ctx)
+}
+
+func (e *Executor) waitReleases(ctx context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.releaseCount == 0 {
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			e.mu.Lock()
+			e.cond.Broadcast()
+			e.mu.Unlock()
+		case <-stop:
+		}
+	}()
+	for e.releaseCount > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		e.cond.Wait()
+	}
+	return nil
 }
 
 // Cleanup runs only after the worker has terminated, so it cannot overlap a
@@ -366,6 +460,9 @@ func (e *Executor) Cleanup(ctx context.Context) error {
 	case <-e.workerDone:
 	default:
 		return fmt.Errorf("executor worker is still active")
+	}
+	if err := e.waitReleases(ctx); err != nil {
+		return err
 	}
 
 	e.cleanupMu.Lock()
@@ -414,6 +511,11 @@ func (e *Executor) worker() {
 			j.finish(Outcome{Status: status, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: j.ctx.Err()})
 			continue
 		}
+		if !j.probe && !e.leaseValidForJobLocked(j) {
+			e.mu.Unlock()
+			j.finish(Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: ErrLeaseExpired})
+			continue
+		}
 		j.started = true
 		e.active = j
 		e.mu.Unlock()
@@ -423,6 +525,7 @@ func (e *Executor) worker() {
 		e.mu.Lock()
 		j.completed = true
 		e.active = nil
+		e.cond.Broadcast()
 		e.mu.Unlock()
 		j.finish(outcome)
 	}
@@ -484,6 +587,19 @@ func (e *Executor) runJob(j *job) Outcome {
 				outcome.Status = StatusTimeout
 			} else {
 				outcome.Status = StatusCancelled
+			}
+			e.recordProgress(j, i)
+			return outcome
+		}
+		if !e.jobLeaseValid(j) {
+			outcome.Status = StatusUnavailable
+			outcome.Completed = i
+			outcome.FailedIndex = i
+			outcome.Err = ErrLeaseExpired
+			if i == 0 {
+				outcome.Effect = EffectNotStarted
+			} else {
+				outcome.Effect = EffectPartial
 			}
 			e.recordProgress(j, i)
 			return outcome
@@ -567,6 +683,13 @@ func (e *Executor) fault() {
 	e.mu.Lock()
 	if e.state != StateFaulted {
 		e.state = StateFaulted
+		if e.leaseTimer != nil {
+			e.leaseTimer.Stop()
+			e.leaseTimer = nil
+		}
+		if e.lease != nil {
+			e.lease.State = LeaseStateFailed
+		}
 		e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrUnavailable)
 		e.cond.Broadcast()
 	}

@@ -26,6 +26,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -74,18 +75,18 @@ func newTokenFixture(t *testing.T) tokenFixture {
 				"id": "full",
 				"token_sha256": %q,
 				"desktops": [%q],
-				"scopes": [%q, %q]
+				"scopes": [%q, %q, %q, %q]
 			},
 			{
 				"id": "keyboard",
 				"token_sha256": %q,
 				"desktops": [%q],
-				"scopes": [%q]
+				"scopes": [%q, %q, %q]
 			}
 		]
 	}`,
-		tokenDigest(fullToken), testDesktop, security.ScopeInputMouse, security.ScopeInputKeyboard,
-		tokenDigest(keyboardToken), testDesktop, security.ScopeInputKeyboard,
+		tokenDigest(fullToken), testDesktop, security.ScopeDesktopRead, security.ScopeLeaseManage, security.ScopeInputMouse, security.ScopeInputKeyboard,
+		tokenDigest(keyboardToken), testDesktop, security.ScopeDesktopRead, security.ScopeLeaseManage, security.ScopeInputKeyboard,
 	)
 	path := writeSecureFile(t, "credentials.json", []byte(content))
 	auth, err := security.LoadTokenAuthenticator(path)
@@ -101,7 +102,8 @@ func TestContractCommandOverHTTP(t *testing.T) {
 	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
-	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full, LeaseID: leaseID})
 	result, err := c.Execute(context.Background(), api.Command{Action: api.ActionMoveMouse, X: 12, Y: 34})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -121,7 +123,8 @@ func TestContractBatchOverHTTP(t *testing.T) {
 	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
-	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full, LeaseID: leaseID})
 	result, err := c.ExecuteBatch(context.Background(), []api.Command{
 		{Action: api.ActionMoveMouse, X: 5, Y: 6},
 		{Action: api.ActionType, Value: "hello"},
@@ -148,7 +151,8 @@ func TestContractBatchStopsOnFailure(t *testing.T) {
 	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
-	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full, LeaseID: leaseID})
 	result, err := c.ExecuteBatch(context.Background(), []api.Command{
 		{Action: api.ActionMoveMouse, X: 1, Y: 2},
 		{Action: api.ActionType, Value: "hello"},
@@ -177,7 +181,8 @@ func TestContractCrossRequestBatchIsAtomic(t *testing.T) {
 	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
-	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full, LeaseID: leaseID})
 	block := backend.BlockNext(desktopfake.OpMove)
 	defer block.Release()
 
@@ -237,7 +242,7 @@ func TestContractUnreadyExecutorRejectsClient(t *testing.T) {
 		DisplayBounds:      desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600},
 		GeometryGeneration: 1,
 	})
-	exec, err := executor.New(backend, executor.Config{QueueCapacity: 2, CommandTimeout: time.Second})
+	exec, err := executor.New(backend, executor.Config{QueueCapacity: 2, CommandTimeout: time.Second, DesktopID: testDesktop, LeaseDuration: time.Minute, CleanupTimeout: time.Second})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
 	}
@@ -325,9 +330,11 @@ func TestContractTLSBearer(t *testing.T) {
 
 	pool := x509.NewCertPool()
 	pool.AddCert(httpServer.Certificate())
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, &tls.Config{RootCAs: pool})
 	c := newClient(t, client.Config{
 		BaseURL:     httpServer.URL,
 		BearerToken: fixture.full,
+		LeaseID:     leaseID,
 		TLSConfig:   &tls.Config{RootCAs: pool},
 	})
 	if _, err := c.Execute(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
@@ -344,12 +351,15 @@ func TestContractMTLS(t *testing.T) {
 	srv, backend := newContractServer(t, auth, mtlsServerConfig(), nil)
 	httpServer := startMTLSServer(t, srv.Handler(), pki)
 
+	tlsConfig := &tls.Config{
+		RootCAs:      pki.caPool,
+		Certificates: []tls.Certificate{pki.client},
+	}
+	leaseID := acquireLease(t, httpServer.URL, "", tlsConfig)
 	c := newClient(t, client.Config{
-		BaseURL: httpServer.URL,
-		TLSConfig: &tls.Config{
-			RootCAs:      pki.caPool,
-			Certificates: []tls.Certificate{pki.client},
-		},
+		BaseURL:   httpServer.URL,
+		LeaseID:   leaseID,
+		TLSConfig: tlsConfig,
 	})
 	if _, err := c.Execute(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -398,7 +408,7 @@ func TestContractRateLimit(t *testing.T) {
 		PreAuthPerSecond:      rateLimitHuge,
 		PreAuthBurst:          1000,
 		PerPrincipalPerSecond: rateLimitTiny,
-		PerPrincipalBurst:     1,
+		PerPrincipalBurst:     2,
 		GlobalPerSecond:       rateLimitHuge,
 		GlobalBurst:           1000,
 	})
@@ -409,7 +419,8 @@ func TestContractRateLimit(t *testing.T) {
 	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
-	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full, LeaseID: leaseID})
 	if _, err := c.Execute(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
 		t.Fatalf("first Execute: %v", err)
 	}
@@ -453,6 +464,9 @@ func newContractServerWithExecution(t *testing.T, auth security.Authenticator, c
 	exec, err := executor.New(backend, executor.Config{
 		QueueCapacity:  16,
 		CommandTimeout: 2 * time.Second,
+		DesktopID:      testDesktop,
+		LeaseDuration:  time.Minute,
+		CleanupTimeout: time.Second,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
@@ -559,10 +573,10 @@ func newMTLSAuthenticator(t *testing.T, fingerprint string) security.Authenticat
 				"id": "engine-mtls",
 				"certificate_sha256": %q,
 				"desktops": [%q],
-				"scopes": [%q, %q]
+				"scopes": [%q, %q, %q, %q]
 			}
 		]
-	}`, fingerprint, testDesktop, security.ScopeInputMouse, security.ScopeInputKeyboard)
+	}`, fingerprint, testDesktop, security.ScopeDesktopRead, security.ScopeLeaseManage, security.ScopeInputMouse, security.ScopeInputKeyboard)
 	path := writeSecureFile(t, "mtls-credentials.json", []byte(content))
 	auth, err := security.LoadMTLSAuthenticator(path)
 	if err != nil {
@@ -674,4 +688,125 @@ func startMTLSServer(t *testing.T, handler http.Handler, pki testPKI) *httptest.
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	return server
+}
+
+func acquireLease(t *testing.T, baseURL, bearerToken string, tlsConfig *tls.Config) string {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/v2/sessions", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("new lease request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig
+	}
+	httpClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("acquire lease: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		t.Fatalf("acquire lease status = %d: %s", resp.StatusCode, body)
+	}
+	var descriptor api.LeaseDescriptor
+	if err := json.NewDecoder(resp.Body).Decode(&descriptor); err != nil {
+		t.Fatalf("decode lease: %v", err)
+	}
+	if descriptor.LeaseID == "" {
+		t.Fatal("acquire lease returned an empty lease id")
+	}
+	return descriptor.LeaseID
+}
+
+func TestContractLeaseLifecycleAndConflict(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend := newContractServer(t, fixture.auth, tokenServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	fullLease := acquireLease(t, httpServer.URL, fixture.full, nil)
+	full := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full, LeaseID: fullLease})
+	if _, err := full.Execute(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
+		t.Fatalf("leased Execute: %v", err)
+	}
+
+	rr, body := leaseRequest(t, http.MethodPost, httpServer.URL+"/v2/sessions", "{}", fixture.keyboard, "", nil)
+	if rr.StatusCode != http.StatusConflict {
+		t.Fatalf("second principal lease status = %d, body = %s", rr.StatusCode, body)
+	}
+	var apiErr api.ErrorResponse
+	if err := json.Unmarshal(body, &apiErr); err != nil || apiErr.Error.Code != api.ErrorLeaseConflict {
+		t.Fatalf("second principal lease error = %#v, %s", apiErr, body)
+	}
+
+	rr, body = leaseRequest(t, http.MethodDelete, httpServer.URL+"/v2/sessions/"+fullLease, "{}", fixture.full, "", nil)
+	if rr.StatusCode != http.StatusOK {
+		t.Fatalf("release status = %d, body = %s", rr.StatusCode, body)
+	}
+	if _, err := full.Execute(context.Background(), api.Command{Action: api.ActionClick}); err == nil {
+		t.Fatal("released lease was accepted")
+	} else {
+		requireAPIError(t, err, http.StatusConflict, api.ErrorLeaseRequired)
+	}
+
+	keyboardLease := acquireLease(t, httpServer.URL, fixture.keyboard, nil)
+	keyboard := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.keyboard, LeaseID: keyboardLease})
+	if _, err := keyboard.Execute(context.Background(), api.Command{Action: api.ActionType, Value: "hello"}); err != nil {
+		t.Fatalf("keyboard leased Execute: %v", err)
+	}
+	if ops := inputOperations(backend); len(ops) != 2 || ops[0].Name != desktopfake.OpClick || ops[1].Name != desktopfake.OpType {
+		t.Fatalf("operations = %#v", ops)
+	}
+}
+
+func TestContractV1RequiresLease(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend := newContractServer(t, fixture.auth, tokenServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	_, err := c.Execute(context.Background(), api.Command{Action: api.ActionClick})
+	requireAPIError(t, err, http.StatusConflict, api.ErrorLeaseRequired)
+	if ops := inputOperations(backend); len(ops) != 0 {
+		t.Fatalf("backend was called without a lease: %v", ops)
+	}
+}
+
+func leaseRequest(t *testing.T, method, url, body, bearer, leaseID string, tlsConfig *tls.Config) (*http.Response, []byte) {
+	t.Helper()
+
+	req, err := http.NewRequest(method, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new lease request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	if leaseID != "" {
+		req.Header.Set(api.LeaseHeader, leaseID)
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig
+	}
+	httpClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		t.Fatalf("read %s %s: %v", method, url, err)
+	}
+	return resp, payload
 }

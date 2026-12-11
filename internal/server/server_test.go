@@ -127,6 +127,9 @@ func newTestExecutorWithConfig(t *testing.T, backend *desktopfake.Backend, queue
 	exec, err := executor.New(backend, executor.Config{
 		QueueCapacity:  queueCapacity,
 		CommandTimeout: commandTimeout,
+		DesktopID:      testDesktopID,
+		LeaseDuration:  time.Minute,
+		CleanupTimeout: time.Second,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
@@ -156,6 +159,9 @@ func newUnprobedExecutor(t *testing.T, backend *desktopfake.Backend) *executor.E
 	exec, err := executor.New(backend, executor.Config{
 		QueueCapacity:  16,
 		CommandTimeout: 2 * time.Second,
+		DesktopID:      testDesktopID,
+		LeaseDuration:  time.Minute,
+		CleanupTimeout: time.Second,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
@@ -222,11 +228,68 @@ func newTestServerWithExecutor(t *testing.T, exec Execution, admission Admission
 	return s
 }
 
+type testLease struct {
+	mu      sync.Mutex
+	owner   string
+	leaseID string
+}
+
+var testLeases sync.Map
+
+func testLeaseFor(t *testing.T, s *Server, principalID string) string {
+	t.Helper()
+
+	value, _ := testLeases.LoadOrStore(s, &testLease{})
+	state := value.(*testLease)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	if state.owner == principalID && state.leaseID != "" {
+		lease, err := s.exec.LeaseStatus(principalID, state.leaseID)
+		if err == nil && lease.State == executor.LeaseStateLeased {
+			return state.leaseID
+		}
+	}
+	if state.owner != "" && state.leaseID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, _ = s.exec.ReleaseLease(ctx, state.owner, state.leaseID)
+		cancel()
+	}
+	lease, err := s.exec.AcquireLease(principalID)
+	if err != nil {
+		state.owner = ""
+		state.leaseID = ""
+		return ""
+	}
+	state.owner = principalID
+	state.leaseID = lease.ID
+	return lease.ID
+}
+
+func attachTestLease(t *testing.T, s *Server, req *http.Request) {
+	t.Helper()
+
+	if req.URL.Path != "/v1/rb" && req.URL.Path != "/v1/rb/batch" {
+		return
+	}
+	if req.Header.Get(api.LeaseHeader) != "" {
+		return
+	}
+	principal, err := s.auth.Authenticate(req)
+	if err != nil {
+		return
+	}
+	if leaseID := testLeaseFor(t, s, principal.ID); leaseID != "" {
+		req.Header.Set(api.LeaseHeader, leaseID)
+	}
+}
+
 func serveRequest(t *testing.T, s *Server, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	attachTestLease(t, s, req)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 	return rr

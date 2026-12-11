@@ -51,6 +51,7 @@ func TestCommandRequiresJSONMediaType(t *testing.T) {
 			if tt.contentType != "" {
 				req.Header.Set("Content-Type", tt.contentType)
 			}
+			attachTestLease(t, s, req)
 			rr := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rr, req)
 			if rr.Code != tt.want {
@@ -137,10 +138,10 @@ func TestQueueFullReturnsServiceUnavailable(t *testing.T) {
 	block := backend.BlockNext(desktopfake.OpMove)
 	defer block.Release()
 
-	first := serveAsync(s, `{"action":"moveMouse","x":1,"y":1}`)
+	first := serveAsync(t, s, `{"action":"moveMouse","x":1,"y":1}`)
 	waitForBlock(t, block.Started())
 
-	second := serveAsync(s, `{"action":"click"}`)
+	second := serveAsync(t, s, `{"action":"click"}`)
 	waitForExecutorQueue(t, exec, 1)
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
@@ -219,11 +220,13 @@ func TestLogsDoNotContainUnvalidatedInput(t *testing.T) {
 	}
 }
 
-func serveAsync(s *Server, body string) <-chan int {
+func serveAsync(t *testing.T, s *Server, body string) <-chan int {
+	t.Helper()
 	result := make(chan int, 1)
 	go func() {
 		req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		attachTestLease(t, s, req)
 		rr := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rr, req)
 		result <- rr.Code

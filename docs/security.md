@@ -14,7 +14,7 @@ regular files, or, for credential files, accessible by group or other users.
 
 `local_token` is never accepted on a non-loopback listener. `tls_token` and
 `mtls` require TLS. In this revision, remote listeners are refused at startup
-until the remaining authorization and lease work is complete; mTLS is accepted
+until the remaining API v2 and read-endpoint work is complete; mTLS is accepted
 on loopback with verified client certificates.
 
 ## Listener checks
@@ -100,11 +100,16 @@ list. A missing grant or scope is refused with 403 before any native call.
 | `moveMouse`, `click`, `right_click` | `input.mouse` |
 | `type`, `keyTap` | `input.keyboard` |
 
-`desktop.read` and `lease.manage` belong to the read and lease endpoints and
-are enforced there once those endpoints exist. The batch route checks every
-constituent command as a whole, so one denied command denies the entire batch
-before any command executes. Unknown actions are rejected without a native
-call.
+`desktop.read` and `lease.manage` protect the capability and desktop lease
+endpoints. The batch route checks every constituent command as a whole, so one
+denied command denies the entire batch before any command executes. Unknown
+actions are rejected without a native call.
+
+Every command and batch also carries `X-RBee-Lease-ID`. The authenticated
+principal must own that lease; a missing, malformed, expired or foreign lease is
+refused with 409 before any native input. One desktop has at most one lease, so
+two principals cannot interleave commands even when both hold every input
+scope.
 
 Denied requests are logged with the principal identifier and action. Credential
 material is never logged.
@@ -229,17 +234,35 @@ mappings and trust roots follow the same restart-based model; replacing
 terminates existing connections; there is no separate token-expiry or
 online-revocation mechanism yet.
 
+## Desktop lease safety
+
+Lease acquisition is linearised by the executor. A lease is granted only when
+no other lease exists and the executor is ready. Acquisition is refused while a
+previous lease is releasing, even if its active job has already stopped.
+
+Release first marks the lease `releasing`, cancels queued jobs and requests
+cancellation of the active native call. It then waits for native quiescence and
+runs desktop cleanup before clearing the lease. A new principal cannot acquire
+the desktop before that cleanup succeeds. Cleanup failure or unconfirmed
+quiescence faults the executor, retains a failed lease record and requires
+supervised recovery. Lease expiry follows the same path.
+
+A caller disconnect does not abandon release: the executor completes the
+bounded release operation even when the HTTP request context is cancelled. The
+release budget is the command timeout plus the cleanup timeout. A client that
+loses the response can read the retained lease state and must not assume the
+desktop is free until the state is `released`.
+
 ## Current limitations
 
-- The command route enforces desktop grants and input scopes.
-  `desktop.read` and `lease.manage` have no endpoints yet, so they are not
-  exercised.
+- The command and batch routes enforce desktop grants, input scopes and lease
+  ownership. The capability route enforces `desktop.read`; lease routes enforce
+  `lease.manage`.
 - Batch execution is sequential and stops at the first execution failure;
   earlier commands are not rolled back and remaining commands are skipped.
 - Remote access is refused at startup; mTLS is currently loopback-only.
-- No lease binding exists yet. Serialisation prevents overlapping native calls,
-  but different authorised principals can still submit between request
-  boundaries.
+- Leases are process-local and do not survive restart. A restart creates a new
+  instance ID and begins a new lease generation.
 - The native backend supports one Linux X11 screen. Wayland, multi-monitor
   topology and non-ASCII text input are not supported.
 - There is no periodic idle display probe or automatic recovery from a faulted
@@ -257,5 +280,5 @@ online-revocation mechanism yet.
   overridden without mutating the caller's value. A supplied transport remains a
   trusted infrastructure boundary.
 - The service must remain loopback-only and is not a production security
-  boundary until the remaining admission, lease and read-endpoint work is
+  boundary until the remaining API v2, outcome and read-endpoint work is
   complete.

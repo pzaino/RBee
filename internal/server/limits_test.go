@@ -98,6 +98,7 @@ func TestCommandRejectsStreamedOversizedBody(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", hiddenLengthReader{strings.NewReader(clickCommandBody)})
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
+	attachTestLease(t, s, req)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
@@ -115,6 +116,7 @@ func TestCommandRejectsOversizedTrailingBody(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", hiddenLengthReader{strings.NewReader(body)})
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
+	attachTestLease(t, s, req)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
@@ -131,6 +133,7 @@ func TestCommandRejectsBodyDrainFailure(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", &failingAfterReader{remaining: []byte(clickCommandBody)})
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
+	attachTestLease(t, s, req)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
@@ -149,6 +152,7 @@ func TestCommandWriteFailureIsLogged(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(clickCommandBody))
 	req.Header.Set("Content-Type", "application/json")
+	attachTestLease(t, s, req)
 	writer := &failingResponseWriter{}
 	s.Handler().ServeHTTP(writer, req)
 
@@ -185,6 +189,7 @@ func TestConcurrencyLimitShedsExcessCommands(t *testing.T) {
 
 	firstReq := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(clickCommandBody))
 	firstReq.Header.Set("Content-Type", "application/json")
+	attachTestLease(t, s, firstReq)
 	firstRR := httptest.NewRecorder()
 	firstDone := make(chan struct{})
 	go func() {
@@ -242,6 +247,7 @@ func TestConcurrencyLimitIsPerServer(t *testing.T) {
 
 	firstReq := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(clickCommandBody))
 	firstReq.Header.Set("Content-Type", "application/json")
+	attachTestLease(t, blocked, firstReq)
 	firstRR := httptest.NewRecorder()
 	firstDone := make(chan struct{})
 	go func() {

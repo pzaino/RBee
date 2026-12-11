@@ -56,6 +56,8 @@ type Config struct {
 	// BearerToken is sent as Authorization: Bearer. It is refused over
 	// plaintext non-loopback HTTP.
 	BearerToken string
+	// LeaseID is sent as X-RBee-Lease-ID for the lease-bound v1 adapter.
+	LeaseID string
 	// HTTPClient, when set, is used as-is and owns transport and TLS policy.
 	// It cannot be combined with TLSConfig or Timeout.
 	HTTPClient *http.Client
@@ -72,6 +74,7 @@ type Client struct {
 	baseURL     string
 	httpClient  *http.Client
 	bearerToken string
+	leaseID     string
 }
 
 // APIError is a structured error returned by RBee. StatusCode is the HTTP
@@ -118,6 +121,17 @@ func New(cfg Config) (*Client, error) {
 		}
 	}
 
+	leaseID := strings.TrimSpace(cfg.LeaseID)
+	if leaseID != "" {
+		if len(leaseID) > 128 {
+			return nil, fmt.Errorf("lease id is too long")
+		}
+		for _, r := range leaseID {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-') {
+				return nil, fmt.Errorf("lease id contains invalid characters")
+			}
+		}
+	}
 	if cfg.TLSConfig != nil && cfg.TLSConfig.InsecureSkipVerify {
 		return nil, fmt.Errorf("TLSConfig must not disable certificate verification")
 	}
@@ -164,6 +178,7 @@ func New(cfg Config) (*Client, error) {
 		baseURL:     baseURL,
 		httpClient:  httpClient,
 		bearerToken: token,
+		leaseID:     leaseID,
 	}, nil
 }
 
@@ -227,6 +242,9 @@ func (c *Client) post(ctx context.Context, path string, payload, result any) err
 	req.Header.Set("User-Agent", userAgent)
 	if c.bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	}
+	if c.leaseID != "" {
+		req.Header.Set(api.LeaseHeader, c.leaseID)
 	}
 
 	resp, err := c.httpClient.Do(req)

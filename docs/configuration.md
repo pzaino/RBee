@@ -174,9 +174,15 @@ no direct native path.
   client-selected timeout.
 - `execution.max_text_bytes` bounds decoded type text.
 - `execution.max_batch_commands` bounds batch length.
-- `execution.lease_duration`, `execution.outcome_retention`,
-  `execution.outcome_capacity`, `execution.max_scroll_magnitude` and
-  `api.enable_v1` remain reserved and are not enforced in this revision.
+- `execution.lease_duration` is the initial and renewed desktop lease lifetime.
+- `execution.cleanup_timeout` bounds native cleanup after quiescence.
+- `execution.outcome_retention`, `execution.outcome_capacity`,
+  `execution.max_scroll_magnitude` and `api.enable_v1` remain reserved and are
+  not enforced in this revision.
+
+Command and batch requests must carry a valid `X-RBee-Lease-ID` owned by the
+authenticated principal. Lease acquisition requires `lease.manage`; commands
+still require their input scope. See `docs/api.md`.
 
 Body-size and concurrent-request limits are separate from the executor queue
 and are applied on the command routes as described below.
@@ -201,7 +207,8 @@ command or restart, not continuously.
 
 ## Rate limiting
 
-The command route is admitted in three stages:
+The command, batch, session and capability routes are admitted in three
+stages:
 
 1. `rate_limit.pre_auth_per_second` and `rate_limit.pre_auth_burst` bound each
    connection source before authentication. The source is the TCP peer address;
@@ -211,8 +218,10 @@ The command route is admitted in three stages:
 3. `rate_limit.global_per_second` and `rate_limit.global_burst` cap all
    authenticated command requests on the server.
 
-A rejected request receives 429 before decoding or executing a command. Health
-probes are exempt. Keyed limiter state is held in memory and bounded to
+A rejected request receives 429 before decoding or executing a command. This
+also applies to lease renewal and release, so the lease duration must cover any
+period in which the owning principal has exhausted its own or the global
+budget. Health probes are exempt. Keyed limiter state is held in memory and bounded to
 4096 keys per stage; entries idle for ten minutes are reclaimed when the table
 reaches capacity.
 

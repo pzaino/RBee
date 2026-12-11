@@ -1,21 +1,76 @@
 # RBee command API
 
-The management surface exposes a single-command route, a batch route and two
-public health probes. The command routes are protected by the configured
-security profile.
+The management surface exposes desktop lease management, a single-command
+route, a batch route, a capability document and two public health probes. The
+management routes are protected by the configured security profile.
+
+## Desktop leases
+
+Every command executes under one exclusive desktop lease. A principal acquires
+a lease with `POST /v2/sessions` and proves ownership on each command with the
+`X-RBee-Lease-ID` header. Acquisition requires the `lease.manage` scope and a
+grant for the configured `desktop.id`.
+
+```http
+POST /v2/sessions
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{}
+```
+
+A successful acquisition returns `201 Created`:
+
+```json
+{
+  "lease_id": "f1c2...",
+  "desktop_id": "vdi-1",
+  "instance_id": "9a3e...",
+  "generation": 1,
+  "state": "leased",
+  "expires_at": "2026-12-11T15:04:05Z"
+}
+```
+
+| Method | Path | Scope | Meaning |
+|---|---|---|---|
+| `POST` | `/v2/sessions` | `lease.manage` | Acquire the desktop when no lease is active |
+| `GET` | `/v2/sessions/{lease_id}` | `lease.manage` | Read an active or recently released lease |
+| `PUT` | `/v2/sessions/{lease_id}/lease` | `lease.manage` | Extend the expiry by `execution.lease_duration` |
+| `DELETE` | `/v2/sessions/{lease_id}` | `lease.manage` | Release after native quiescence and cleanup |
+| `GET` | `/v2/capabilities` | `desktop.read` | Read the instance, desktop, API versions and supported features |
+
+Lease management request bodies must be `{}` with the same JSON media-type rules
+as commands. Only the owning principal can read, renew or release a lease;
+another principal receives `404 not_found`. The lease ID is a random 256-bit
+value and is not accepted from a path or body other than the documented route.
+
+Acquisition fails with `409 lease_conflict` while another lease exists. Release
+marks the lease `releasing`, cancels queued work, waits for the active native
+call to finish and runs desktop cleanup. The lease becomes `released` only after
+cleanup succeeds; until then no new principal can acquire the desktop. A
+release that cannot confirm quiescence or cleanup returns `503 unavailable`,
+faults the executor and requires supervised recovery. Releasing an already
+released lease is idempotent; a failed lease remains `failed` and is reported
+as unconfirmed.
+
+Lease expiry uses the same cleanup path. Renewal must happen before
+`expires_at`; otherwise the lease is rejected with `409 lease_expired`.
 
 ## Command request
 
 ```http
 POST /v1/rb
 Authorization: Bearer <token>
+X-RBee-Lease-ID: <lease_id>
 Content-Type: application/json
 ```
 
 `Authorization` is required for `local_token` and `tls_token`. The `mtls`
-profile uses the verified client certificate instead. The request must carry
-`Content-Type: application/json` with no charset or a UTF-8 charset; anything
-else receives 415 `unsupported_media_type`.
+profile uses the verified client certificate instead. The lease header is
+required for every command and batch; the authenticated principal must own the
+lease. The request must carry `Content-Type: application/json` with no charset
+or a UTF-8 charset; anything else receives 415 `unsupported_media_type`.
 
 ```json
 {
@@ -62,6 +117,9 @@ principal.
 - `keyTap` accepts a conservative key allow-list (letters, digits, F1-F12,
   Enter/Return, Tab, Escape, Space, Backspace, Delete, arrows, Home, End,
   PageUp and PageDown). Modifiers and chords are not accepted.
+- The lease header is required. Missing, malformed, expired or foreign lease
+  identifiers receive `409 lease_required` or `409 lease_expired` before any
+  native input.
 
 ## Success response
 
@@ -89,8 +147,11 @@ change.
 | 400 | `invalid_action` | Unknown or missing action |
 | 401 | `unauthorized` | Missing or invalid credentials |
 | 403 | `forbidden` | Desktop or scope not granted |
+| 409 | `lease_required` | Missing, malformed or foreign lease |
+| 409 | `lease_conflict` | Another lease already owns the desktop |
+| 409 | `lease_expired` | The lease is no longer valid |
 | 404 | `not_found` | Unknown path |
-| 405 | `method_not_allowed` | Method other than POST; `Allow: POST` is set |
+| 405 | `method_not_allowed` | Unsupported method; `Allow` names the method |
 | 413 | `request_too_large` | Body exceeds the configured limit |
 | 415 | `unsupported_media_type` | Missing or non-JSON content type |
 | 429 | `rate_limited` | Admission or rate limit exceeded |
@@ -108,6 +169,7 @@ profiles.
 ```http
 POST /v1/rb/batch
 Authorization: Bearer <token>
+X-RBee-Lease-ID: <lease_id>
 Content-Type: application/json
 
 {"commands":[
@@ -118,7 +180,8 @@ Content-Type: application/json
 
 The batch object must contain exactly one `commands` array, bounded by
 `execution.max_batch_commands`. Each command follows the same strict schema, and
-the complete body is bounded by `server.max_body_bytes`.
+the complete body is bounded by `server.max_body_bytes`. The same lease header
+and ownership rules apply: the whole batch is admitted under one lease.
 
 Validation and authorization cover the whole batch before any command runs. If
 one command is malformed or names an unknown action, or if the principal lacks
@@ -160,9 +223,11 @@ that already ran. Clients must treat the per-command results as authoritative.
 `pkg/client` implements this contract:
 
 ```go
+leaseID := acquireLease(...) // POST /v2/sessions, see Desktop leases
 c, err := client.New(client.Config{
 	BaseURL:     "http://127.0.0.1:3000",
 	BearerToken: token,
+	LeaseID:     leaseID,
 })
 result, err := c.Execute(ctx, api.Command{Action: api.ActionClick})
 ```
@@ -179,6 +244,9 @@ c, err := client.New(client.Config{
 
 Client properties:
 
+- `LeaseID` is validated as an ASCII lease identifier and sent as
+  `X-RBee-Lease-ID` on command and batch requests. Lease acquisition and
+  renewal are management operations outside the current client surface.
 - Plaintext HTTP is accepted only on loopback, with or without a token.
 - Redirects are disabled even when a caller supplies an HTTP client; the
   caller's client value is copied and not mutated.
@@ -207,6 +275,9 @@ return an empty body. `readyz` returns 503 while the service is not ready.
 ## Compatibility
 
 The original CROWler client sends upper-case `Action`, `X`, `Y` and `Value`
-fields and treats any 2xx response as success. That request shape remains
-acceptable. Actions not implemented by RBee, such as `scroll`, receive
-`invalid_action` and remain eligible for the client's fallback path.
+fields and treats any 2xx response as success. That field casing remains
+accepted, but the unmodified client does not acquire or send a lease. Its
+commands now receive `409 lease_required` and remain eligible for the existing
+Selenium fallback. CROWler must acquire a lease and send `X-RBee-Lease-ID`
+before RBee compatibility can be claimed. Actions not implemented by RBee, such
+as `scroll`, still receive `invalid_action`.

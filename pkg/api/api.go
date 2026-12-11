@@ -439,6 +439,9 @@ const (
 	ErrorRequestTooLarge      ErrorCode = "request_too_large"
 	ErrorRateLimited          ErrorCode = "rate_limited"
 	ErrorExecutionTimeout     ErrorCode = "execution_timeout"
+	ErrorLeaseRequired        ErrorCode = "lease_required"
+	ErrorLeaseConflict        ErrorCode = "lease_conflict"
+	ErrorLeaseExpired         ErrorCode = "lease_expired"
 	ErrorInternal             ErrorCode = "internal_error"
 	ErrorUnavailable          ErrorCode = "unavailable"
 )

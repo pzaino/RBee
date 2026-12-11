@@ -73,6 +73,38 @@ func okCommandHandler(t *testing.T, wantPath string, wantAuth string) http.Handl
 	}
 }
 
+func TestExecuteSendsLeaseHeader(t *testing.T) {
+	handler := okCommandHandler(t, commandPath, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(api.LeaseHeader); got != "lease-123" {
+			http.Error(w, "unexpected lease header", http.StatusBadRequest)
+			return
+		}
+		handler(w, r)
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-123"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.Execute(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+}
+
+func TestNewRejectsInvalidLeaseID(t *testing.T) {
+	for _, leaseID := range []string{
+		"lease id",
+		"lease/id",
+		strings.Repeat("a", 129),
+	} {
+		if _, err := New(Config{BaseURL: "http://127.0.0.1:3000", LeaseID: leaseID}); err == nil {
+			t.Fatalf("New accepted lease id %q", leaseID)
+		}
+	}
+}
+
 func TestExecute(t *testing.T) {
 	server := httptest.NewServer(okCommandHandler(t, commandPath, "Bearer token-value"))
 	defer server.Close()
