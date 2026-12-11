@@ -105,6 +105,102 @@ func TestNewRejectsInvalidLeaseID(t *testing.T) {
 	}
 }
 
+func TestExecuteWithRequestIDSendsHeader(t *testing.T) {
+	handler := okCommandHandler(t, commandPath, "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get(api.RequestIDHeader); got != "request-123" {
+			http.Error(w, "unexpected request id header", http.StatusBadRequest)
+			return
+		}
+		handler(w, r)
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.ExecuteWithRequestID(context.Background(), api.Command{Action: api.ActionClick}, "request-123"); err != nil {
+		t.Fatalf("ExecuteWithRequestID: %v", err)
+	}
+	if _, err := c.ExecuteWithRequestID(context.Background(), api.Command{Action: api.ActionClick}, "bad request"); err == nil {
+		t.Fatal("invalid request id was accepted locally")
+	}
+}
+
+func TestOutcome(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/requests/request-123" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		if got := r.Header.Get(api.RequestIDHeader); got != "" {
+			http.Error(w, "outcome request carried an idempotency header", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"request_id":"request-123","status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1}`)
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	outcome, err := c.Outcome(context.Background(), "request-123")
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.Status != "completed" || outcome.Effect != "dispatched" ||
+		outcome.Completed != 1 || outcome.Total != 1 || outcome.FailedIndex != -1 {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+	if _, err := c.Outcome(context.Background(), "bad request"); err == nil {
+		t.Fatal("invalid request id was accepted locally")
+	}
+}
+
+func TestOutcomeInProgress(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"request_id":"request-123","status":"in_progress","completed":0,"total":0,"failed_index":0}`)
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	outcome, err := c.Outcome(context.Background(), "request-123")
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.Status != api.StatusInProgress {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+}
+
+func TestOutcomeNotFound(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","message":"not found"}}`)
+	}))
+	defer server.Close()
+
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = c.Outcome(context.Background(), "missing")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || apiErr.Code != api.ErrorNotFound {
+		t.Fatalf("Outcome error = %v", err)
+	}
+}
+
 func TestExecute(t *testing.T) {
 	server := httptest.NewServer(okCommandHandler(t, commandPath, "Bearer token-value"))
 	defer server.Close()

@@ -125,11 +125,13 @@ func newTestExecutorWithConfig(t *testing.T, backend *desktopfake.Backend, queue
 		GeometryGeneration: 1,
 	})
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:  queueCapacity,
-		CommandTimeout: commandTimeout,
-		DesktopID:      testDesktopID,
-		LeaseDuration:  time.Minute,
-		CleanupTimeout: time.Second,
+		QueueCapacity:    queueCapacity,
+		CommandTimeout:   commandTimeout,
+		DesktopID:        testDesktopID,
+		LeaseDuration:    time.Minute,
+		CleanupTimeout:   time.Second,
+		OutcomeRetention: time.Minute,
+		OutcomeCapacity:  64,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
@@ -157,11 +159,13 @@ func newUnprobedExecutor(t *testing.T, backend *desktopfake.Backend) *executor.E
 		GeometryGeneration: 1,
 	})
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:  16,
-		CommandTimeout: 2 * time.Second,
-		DesktopID:      testDesktopID,
-		LeaseDuration:  time.Minute,
-		CleanupTimeout: time.Second,
+		QueueCapacity:    16,
+		CommandTimeout:   2 * time.Second,
+		DesktopID:        testDesktopID,
+		LeaseDuration:    time.Minute,
+		CleanupTimeout:   time.Second,
+		OutcomeRetention: time.Minute,
+		OutcomeCapacity:  64,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)

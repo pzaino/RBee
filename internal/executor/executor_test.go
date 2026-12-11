@@ -28,11 +28,13 @@ import (
 
 func testExecutorConfig(capacity int, timeout time.Duration) Config {
 	return Config{
-		QueueCapacity:  capacity,
-		CommandTimeout: timeout,
-		DesktopID:      "vdi-test",
-		LeaseDuration:  time.Minute,
-		CleanupTimeout: time.Second,
+		QueueCapacity:    capacity,
+		CommandTimeout:   timeout,
+		DesktopID:        "vdi-test",
+		LeaseDuration:    time.Minute,
+		CleanupTimeout:   time.Second,
+		OutcomeRetention: time.Minute,
+		OutcomeCapacity:  64,
 	}
 }
 
@@ -86,6 +88,16 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 	}
 	if _, err := New(backend, testExecutorConfig(1, 0)); err == nil {
 		t.Fatal("New accepted a zero timeout")
+	}
+	noRetention := testExecutorConfig(1, time.Second)
+	noRetention.OutcomeRetention = 0
+	if _, err := New(backend, noRetention); err == nil {
+		t.Fatal("New accepted a zero outcome retention")
+	}
+	noCapacity := testExecutorConfig(1, time.Second)
+	noCapacity.OutcomeCapacity = 0
+	if _, err := New(backend, noCapacity); err == nil {
+		t.Fatal("New accepted a zero outcome capacity")
 	}
 }
 

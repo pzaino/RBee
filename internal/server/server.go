@@ -53,7 +53,8 @@ type Execution interface {
 	RenewLease(string, string) (executor.Lease, error)
 	ReleaseLease(context.Context, string, string) (executor.Lease, error)
 	LeaseStatus(string, string) (executor.Lease, error)
-	SubmitLease(context.Context, []api.Command, string, string) (executor.Outcome, error)
+	SubmitLeaseRequest(context.Context, []api.Command, string, string, executor.RequestMeta) (executor.Outcome, error)
+	RequestOutcome(string, string) (executor.RequestOutcome, bool)
 	BeginShutdown()
 	Wait(context.Context) error
 	Cleanup(context.Context) error
@@ -143,6 +144,7 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 	s.mux.Handle("/v2/sessions/{lease_id}", s.commandPipeline(http.HandlerFunc(s.sessionHandler)))
 	s.mux.Handle("/v2/sessions/{lease_id}/lease", s.commandPipeline(http.HandlerFunc(s.renewSessionHandler)))
 	s.mux.Handle("/v2/capabilities", s.commandPipeline(http.HandlerFunc(s.capabilitiesHandler)))
+	s.mux.Handle("/v2/requests/{request_id}", s.commandPipeline(http.HandlerFunc(s.requestOutcomeHandler)))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	s.mux.HandleFunc("/", s.notFoundHandler)
@@ -324,7 +326,7 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) beginCommandRequest(w http.ResponseWriter, r *http.Request) bool {
-	if !s.exec.Ready() {
+	if !s.exec.Ready() && strings.TrimSpace(r.Header.Get(api.RequestIDHeader)) == "" {
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 		return false
 	}
@@ -400,7 +402,11 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	outcome, err := s.exec.SubmitLease(ctx, []api.Command{cmd}, principal.ID, leaseID)
+	meta, ok := s.requestMeta(w, r, api.RequestKindSingle)
+	if !ok {
+		return
+	}
+	outcome, err := s.exec.SubmitLeaseRequest(ctx, []api.Command{cmd}, principal.ID, leaseID, meta)
 	if err != nil {
 		s.writeSubmitError(w, err)
 		return
@@ -441,6 +447,13 @@ func (s *Server) writeSubmitError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
 	case errors.Is(err, executor.ErrLeaseExpired):
 		s.writeError(w, http.StatusConflict, api.ErrorLeaseExpired, "lease expired")
+	case errors.Is(err, executor.ErrRequestConflict):
+		s.writeError(w, http.StatusConflict, api.ErrorRequestIDConflict, "request id already used for a different request")
+	case errors.Is(err, api.ErrInvalidRequestID):
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequestID, "invalid request id")
+	case errors.Is(err, executor.ErrOutcomeCapacity):
+		w.Header().Set("Retry-After", "1")
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
 	default:
@@ -504,7 +517,11 @@ func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	outcome, err := s.exec.SubmitLease(ctx, batch.Commands, principal.ID, leaseID)
+	meta, ok := s.requestMeta(w, r, api.RequestKindBatch)
+	if !ok {
+		return
+	}
+	outcome, err := s.exec.SubmitLeaseRequest(ctx, batch.Commands, principal.ID, leaseID, meta)
 	if err != nil {
 		s.writeSubmitError(w, err)
 		return
@@ -696,6 +713,61 @@ func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {
 		Actions:         []string{"moveMouse", "click", "right_click", "type", "keyTap"},
 		PrintableASCII:  true,
 		LeaseManagement: true,
+		Idempotency:     true,
+	})
+}
+
+func (s *Server) requestMeta(w http.ResponseWriter, r *http.Request, kind string) (executor.RequestMeta, bool) {
+	requestID := strings.TrimSpace(r.Header.Get(api.RequestIDHeader))
+	if requestID == "" {
+		return executor.RequestMeta{}, true
+	}
+	if err := api.ValidateRequestID(requestID); err != nil {
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequestID, "invalid request id")
+		return executor.RequestMeta{}, false
+	}
+	return executor.RequestMeta{ID: requestID, Kind: kind}, true
+}
+
+func (s *Server) requestOutcomeHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return
+	}
+	if err := s.authorizer.Authorize(principal, security.ScopeDesktopRead); err != nil {
+		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
+		return
+	}
+	requestID := r.PathValue("request_id")
+	if err := api.ValidateRequestID(requestID); err != nil {
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequestID, "invalid request id")
+		return
+	}
+	record, found := s.exec.RequestOutcome(principal.ID, requestID)
+	if !found {
+		s.writeError(w, http.StatusNotFound, api.ErrorNotFound, "not found")
+		return
+	}
+	if !record.Terminal {
+		w.Header().Set("Retry-After", "1")
+		s.writeJSON(w, http.StatusAccepted, api.RequestOutcome{
+			RequestID:   requestID,
+			Status:      api.StatusInProgress,
+			FailedIndex: -1,
+		})
+		return
+	}
+	s.writeJSON(w, http.StatusOK, api.RequestOutcome{
+		RequestID:   requestID,
+		Status:      string(record.Outcome.Status),
+		Effect:      string(record.Outcome.Effect),
+		Completed:   record.Outcome.Completed,
+		Total:       record.Outcome.Total,
+		FailedIndex: record.Outcome.FailedIndex,
 	})
 }
 

@@ -176,13 +176,24 @@ no direct native path.
 - `execution.max_batch_commands` bounds batch length.
 - `execution.lease_duration` is the initial and renewed desktop lease lifetime.
 - `execution.cleanup_timeout` bounds native cleanup after quiescence.
-- `execution.outcome_retention`, `execution.outcome_capacity`,
-  `execution.max_scroll_magnitude` and `api.enable_v1` remain reserved and are
+- `execution.outcome_retention` bounds how long a terminal request outcome is
+  retained for replay and lookup.
+- `execution.outcome_capacity` bounds the number of retained request-outcome
+  records, including requests still in flight.
+- `execution.max_scroll_magnitude` and `api.enable_v1` remain reserved and are
   not enforced in this revision.
 
 Command and batch requests must carry a valid `X-RBee-Lease-ID` owned by the
 authenticated principal. Lease acquisition requires `lease.manage`; commands
 still require their input scope. See `docs/api.md`.
+
+An optional `X-RBee-Request-ID` provides at-most-once execution within the
+outcome retention window. The registry is keyed by the authenticated principal
+and request identifier, bounded by `execution.outcome_capacity`, and evicts the
+oldest terminal outcome before admitting a new identifier. When the table is
+full of in-flight requests, new identifiers are shed with 503 and
+`Retry-After: 1`. After retention expiry or eviction, the same identifier can
+execute again; clients must not retry beyond the configured window.
 
 Body-size and concurrent-request limits are separate from the executor queue
 and are applied on the command routes as described below.
@@ -207,8 +218,8 @@ command or restart, not continuously.
 
 ## Rate limiting
 
-The command, batch, session and capability routes are admitted in three
-stages:
+The command, batch, session, capability and outcome-lookup routes are admitted
+in three stages:
 
 1. `rate_limit.pre_auth_per_second` and `rate_limit.pre_auth_burst` bound each
    connection source before authentication. The source is the TCP peer address;
@@ -221,17 +232,16 @@ stages:
 A rejected request receives 429 before decoding or executing a command. This
 also applies to lease renewal and release, so the lease duration must cover any
 period in which the owning principal has exhausted its own or the global
-budget. Health probes are exempt. Keyed limiter state is held in memory and bounded to
-4096 keys per stage; entries idle for ten minutes are reclaimed when the table
-reaches capacity.
+budget. Health probes are exempt. Keyed limiter state is held in memory and
+bounded to 4096 keys per stage; entries idle for ten minutes are reclaimed when
+the table reaches capacity.
 
 `-ratelimit RATE,BURST` overrides the per-principal budget only; the
 pre-authentication and global budgets are configured through the file or
 environment.
 
-The command routes also enforce `server.max_body_bytes` over the complete
-request body and `server.max_concurrent_requests` for command handlers in
-flight. An oversized body receives 413 before authorization or execution.
+The management routes also enforce `server.max_body_bytes` over the complete
+request body and `server.max_concurrent_requests` for handlers in flight. An oversized body receives 413 before authorization or execution.
 Excess concurrency receives 503 with `Retry-After: 1` instead of queueing.
 Health probes are exempt from command concurrency admission.
 

@@ -185,12 +185,19 @@ func New(cfg Config) (*Client, error) {
 // Execute sends one command and returns the success result. Commands are
 // validated locally before any request is made.
 func (c *Client) Execute(ctx context.Context, command api.Command) (api.Result, error) {
+	return c.ExecuteWithRequestID(ctx, command, "")
+}
+
+// ExecuteWithRequestID sends one command with an idempotency key. Retrying the
+// same identifier with the same command returns the recorded outcome rather
+// than executing a second native command.
+func (c *Client) ExecuteWithRequestID(ctx context.Context, command api.Command, requestID string) (api.Result, error) {
 	if err := command.Validate(); err != nil {
 		return api.Result{}, err
 	}
 
 	var result api.Result
-	if err := c.post(ctx, commandPath, command, &result); err != nil {
+	if err := c.postWithRequestID(ctx, commandPath, command, &result, requestID); err != nil {
 		return api.Result{}, err
 	}
 	if result.Status != api.StatusOK {
@@ -204,13 +211,20 @@ func (c *Client) Execute(ctx context.Context, command api.Command) (api.Result, 
 // overall status is failed. The result is validated against the documented
 // batch contract before it is returned.
 func (c *Client) ExecuteBatch(ctx context.Context, commands []api.Command) (api.BatchResult, error) {
+	return c.ExecuteBatchWithRequestID(ctx, commands, "")
+}
+
+// ExecuteBatchWithRequestID sends an ordered batch with an idempotency key.
+// Retrying the same identifier with the same batch returns the recorded batch
+// result, including a failed result, without executing again.
+func (c *Client) ExecuteBatchWithRequestID(ctx context.Context, commands []api.Command, requestID string) (api.BatchResult, error) {
 	request := api.BatchRequest{Commands: commands}
 	if err := request.Validate(); err != nil {
 		return api.BatchResult{}, err
 	}
 
 	var result api.BatchResult
-	if err := c.post(ctx, batchPath, request, &result); err != nil {
+	if err := c.postWithRequestID(ctx, batchPath, request, &result, requestID); err != nil {
 		return api.BatchResult{}, err
 	}
 	if err := validateBatchResult(result, len(commands)); err != nil {
@@ -219,25 +233,67 @@ func (c *Client) ExecuteBatch(ctx context.Context, commands []api.Command) (api.
 	return result, nil
 }
 
+// Outcome returns the authoritative recorded outcome for a request identifier.
+// An accepted request that is still executing is reported with status
+// api.StatusInProgress and a zero outcome progress.
+func (c *Client) Outcome(ctx context.Context, requestID string) (api.RequestOutcome, error) {
+	requestID = strings.TrimSpace(requestID)
+	if err := api.ValidateRequestID(requestID); err != nil {
+		return api.RequestOutcome{}, err
+	}
+
+	var outcome api.RequestOutcome
+	if err := c.request(ctx, http.MethodGet, "/v2/requests/"+url.PathEscape(requestID), nil, &outcome, ""); err != nil {
+		return api.RequestOutcome{}, err
+	}
+	if outcome.RequestID != requestID {
+		return api.RequestOutcome{}, fmt.Errorf("%w: outcome request id %q", ErrProtocol, outcome.RequestID)
+	}
+	if outcome.Status == "" {
+		return api.RequestOutcome{}, fmt.Errorf("%w: outcome has no status", ErrProtocol)
+	}
+	return outcome, nil
+}
+
 // CloseIdleConnections closes idle connections held by the client transport.
 func (c *Client) CloseIdleConnections() {
 	c.httpClient.CloseIdleConnections()
 }
 
 func (c *Client) post(ctx context.Context, path string, payload, result any) error {
+	return c.postWithRequestID(ctx, path, payload, result, "")
+}
+
+func (c *Client) postWithRequestID(ctx context.Context, path string, payload, result any, requestID string) error {
+	requestID = strings.TrimSpace(requestID)
+	if requestID != "" {
+		if err := api.ValidateRequestID(requestID); err != nil {
+			return err
+		}
+	}
+	return c.request(ctx, http.MethodPost, path, payload, result, requestID)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, payload, result any, requestID string) error {
 	if ctx == nil {
 		return fmt.Errorf("rbee request: nil context")
 	}
 
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("encode rbee request: %w", err)
+	var body io.Reader
+	if payload != nil {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("encode rbee request: %w", err)
+		}
+		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return fmt.Errorf("build rbee request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 	if c.bearerToken != "" {
@@ -245,6 +301,9 @@ func (c *Client) post(ctx context.Context, path string, payload, result any) err
 	}
 	if c.leaseID != "" {
 		req.Header.Set(api.LeaseHeader, c.leaseID)
+	}
+	if requestID != "" {
+		req.Header.Set(api.RequestIDHeader, requestID)
 	}
 
 	resp, err := c.httpClient.Do(req)

@@ -86,11 +86,13 @@ var (
 
 // Config configures one executor.
 type Config struct {
-	QueueCapacity  int
-	CommandTimeout time.Duration
-	DesktopID      string
-	LeaseDuration  time.Duration
-	CleanupTimeout time.Duration
+	QueueCapacity    int
+	CommandTimeout   time.Duration
+	DesktopID        string
+	LeaseDuration    time.Duration
+	CleanupTimeout   time.Duration
+	OutcomeRetention time.Duration
+	OutcomeCapacity  int
 }
 
 // Snapshot is a point-in-time executor state for tests and diagnostics.
@@ -111,6 +113,7 @@ type job struct {
 	principalID     string
 	leaseID         string
 	leaseGeneration uint64
+	request         *requestRecord
 	probe           bool
 	result          chan Outcome
 	once            sync.Once
@@ -148,17 +151,20 @@ type Executor struct {
 	cleanupMu      sync.Mutex
 	releaseCount   int
 
-	commandTimeout  time.Duration
-	desktopID       string
-	leaseDuration   time.Duration
-	cleanupTimeout  time.Duration
-	instanceID      string
-	lease           *leaseRecord
-	leaseTimer      *time.Timer
-	leaseGeneration uint64
-	releasedLeases  map[string]Lease
-	releasedOrder   []string
-	now             func() time.Time
+	commandTimeout   time.Duration
+	desktopID        string
+	leaseDuration    time.Duration
+	cleanupTimeout   time.Duration
+	instanceID       string
+	lease            *leaseRecord
+	leaseTimer       *time.Timer
+	leaseGeneration  uint64
+	releasedLeases   map[string]Lease
+	releasedOrder    []string
+	outcomeRetention time.Duration
+	outcomeCapacity  int
+	requests         map[requestKey]*requestRecord
+	now              func() time.Time
 }
 
 // New validates its dependencies and starts the serial worker.
@@ -181,23 +187,32 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 	if cfg.CleanupTimeout <= 0 {
 		return nil, fmt.Errorf("cleanup timeout must be positive")
 	}
+	if cfg.OutcomeRetention <= 0 {
+		return nil, fmt.Errorf("outcome retention must be positive")
+	}
+	if cfg.OutcomeCapacity < 1 {
+		return nil, fmt.Errorf("outcome capacity must be positive")
+	}
 	instanceID, err := randomHex(16)
 	if err != nil {
 		return nil, fmt.Errorf("generate instance id: %w", err)
 	}
 
 	e := &Executor{
-		backend:        backend,
-		queueCapacity:  cfg.QueueCapacity,
-		state:          StateStarting,
-		workerDone:     make(chan struct{}),
-		commandTimeout: cfg.CommandTimeout,
-		desktopID:      cfg.DesktopID,
-		leaseDuration:  cfg.LeaseDuration,
-		cleanupTimeout: cfg.CleanupTimeout,
-		instanceID:     instanceID,
-		releasedLeases: make(map[string]Lease),
-		now:            time.Now,
+		backend:          backend,
+		queueCapacity:    cfg.QueueCapacity,
+		state:            StateStarting,
+		workerDone:       make(chan struct{}),
+		commandTimeout:   cfg.CommandTimeout,
+		desktopID:        cfg.DesktopID,
+		leaseDuration:    cfg.LeaseDuration,
+		cleanupTimeout:   cfg.CleanupTimeout,
+		instanceID:       instanceID,
+		releasedLeases:   make(map[string]Lease),
+		outcomeRetention: cfg.OutcomeRetention,
+		outcomeCapacity:  cfg.OutcomeCapacity,
+		requests:         make(map[requestKey]*requestRecord),
+		now:              time.Now,
 	}
 	e.cond = sync.NewCond(&e.mu)
 	go e.worker()
@@ -240,61 +255,7 @@ func (e *Executor) Probe(ctx context.Context) error {
 // excludes the active one. A returned error means no native call was made for
 // this job.
 func (e *Executor) SubmitLease(ctx context.Context, commands []api.Command, principalID, leaseID string) (Outcome, error) {
-	if ctx == nil {
-		return Outcome{}, fmt.Errorf("submit: nil context")
-	}
-	if len(commands) == 0 {
-		return Outcome{}, fmt.Errorf("submit: empty command set")
-	}
-	if strings.TrimSpace(leaseID) == "" {
-		return Outcome{}, ErrLeaseRequired
-	}
-
-	jobCtx, cancel := context.WithTimeout(ctx, e.commandTimeout)
-	j := &job{
-		ctx:         jobCtx,
-		commands:    append([]api.Command(nil), commands...),
-		principalID: principalID,
-		leaseID:     leaseID,
-		result:      make(chan Outcome, 1),
-		cancel:      cancel,
-	}
-
-	e.mu.Lock()
-	state := e.state
-	if state != StateReady {
-		e.mu.Unlock()
-		cancel()
-		if state == StateDraining {
-			return Outcome{}, ErrShuttingDown
-		}
-		return Outcome{}, ErrUnavailable
-	}
-	if err := e.leaseValidLocked(principalID, leaseID); err != nil {
-		e.mu.Unlock()
-		cancel()
-		return Outcome{}, err
-	}
-	j.leaseGeneration = e.lease.Generation
-	if len(e.queue) >= e.queueCapacity {
-		e.mu.Unlock()
-		cancel()
-		return Outcome{}, ErrQueueFull
-	}
-	e.queue = append(e.queue, j)
-	e.cond.Signal()
-	e.mu.Unlock()
-
-	select {
-	case outcome := <-j.result:
-		cancel()
-		return outcome, nil
-	case <-jobCtx.Done():
-		e.cancelQueuedOrActive(j)
-		outcome := <-j.result
-		cancel()
-		return outcome, nil
-	}
+	return e.SubmitLeaseRequest(ctx, commands, principalID, leaseID, RequestMeta{})
 }
 
 func (e *Executor) cancelQueuedOrActive(j *job) {
@@ -311,14 +272,16 @@ func (e *Executor) cancelQueuedOrActive(j *job) {
 			if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
 				status = StatusTimeout
 			}
-			e.mu.Unlock()
-			j.finish(Outcome{
+			outcome := Outcome{
 				Status:      status,
 				Effect:      EffectNotStarted,
 				Total:       len(j.commands),
 				FailedIndex: -1,
 				Err:         j.ctx.Err(),
-			})
+			}
+			e.completeRequestLocked(j, outcome)
+			e.mu.Unlock()
+			j.finish(outcome)
 			return
 		}
 		e.mu.Unlock()
@@ -503,17 +466,21 @@ func (e *Executor) worker() {
 		j := e.queue[0]
 		e.queue = e.queue[1:]
 		if j.cancelled || j.ctx.Err() != nil {
-			e.mu.Unlock()
 			status := StatusCancelled
 			if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
 				status = StatusTimeout
 			}
-			j.finish(Outcome{Status: status, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: j.ctx.Err()})
+			outcome := Outcome{Status: status, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: j.ctx.Err()}
+			e.completeRequestLocked(j, outcome)
+			e.mu.Unlock()
+			j.finish(outcome)
 			continue
 		}
 		if !j.probe && !e.leaseValidForJobLocked(j) {
+			outcome := Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: ErrLeaseExpired}
+			e.completeRequestLocked(j, outcome)
 			e.mu.Unlock()
-			j.finish(Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: ErrLeaseExpired})
+			j.finish(outcome)
 			continue
 		}
 		j.started = true
@@ -525,6 +492,7 @@ func (e *Executor) worker() {
 		e.mu.Lock()
 		j.completed = true
 		e.active = nil
+		e.completeRequestLocked(j, outcome)
 		e.cond.Broadcast()
 		e.mu.Unlock()
 		j.finish(outcome)
@@ -668,15 +636,17 @@ func (e *Executor) fenceJob(j *job, status Status, effect Effect, err error) {
 		e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrUnavailable)
 		e.cond.Broadcast()
 	}
-	e.mu.Unlock()
-	j.finish(Outcome{
+	outcome := Outcome{
 		Status:      status,
 		Effect:      effect,
 		Completed:   progress,
 		Total:       len(j.commands),
 		FailedIndex: -1,
 		Err:         err,
-	})
+	}
+	e.completeRequestLocked(j, outcome)
+	e.mu.Unlock()
+	j.finish(outcome)
 }
 
 func (e *Executor) fault() {
@@ -698,7 +668,9 @@ func (e *Executor) fault() {
 
 func (e *Executor) drainQueueLocked(status Status, effect Effect, err error) {
 	for _, queued := range e.queue {
-		queued.finish(Outcome{Status: status, Effect: effect, FailedIndex: -1, Err: err})
+		outcome := Outcome{Status: status, Effect: effect, Total: len(queued.commands), FailedIndex: -1, Err: err}
+		e.completeRequestLocked(queued, outcome)
+		queued.finish(outcome)
 	}
 	e.queue = nil
 }

@@ -56,11 +56,13 @@ func newLeaseTestServer(t *testing.T, backend *desktopfake.Backend, auth securit
 		GeometryGeneration: 1,
 	})
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:  16,
-		CommandTimeout: 2 * time.Second,
-		DesktopID:      testDesktopID,
-		LeaseDuration:  time.Minute,
-		CleanupTimeout: time.Second,
+		QueueCapacity:    16,
+		CommandTimeout:   2 * time.Second,
+		DesktopID:        testDesktopID,
+		LeaseDuration:    time.Minute,
+		CleanupTimeout:   time.Second,
+		OutcomeRetention: time.Minute,
+		OutcomeCapacity:  64,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
@@ -246,7 +248,7 @@ func TestCapabilitiesRequiresDesktopRead(t *testing.T) {
 		t.Fatalf("decode capabilities: %v", err)
 	}
 	if capabilities.DesktopID != testDesktopID || !capabilities.LeaseManagement ||
-		!capabilities.PrintableASCII || len(capabilities.APIVersions) == 0 {
+		!capabilities.PrintableASCII || !capabilities.Idempotency || len(capabilities.APIVersions) == 0 {
 		t.Fatalf("capabilities = %#v", capabilities)
 	}
 

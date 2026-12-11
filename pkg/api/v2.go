@@ -14,8 +14,93 @@
 
 package api
 
-// LeaseHeader identifies the exclusive desktop lease for a management request.
-const LeaseHeader = "X-RBee-Lease-ID"
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+)
+
+const (
+	// LeaseHeader identifies the exclusive desktop lease for a management
+	// request.
+	LeaseHeader = "X-RBee-Lease-ID"
+	// RequestIDHeader identifies one idempotent command or batch request.
+	RequestIDHeader = "X-RBee-Request-ID"
+	// RequestKindSingle identifies a single-command request fingerprint.
+	RequestKindSingle = "single"
+	// RequestKindBatch identifies a batch-request fingerprint.
+	RequestKindBatch = "batch"
+	// StatusInProgress reports an accepted request whose outcome is not yet
+	// terminal.
+	StatusInProgress = "in_progress"
+)
+
+var (
+	// ErrInvalidRequestID is returned for a request identifier outside the
+	// documented ASCII form.
+	ErrInvalidRequestID = errors.New("invalid request id")
+)
+
+// ValidateRequestID checks the idempotency key carried by X-RBee-Request-ID.
+// The identifier is bounded printable ASCII and safe as a path segment.
+func ValidateRequestID(id string) error {
+	if id == "" {
+		return fmt.Errorf("%w: empty", ErrInvalidRequestID)
+	}
+	if len(id) > 128 {
+		return fmt.Errorf("%w: exceeds 128 bytes", ErrInvalidRequestID)
+	}
+	first := id[0]
+	if !(first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z' || first >= '0' && first <= '9') {
+		return fmt.Errorf("%w: must start with an alphanumeric character", ErrInvalidRequestID)
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		if ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' ||
+			ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-' || ch == ':' {
+			continue
+		}
+		return fmt.Errorf("%w: invalid character", ErrInvalidRequestID)
+	}
+	return nil
+}
+
+// RequestFingerprint binds a request identifier to its exact command set.
+// The kind separates single-command and batch requests so the same identifier
+// cannot replay a result with a different response shape.
+func RequestFingerprint(kind string, commands []Command) [32]byte {
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(kind))
+	_, _ = hash.Write([]byte{0})
+
+	var buffer [8]byte
+	binary.BigEndian.PutUint64(buffer[:], uint64(len(commands)))
+	_, _ = hash.Write(buffer[:])
+	for _, command := range commands {
+		writeBytes(hash, []byte(command.Action))
+		writeBytes(hash, []byte(command.Value))
+		binary.BigEndian.PutUint64(buffer[:], uint64(int64(command.X)))
+		_, _ = hash.Write(buffer[:])
+		binary.BigEndian.PutUint64(buffer[:], uint64(int64(command.Y)))
+		_, _ = hash.Write(buffer[:])
+	}
+
+	var result [32]byte
+	copy(result[:], hash.Sum(nil))
+	return result
+}
+
+type byteWriter interface {
+	Write([]byte) (int, error)
+}
+
+func writeBytes(writer byteWriter, value []byte) {
+	var length [8]byte
+	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
+	_, _ = writer.Write(length[:])
+	_, _ = writer.Write(value)
+}
 
 // LeaseDescriptor is the public representation of an exclusive desktop lease.
 type LeaseDescriptor struct {
@@ -35,4 +120,17 @@ type Capabilities struct {
 	Actions         []string `json:"actions"`
 	PrintableASCII  bool     `json:"printable_ascii"`
 	LeaseManagement bool     `json:"lease_management"`
+	Idempotency     bool     `json:"idempotency"`
+}
+
+// RequestOutcome is the authoritative recorded outcome of one accepted
+// request. Status is "in_progress" until the worker publishes a terminal
+// result.
+type RequestOutcome struct {
+	RequestID   string `json:"request_id"`
+	Status      string `json:"status"`
+	Effect      string `json:"effect,omitempty"`
+	Completed   int    `json:"completed"`
+	Total       int    `json:"total"`
+	FailedIndex int    `json:"failed_index"`
 }

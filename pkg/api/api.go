@@ -442,6 +442,8 @@ const (
 	ErrorLeaseRequired        ErrorCode = "lease_required"
 	ErrorLeaseConflict        ErrorCode = "lease_conflict"
 	ErrorLeaseExpired         ErrorCode = "lease_expired"
+	ErrorInvalidRequestID     ErrorCode = "invalid_request_id"
+	ErrorRequestIDConflict    ErrorCode = "request_id_conflict"
 	ErrorInternal             ErrorCode = "internal_error"
 	ErrorUnavailable          ErrorCode = "unavailable"
 )

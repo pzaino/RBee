@@ -253,16 +253,58 @@ release budget is the command timeout plus the cleanup timeout. A client that
 loses the response can read the retained lease state and must not assume the
 desktop is free until the state is `released`.
 
+## Request idempotency and outcomes
+
+`X-RBee-Request-ID` is optional. When present, the executor stores one
+authoritative terminal outcome per authenticated principal and identifier. The
+request fingerprint binds that identifier to the request kind and exact ordered
+command set, so an identifier cannot replay a different command or a batch with
+a different shape.
+
+A duplicate with the same fingerprint and a terminal record returns the recorded
+outcome without native input. A duplicate while the original is queued or
+executing waits for the original result rather than starting a second job.
+Conflicting reuse receives 409 `request_id_conflict`. Invalid identifiers are
+rejected before decoding or execution.
+
+An accepted idempotent request is detached from the client connection: losing
+the response does not cancel the native work, so a retry can retrieve the
+outcome. The HTTP handler can therefore hold a concurrency slot until the
+command timeout even after the client disconnects. Non-idempotent requests keep
+the cooperative cancellation behaviour.
+
+The registry is bounded by `execution.outcome_capacity` and
+`execution.outcome_retention`. Only terminal outcomes expire; in-flight requests
+remain until they finish or fault. When capacity is reached, the oldest terminal
+outcome is evicted; if every retained request is in flight, a new identifier is
+shed with 503 and `Retry-After: 1`. Eviction or retention expiry means a later
+reuse of the identifier can execute again. This is at-most-once within the
+retention window, not permanent exactly-once delivery.
+
+`GET /v2/requests/{request_id}` requires `desktop.read`, applies the desktop
+grant, and only exposes records owned by the authenticated principal. A record
+belonging to another principal is indistinguishable from an unknown identifier.
+
+The registry is process-local and is not replicated or persisted. A restart
+forgets all identifiers and outcomes.
+
 ## Current limitations
 
 - The command and batch routes enforce desktop grants, input scopes and lease
-  ownership. The capability route enforces `desktop.read`; lease routes enforce
-  `lease.manage`.
+  ownership. The capability and outcome routes enforce `desktop.read`; lease
+  routes enforce `lease.manage`.
 - Batch execution is sequential and stops at the first execution failure;
   earlier commands are not rolled back and remaining commands are skipped.
 - Remote access is refused at startup; mTLS is currently loopback-only.
 - Leases are process-local and do not survive restart. A restart creates a new
   instance ID and begins a new lease generation.
+- Request-ID deduplication is opt-in and process-local. It provides no
+  cross-replica guarantee and forgets records on restart, retention expiry or
+  capacity eviction.
+- The outcome registry is global rather than per-principal; one principal can
+  evict another principal's terminal outcomes by consuming capacity. Per-client
+  quotas remain future hardening.
+- Without `X-RBee-Request-ID`, a lost response has no replay protection.
 - The native backend supports one Linux X11 screen. Wayland, multi-monitor
   topology and non-ASCII text input are not supported.
 - There is no periodic idle display probe or automatic recovery from a faulted
@@ -280,5 +322,4 @@ desktop is free until the state is `released`.
   overridden without mutating the caller's value. A supplied transport remains a
   trusted infrastructure boundary.
 - The service must remain loopback-only and is not a production security
-  boundary until the remaining API v2, outcome and read-endpoint work is
-  complete.
+  boundary until the remaining API v2 and read-endpoint work is complete.

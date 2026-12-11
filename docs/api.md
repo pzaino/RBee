@@ -1,8 +1,9 @@
 # RBee command API
 
-The management surface exposes desktop lease management, a single-command
-route, a batch route, a capability document and two public health probes. The
-management routes are protected by the configured security profile.
+The management surface exposes desktop lease management, idempotent command and
+batch submission, authoritative outcome lookup, a capability document and two
+public health probes. The management routes are protected by the configured
+security profile.
 
 ## Desktop leases
 
@@ -57,12 +58,59 @@ as unconfirmed.
 Lease expiry uses the same cleanup path. Renewal must happen before
 `expires_at`; otherwise the lease is rejected with `409 lease_expired`.
 
+## Request IDs and outcomes
+
+A command or batch may carry an idempotency key in `X-RBee-Request-ID`. The
+identifier is 1-128 ASCII characters, must start with a letter or digit, and may
+contain letters, digits, `.`, `_`, `-` and `:`. Invalid identifiers receive
+`400 invalid_request_id` before native execution.
+
+When a valid identifier is supplied:
+
+- the same principal may resubmit the same identifier with the same request
+  shape and receive the recorded outcome without a second native execution;
+- a duplicate that arrives while the original is queued or executing waits for
+  that original result instead of starting another job;
+- reusing the identifier with different commands, a different command order or
+  a different request kind receives `409 request_id_conflict`;
+- the acceptance is detached from the client connection, so a lost response
+  does not abort an accepted idempotent job;
+- terminal outcomes remain available for `execution.outcome_retention` and
+  while the bounded `execution.outcome_capacity` table retains them.
+
+Retries after retention expiry or eviction can execute again. Clients must use
+a request identifier once for one logical operation and keep it within the
+configured retention window. The registry is process-local: a restart forgets
+all identifiers and outcomes.
+
+`GET /v2/requests/{request_id}` returns the authoritative outcome. It requires
+`desktop.read` and only exposes outcomes owned by the authenticated principal.
+An accepted request that is still queued or executing returns `202 Accepted`
+with `status` `in_progress` and `Retry-After: 1`. A terminal result returns:
+
+```json
+{
+  "request_id": "request-123",
+  "status": "completed",
+  "effect": "dispatched",
+  "completed": 1,
+  "total": 1,
+  "failed_index": -1
+}
+```
+
+`status` is one of `completed`, `failed`, `timeout`, `cancelled` or
+`unavailable`. `effect` is `dispatched`, `not_started`, `partial` or `unknown`.
+The counts preserve a known completed prefix. Unknown or expired identifiers
+return `404 not_found`.
+
 ## Command request
 
 ```http
 POST /v1/rb
 Authorization: Bearer <token>
 X-RBee-Lease-ID: <lease_id>
+X-RBee-Request-ID: <optional idempotency key>
 Content-Type: application/json
 ```
 
@@ -145,13 +193,15 @@ change.
 |---:|---|---|
 | 400 | `invalid_request` | Malformed, duplicated or trailing JSON |
 | 400 | `invalid_action` | Unknown or missing action |
+| 400 | `invalid_request_id` | Malformed request identifier |
 | 401 | `unauthorized` | Missing or invalid credentials |
 | 403 | `forbidden` | Desktop or scope not granted |
+| 404 | `not_found` | Unknown path or unknown/expired request identifier |
+| 405 | `method_not_allowed` | Unsupported method; `Allow` names the method |
 | 409 | `lease_required` | Missing, malformed or foreign lease |
 | 409 | `lease_conflict` | Another lease already owns the desktop |
 | 409 | `lease_expired` | The lease is no longer valid |
-| 404 | `not_found` | Unknown path |
-| 405 | `method_not_allowed` | Unsupported method; `Allow` names the method |
+| 409 | `request_id_conflict` | Identifier reused for a different request |
 | 413 | `request_too_large` | Body exceeds the configured limit |
 | 415 | `unsupported_media_type` | Missing or non-JSON content type |
 | 429 | `rate_limited` | Admission or rate limit exceeded |
@@ -170,6 +220,7 @@ profiles.
 POST /v1/rb/batch
 Authorization: Bearer <token>
 X-RBee-Lease-ID: <lease_id>
+X-RBee-Request-ID: <optional idempotency key>
 Content-Type: application/json
 
 {"commands":[
@@ -229,7 +280,8 @@ c, err := client.New(client.Config{
 	BearerToken: token,
 	LeaseID:     leaseID,
 })
-result, err := c.Execute(ctx, api.Command{Action: api.ActionClick})
+result, err := c.ExecuteWithRequestID(ctx, api.Command{Action: api.ActionClick}, requestID)
+outcome, err := c.Outcome(ctx, requestID)
 ```
 
 For TLS or mTLS, build a transport configuration and pass it to the client:
@@ -247,6 +299,11 @@ Client properties:
 - `LeaseID` is validated as an ASCII lease identifier and sent as
   `X-RBee-Lease-ID` on command and batch requests. Lease acquisition and
   renewal are management operations outside the current client surface.
+- `ExecuteWithRequestID` and `ExecuteBatchWithRequestID` validate and send
+  `X-RBee-Request-ID`. `Outcome` reads the authoritative recorded result and
+  accepts both terminal and `in_progress` responses.
+- `Execute` and `ExecuteBatch` remain available for requests without an
+  idempotency key; those requests have no replay protection.
 - Plaintext HTTP is accepted only on loopback, with or without a token.
 - Redirects are disabled even when a caller supplies an HTTP client; the
   caller's client value is copied and not mutated.
@@ -276,8 +333,9 @@ return an empty body. `readyz` returns 503 while the service is not ready.
 
 The original CROWler client sends upper-case `Action`, `X`, `Y` and `Value`
 fields and treats any 2xx response as success. That field casing remains
-accepted, but the unmodified client does not acquire or send a lease. Its
-commands now receive `409 lease_required` and remain eligible for the existing
-Selenium fallback. CROWler must acquire a lease and send `X-RBee-Lease-ID`
-before RBee compatibility can be claimed. Actions not implemented by RBee, such
-as `scroll`, still receive `invalid_action`.
+accepted, but the unmodified client does not acquire or send a lease or a
+request identifier. Its commands now receive `409 lease_required` and remain
+eligible for the existing Selenium fallback. CROWler must acquire a lease and
+send `X-RBee-Lease-ID` before RBee compatibility can be claimed; it still has no
+replay protection until it also sends `X-RBee-Request-ID`. Actions not
+implemented by RBee, such as `scroll`, still receive `invalid_action`.

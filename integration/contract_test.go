@@ -96,6 +96,77 @@ func newTokenFixture(t *testing.T) tokenFixture {
 	return tokenFixture{full: fullToken, keyboard: keyboardToken, auth: auth}
 }
 
+func TestContractRequestIdempotency(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend := newContractServer(t, fixture.auth, tokenServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full, LeaseID: leaseID})
+	requestID := "contract-request-1"
+	for i := 0; i < 2; i++ {
+		if _, err := c.ExecuteWithRequestID(context.Background(), api.Command{Action: api.ActionClick}, requestID); err != nil {
+			t.Fatalf("ExecuteWithRequestID attempt %d: %v", i, err)
+		}
+	}
+	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
+		t.Fatalf("operations = %#v, want one click", ops)
+	}
+
+	outcome, err := c.Outcome(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.Status != "completed" || outcome.Effect != "dispatched" ||
+		outcome.Completed != 1 || outcome.Total != 1 || outcome.FailedIndex != -1 {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+
+	_, err = c.ExecuteWithRequestID(context.Background(), api.Command{Action: api.ActionType, Value: "hello"}, requestID)
+	requireAPIError(t, err, http.StatusConflict, api.ErrorRequestIDConflict)
+	if ops := inputOperations(backend); len(ops) != 1 {
+		t.Fatalf("conflicting request executed: %#v", ops)
+	}
+}
+
+func TestContractBatchRequestIdempotency(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend := newContractServer(t, fixture.auth, tokenServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full, LeaseID: leaseID})
+	requestID := "contract-batch-1"
+	commands := []api.Command{
+		{Action: api.ActionMoveMouse, X: 2, Y: 3},
+		{Action: api.ActionType, Value: "hello"},
+	}
+	var first api.BatchResult
+	for i := 0; i < 2; i++ {
+		result, err := c.ExecuteBatchWithRequestID(context.Background(), commands, requestID)
+		if err != nil {
+			t.Fatalf("ExecuteBatchWithRequestID attempt %d: %v", i, err)
+		}
+		if i == 0 {
+			first = result
+		} else if len(result.Results) != len(first.Results) || result.Status != first.Status {
+			t.Fatalf("replayed batch = %#v, want %#v", result, first)
+		}
+	}
+	if ops := inputOperations(backend); len(ops) != 2 {
+		t.Fatalf("operations = %#v, want two input calls", ops)
+	}
+	outcome, err := c.Outcome(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.Status != "completed" || outcome.Completed != 2 || outcome.Total != 2 {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+}
+
 func TestContractCommandOverHTTP(t *testing.T) {
 	fixture := newTokenFixture(t)
 	srv, backend := newContractServer(t, fixture.auth, tokenServerConfig(), nil)
@@ -242,7 +313,7 @@ func TestContractUnreadyExecutorRejectsClient(t *testing.T) {
 		DisplayBounds:      desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600},
 		GeometryGeneration: 1,
 	})
-	exec, err := executor.New(backend, executor.Config{QueueCapacity: 2, CommandTimeout: time.Second, DesktopID: testDesktop, LeaseDuration: time.Minute, CleanupTimeout: time.Second})
+	exec, err := executor.New(backend, executor.Config{QueueCapacity: 2, CommandTimeout: time.Second, DesktopID: testDesktop, LeaseDuration: time.Minute, CleanupTimeout: time.Second, OutcomeRetention: time.Minute, OutcomeCapacity: 64})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
 	}
@@ -462,11 +533,13 @@ func newContractServerWithExecution(t *testing.T, auth security.Authenticator, c
 		GeometryGeneration: 1,
 	})
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:  16,
-		CommandTimeout: 2 * time.Second,
-		DesktopID:      testDesktop,
-		LeaseDuration:  time.Minute,
-		CleanupTimeout: time.Second,
+		QueueCapacity:    16,
+		CommandTimeout:   2 * time.Second,
+		DesktopID:        testDesktop,
+		LeaseDuration:    time.Minute,
+		CleanupTimeout:   time.Second,
+		OutcomeRetention: time.Minute,
+		OutcomeCapacity:  64,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)

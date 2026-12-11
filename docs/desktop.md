@@ -68,6 +68,15 @@ Accepted jobs always publish an authoritative internal outcome; pre-admission
 rejection remains a separate error. A timer for a completed job cannot fence a
 later job.
 
+When an idempotent request carries `X-RBee-Request-ID`, the job context is
+detached from the client connection and runs under the absolute command
+deadline instead. Its terminal outcome is recorded under the authenticated
+principal and request identifier before the result is delivered. A duplicate
+request with the same fingerprint waits for or reads that outcome; a different
+request under the same identifier is rejected. The registry is bounded by
+`execution.outcome_capacity` and `execution.outcome_retention`.
+
+
 ## Desktop leases
 
 One executor owns one desktop. A principal acquires an exclusive lease before
