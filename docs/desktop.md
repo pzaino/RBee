@@ -46,6 +46,28 @@ and PageDown. Modifiers, chords and arbitrary key names are rejected.
 A successful native dispatch does not prove that the focused application
 received or acted on the input.
 
+## Outcome semantics
+
+The executor separates status, effect and known progress:
+
+- a completed job with every command dispatched reports effect `dispatched`;
+- an input rejected before dispatch reports `not_started`;
+- a known successful prefix followed by a pre-dispatch failure reports
+  `partial` with the exact completed count;
+- cancellation between steps reports `cancelled` and the known prefix;
+- a native call that may have had effects but did not return a definite result
+  reports `unknown`;
+- `ErrUncertain` faults the executor immediately, rejects new admission and
+  preserves the known prefix;
+- `ErrUnavailable` faults the executor and preserves a known prefix;
+- a client cancellation while a native call is active gets a bounded 100ms
+  cooperative grace, after which the executor faults rather than remaining
+  ready indefinitely.
+
+Accepted jobs always publish an authoritative internal outcome; pre-admission
+rejection remains a separate error. A timer for a completed job cannot fence a
+later job.
+
 ## Readiness, faults and cleanup
 
 `/healthz` stays available while native work is blocked. `/readyz` follows the

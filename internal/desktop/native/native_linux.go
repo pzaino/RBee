@@ -201,6 +201,9 @@ func probeDisplay() (desktop.Rect, error) {
 	if setup == nil || len(setup.Roots) == 0 {
 		return desktop.Rect{}, fmt.Errorf("%w: no X11 root window", desktop.ErrUnavailable)
 	}
+	if len(setup.Roots) != 1 {
+		return desktop.Rect{}, fmt.Errorf("%w: multiple X screens are unsupported", desktop.ErrUnavailable)
+	}
 	root := setup.Roots[0]
 	width := int(root.WidthInPixels)
 	height := int(root.HeightInPixels)

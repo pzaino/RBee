@@ -403,6 +403,9 @@ func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action s
 	case executor.StatusTimeout:
 		s.logger.Warn("command execution timeout", "principal", principalID, "action", action, "effect", string(outcome.Effect))
 		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
+	case executor.StatusCancelled:
+		s.logger.Warn("command execution cancelled", "principal", principalID, "action", action, "effect", string(outcome.Effect))
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "command cancelled")
 	case executor.StatusUnavailable:
 		s.logger.Warn("command execution unavailable", "principal", principalID, "action", action)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
@@ -521,6 +524,9 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 	case executor.StatusTimeout:
 		s.logger.Warn("batch execution timeout", "principal", principalID, "effect", string(outcome.Effect))
 		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
+	case executor.StatusCancelled:
+		s.logger.Warn("batch execution cancelled", "principal", principalID, "effect", string(outcome.Effect))
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "command cancelled")
 	case executor.StatusUnavailable:
 		s.logger.Warn("batch execution unavailable", "principal", principalID)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")

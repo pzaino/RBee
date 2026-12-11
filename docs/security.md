@@ -171,10 +171,18 @@ contiguously, so another request cannot interleave between them.
 The executor checks cancellation and the absolute deadline before each step.
 Health stays responsive while native work is blocked. If a native call remains
 active past its deadline, the executor faults, rejects further admission,
-cancels waiting jobs and never starts a replacement native call. Cleanup runs
+cancels waiting jobs and never starts a replacement native call. A client
+cancellation while a native call is active gets a bounded 100ms grace; if the
+call does not return, the executor faults instead of staying ready. Cleanup runs
 only after the worker has terminated; if that cannot be confirmed, shutdown
 fails non-zero and the display must be reset by the supervisor. Native side
 effects are never automatically retried.
+
+Accepted jobs publish authoritative outcomes: completed commands report
+`dispatched`, pre-dispatch failures `not_started`, known prefixes `partial`, and
+uncertain native results `unknown`. `ErrUncertain` faults the executor
+immediately. A completed multi-command job is not labelled partial merely because
+it contains multiple commands.
 
 ## mTLS identities
 

@@ -45,8 +45,11 @@ const (
 	StatusCompleted   Status = "completed"
 	StatusFailed      Status = "failed"
 	StatusTimeout     Status = "timeout"
+	StatusCancelled   Status = "cancelled"
 	StatusUnavailable Status = "unavailable"
 )
+
+const cancelGrace = 100 * time.Millisecond
 
 // Effect classifies whether native side effects may have occurred.
 type Effect string
@@ -63,6 +66,7 @@ type Outcome struct {
 	Status      Status
 	Effect      Effect
 	Completed   int
+	Total       int
 	FailedIndex int
 	Err         error
 	Info        desktop.Info
@@ -103,6 +107,8 @@ type job struct {
 	once        sync.Once
 	cancelled   bool
 	started     bool
+	completed   bool
+	progress    int
 	cancel      context.CancelFunc
 }
 
@@ -119,17 +125,18 @@ func (j *job) finish(outcome Outcome) {
 type Executor struct {
 	backend desktop.Backend
 
-	mu            sync.Mutex
-	cond          *sync.Cond
-	queue         []*job
-	queueCapacity int
-	state         State
-	active        *job
-	geometry      desktop.Info
-	geometrySet   bool
-	workerDone    chan struct{}
-	cleanupDone   bool
-	cleanupMu     sync.Mutex
+	mu             sync.Mutex
+	cond           *sync.Cond
+	queue          []*job
+	queueCapacity  int
+	state          State
+	active         *job
+	geometry       desktop.Info
+	geometrySet    bool
+	workerDone     chan struct{}
+	probeRequested bool
+	cleanupDone    bool
+	cleanupMu      sync.Mutex
 
 	commandTimeout time.Duration
 }
@@ -167,10 +174,11 @@ func (e *Executor) Probe(ctx context.Context) error {
 	j := &job{ctx: ctx, probe: true, result: make(chan Outcome, 1)}
 
 	e.mu.Lock()
-	if e.state != StateStarting {
+	if e.state != StateStarting || e.probeRequested {
 		e.mu.Unlock()
 		return ErrUnavailable
 	}
+	e.probeRequested = true
 	e.queue = append(e.queue, j)
 	e.cond.Signal()
 	e.mu.Unlock()
@@ -201,7 +209,6 @@ func (e *Executor) Submit(ctx context.Context, commands []api.Command, principal
 	}
 
 	jobCtx, cancel := context.WithTimeout(ctx, e.commandTimeout)
-	defer cancel()
 	j := &job{
 		ctx:         jobCtx,
 		commands:    append([]api.Command(nil), commands...),
@@ -214,6 +221,7 @@ func (e *Executor) Submit(ctx context.Context, commands []api.Command, principal
 	state := e.state
 	if state != StateReady {
 		e.mu.Unlock()
+		cancel()
 		if state == StateDraining {
 			return Outcome{}, ErrShuttingDown
 		}
@@ -221,6 +229,7 @@ func (e *Executor) Submit(ctx context.Context, commands []api.Command, principal
 	}
 	if len(e.queue) >= e.queueCapacity {
 		e.mu.Unlock()
+		cancel()
 		return Outcome{}, ErrQueueFull
 	}
 	e.queue = append(e.queue, j)
@@ -229,26 +238,61 @@ func (e *Executor) Submit(ctx context.Context, commands []api.Command, principal
 
 	select {
 	case outcome := <-j.result:
-		if outcome.Status == StatusUnavailable && outcome.Err != nil {
-			return outcome, outcome.Err
-		}
+		cancel()
 		return outcome, nil
 	case <-jobCtx.Done():
-		e.mu.Lock()
-		j.cancelled = true
-		started := j.started
-		e.mu.Unlock()
-		effect := EffectNotStarted
-		if started {
-			effect = EffectUnknown
-		}
-		return Outcome{
-			Status:      StatusTimeout,
-			Effect:      effect,
-			FailedIndex: -1,
-			Err:         jobCtx.Err(),
-		}, jobCtx.Err()
+		e.cancelQueuedOrActive(j)
+		outcome := <-j.result
+		cancel()
+		return outcome, nil
 	}
+}
+
+func (e *Executor) cancelQueuedOrActive(j *job) {
+	e.mu.Lock()
+	if j.completed {
+		e.mu.Unlock()
+		return
+	}
+	if !j.started {
+		if e.removeQueuedLocked(j) {
+			j.cancelled = true
+			e.cond.Broadcast()
+			status := StatusCancelled
+			if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
+				status = StatusTimeout
+			}
+			e.mu.Unlock()
+			j.finish(Outcome{
+				Status:      status,
+				Effect:      EffectNotStarted,
+				Total:       len(j.commands),
+				FailedIndex: -1,
+				Err:         j.ctx.Err(),
+			})
+			return
+		}
+		e.mu.Unlock()
+		return
+	}
+	cancel := j.cancel
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	time.AfterFunc(cancelGrace, func() {
+		e.fenceJob(j, StatusCancelled, EffectUnknown, context.Canceled)
+	})
+}
+
+func (e *Executor) removeQueuedLocked(j *job) bool {
+	for i, queued := range e.queue {
+		if queued == j {
+			e.queue = append(e.queue[:i], e.queue[i+1:]...)
+			return true
+		}
+	}
+	return false
 }
 
 // Ready reports whether the executor can accept jobs.
@@ -363,7 +407,11 @@ func (e *Executor) worker() {
 		e.queue = e.queue[1:]
 		if j.cancelled || j.ctx.Err() != nil {
 			e.mu.Unlock()
-			j.finish(Outcome{Status: StatusTimeout, Effect: EffectNotStarted, FailedIndex: -1, Err: j.ctx.Err()})
+			status := StatusCancelled
+			if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
+				status = StatusTimeout
+			}
+			j.finish(Outcome{Status: status, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: j.ctx.Err()})
 			continue
 		}
 		j.started = true
@@ -373,6 +421,7 @@ func (e *Executor) worker() {
 		outcome := e.runJob(j)
 
 		e.mu.Lock()
+		j.completed = true
 		e.active = nil
 		e.mu.Unlock()
 		j.finish(outcome)
@@ -384,7 +433,7 @@ func (e *Executor) runJob(j *job) Outcome {
 	var timer *time.Timer
 	if ok {
 		timer = time.AfterFunc(time.Until(deadline), func() {
-			e.fence(j)
+			e.fenceJob(j, StatusTimeout, EffectUnknown, ErrExecutionTimeout)
 		})
 		defer timer.Stop()
 	}
@@ -393,11 +442,11 @@ func (e *Executor) runJob(j *job) Outcome {
 		info, err := e.backend.Info(j.ctx)
 		if err != nil {
 			e.fault()
-			return Outcome{Status: StatusFailed, Effect: EffectNotStarted, FailedIndex: -1, Err: err}
+			return Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 		}
 		if err := j.ctx.Err(); err != nil {
 			e.fault()
-			return Outcome{Status: StatusTimeout, Effect: EffectNotStarted, FailedIndex: -1, Err: err}
+			return Outcome{Status: StatusTimeout, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 		}
 		e.mu.Lock()
 		if e.state == StateStarting {
@@ -405,32 +454,38 @@ func (e *Executor) runJob(j *job) Outcome {
 			e.geometrySet = true
 			e.state = StateReady
 			e.mu.Unlock()
-			return Outcome{Status: StatusCompleted, Effect: EffectNotStarted, FailedIndex: -1, Info: info}
+			return Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Info: info}
 		}
 		state := e.state
 		e.mu.Unlock()
 		if state == StateDraining {
-			return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, FailedIndex: -1, Err: ErrShuttingDown}
+			return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: ErrShuttingDown}
 		}
-		return Outcome{Status: StatusTimeout, Effect: EffectNotStarted, FailedIndex: -1, Err: ErrExecutionTimeout}
+		return Outcome{Status: StatusTimeout, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: ErrExecutionTimeout}
 	}
 
 	outcome := Outcome{
 		Status:      StatusCompleted,
-		Effect:      EffectNotStarted,
+		Effect:      EffectDispatched,
+		Total:       len(j.commands),
 		FailedIndex: -1,
 	}
 	for i, command := range j.commands {
 		if err := j.ctx.Err(); err != nil {
-			outcome.Status = StatusTimeout
-			outcome.FailedIndex = i
 			outcome.Completed = i
+			outcome.FailedIndex = i
 			outcome.Err = err
 			if i == 0 {
 				outcome.Effect = EffectNotStarted
 			} else {
 				outcome.Effect = EffectPartial
 			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				outcome.Status = StatusTimeout
+			} else {
+				outcome.Status = StatusCancelled
+			}
+			e.recordProgress(j, i)
 			return outcome
 		}
 
@@ -442,49 +497,69 @@ func (e *Executor) runJob(j *job) Outcome {
 			case errors.Is(err, desktop.ErrUnavailable):
 				e.fault()
 				outcome.Status = StatusUnavailable
-				outcome.Effect = EffectNotStarted
-			case errors.Is(err, desktop.ErrUncertain),
-				errors.Is(err, context.Canceled),
-				errors.Is(err, context.DeadlineExceeded):
+				if i == 0 {
+					outcome.Effect = EffectNotStarted
+				} else {
+					outcome.Effect = EffectPartial
+				}
+			case errors.Is(err, desktop.ErrInvalidInput), errors.Is(err, desktop.ErrUnsupported):
+				outcome.Status = StatusFailed
+				if i == 0 {
+					outcome.Effect = EffectNotStarted
+				} else {
+					outcome.Effect = EffectPartial
+				}
+			case errors.Is(err, desktop.ErrUncertain):
+				e.fault()
+				outcome.Status = StatusFailed
+				outcome.Effect = EffectUnknown
+			case errors.Is(err, context.Canceled):
+				outcome.Status = StatusCancelled
+				outcome.Effect = EffectUnknown
+			case errors.Is(err, context.DeadlineExceeded):
 				outcome.Status = StatusTimeout
 				outcome.Effect = EffectUnknown
 			default:
 				outcome.Status = StatusFailed
-				if i == 0 {
-					outcome.Effect = EffectDispatched
-				} else {
-					outcome.Effect = EffectPartial
-				}
+				outcome.Effect = EffectUnknown
 			}
+			e.recordProgress(j, i)
 			return outcome
 		}
 		outcome.Completed = i + 1
-		if i == 0 {
-			outcome.Effect = EffectDispatched
-		} else {
-			outcome.Effect = EffectPartial
-		}
+		e.recordProgress(j, i+1)
 	}
 	return outcome
 }
 
-func (e *Executor) fence(j *job) {
+func (e *Executor) recordProgress(j *job, completed int) {
 	e.mu.Lock()
-	if e.active != j {
+	if e.active == j && completed > j.progress {
+		j.progress = completed
+	}
+	e.mu.Unlock()
+}
+
+func (e *Executor) fenceJob(j *job, status Status, effect Effect, err error) {
+	e.mu.Lock()
+	if e.active != j || j.completed {
 		e.mu.Unlock()
 		return
 	}
+	progress := j.progress
 	if e.state != StateFaulted {
 		e.state = StateFaulted
-		e.drainQueueLocked(StatusTimeout, EffectNotStarted, ErrExecutionTimeout)
+		e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrUnavailable)
 		e.cond.Broadcast()
 	}
 	e.mu.Unlock()
 	j.finish(Outcome{
-		Status:      StatusTimeout,
-		Effect:      EffectUnknown,
+		Status:      status,
+		Effect:      effect,
+		Completed:   progress,
+		Total:       len(j.commands),
 		FailedIndex: -1,
-		Err:         ErrExecutionTimeout,
+		Err:         err,
 	})
 }
 

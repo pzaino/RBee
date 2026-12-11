@@ -96,7 +96,7 @@ func main() {
 		fatal("Failed to initialise executor", err)
 	}
 
-	probeCtx, cancelProbe := context.WithTimeout(context.Background(), cfg.Execution.CommandTimeout.Std())
+	probeCtx, cancelProbe := context.WithTimeout(ctx, cfg.Execution.CommandTimeout.Std())
 	probeErr := exec.Probe(probeCtx)
 	cancelProbe()
 	if probeErr != nil {
