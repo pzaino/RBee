@@ -67,6 +67,7 @@ type fakeAdmission struct {
 	preAuthAllowed   bool
 	principalAllowed bool
 	globalAllowed    bool
+	controlAllowed   bool
 	preAuthKeys      []string
 	principalKeys    []string
 	preAuthCalls     int
@@ -76,7 +77,7 @@ type fakeAdmission struct {
 }
 
 func permissiveAdmission() *fakeAdmission {
-	return &fakeAdmission{preAuthAllowed: true, principalAllowed: true, globalAllowed: true}
+	return &fakeAdmission{preAuthAllowed: true, principalAllowed: true, globalAllowed: true, controlAllowed: true}
 }
 
 func (f *fakeAdmission) AllowPreAuth(source string) bool {
@@ -87,20 +88,26 @@ func (f *fakeAdmission) AllowPreAuth(source string) bool {
 	return f.preAuthAllowed
 }
 
-func (f *fakeAdmission) AllowWork(principalID string, work int) (bool, string) {
+func (f *fakeAdmission) ReserveWork(principalID string, work int) (func(), func(), bool, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.principalCalls++
 	f.principalKeys = append(f.principalKeys, principalID)
 	if !f.principalAllowed {
-		return false, "principal"
+		return nil, nil, false, "principal"
 	}
 	f.globalCalls++
 	f.workCalls = append(f.workCalls, work)
 	if !f.globalAllowed {
-		return false, "global"
+		return nil, nil, false, "global"
 	}
-	return true, ""
+	return func() {}, func() {}, true, ""
+}
+
+func (f *fakeAdmission) AllowControl(string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.controlAllowed
 }
 
 func (f *fakeAdmission) counts() (preAuth, principal, global int) {

@@ -22,9 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
 
@@ -298,15 +296,9 @@ func (a *MTLSAuthenticator) Authenticate(r *http.Request) (Principal, error) {
 }
 
 func readCredentialsFile(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	data, err := readSecretFile(path, "credentials", true)
 	if err != nil {
-		return nil, fmt.Errorf("open credentials %q: %w", path, err)
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(io.LimitReader(file, maxCredentialsFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read credentials %q: %w", path, err)
+		return nil, err
 	}
 	if len(data) > maxCredentialsFileBytes {
 		return nil, fmt.Errorf("credentials %q exceed %d bytes", path, maxCredentialsFileBytes)

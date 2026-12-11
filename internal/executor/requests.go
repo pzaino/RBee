@@ -42,9 +42,12 @@ type RequestMeta struct {
 
 // RequestOutcome is the recorded state of one request identifier.
 type RequestOutcome struct {
-	RequestID string
-	Outcome   Outcome
-	Terminal  bool
+	RequestID       string
+	LeaseID         string
+	LeaseGeneration uint64
+	InstanceID      string
+	Outcome         Outcome
+	Terminal        bool
 }
 
 type requestKey struct {
@@ -53,11 +56,15 @@ type requestKey struct {
 }
 
 type requestRecord struct {
-	fingerprint [32]byte
-	outcome     Outcome
-	terminal    bool
-	completedAt time.Time
-	done        chan struct{}
+	fingerprint     [32]byte
+	leaseID         string
+	leaseGeneration uint64
+	instanceID      string
+	outcome         Outcome
+	terminal        bool
+	completedAt     time.Time
+	closedAt        time.Time
+	done            chan struct{}
 }
 
 // SubmitLeaseRequest admits one validated job with optional request-ID
@@ -67,6 +74,9 @@ type requestRecord struct {
 func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Command, principalID, leaseID string, meta RequestMeta) (Outcome, error) {
 	if ctx == nil {
 		return Outcome{}, fmt.Errorf("submit: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return Outcome{}, err
 	}
 	if len(commands) == 0 {
 		return Outcome{}, fmt.Errorf("submit: empty command set")
@@ -88,57 +98,28 @@ func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Comman
 		fingerprint = api.RequestFingerprint(meta.Kind, commands)
 	}
 
-	jobTimeout := e.commandTimeout
-	jobContext := ctx
-	if meta.ID != "" {
-		// An accepted idempotent request must finish even when the client
-		// connection disappears, so a retry can retrieve its outcome. Keep the
-		// absolute deadline captured by the handler, but not its cancellation.
-		if deadline, ok := ctx.Deadline(); ok {
-			if remaining := time.Until(deadline); remaining < jobTimeout {
-				jobTimeout = remaining
-			}
-		}
-		jobContext = context.WithoutCancel(ctx)
-	}
-	if jobTimeout <= 0 {
-		jobTimeout = time.Nanosecond
-	}
-	jobCtx, cancel := context.WithTimeout(jobContext, jobTimeout)
-	j := &job{
-		ctx:         jobCtx,
-		commands:    commands,
-		principalID: principalID,
-		leaseID:     leaseID,
-		result:      make(chan Outcome, 1),
-		cancel:      cancel,
-	}
-
 	key := requestKey{principalID: principalID, requestID: meta.ID}
 	e.mu.Lock()
 	if meta.ID != "" {
 		if record := e.requestRecordLocked(key, e.now()); record != nil {
-			if record.fingerprint != fingerprint {
+			if record.fingerprint != fingerprint || record.leaseID != leaseID {
 				e.mu.Unlock()
-				cancel()
 				return Outcome{}, ErrRequestConflict
 			}
 			if record.terminal {
 				outcome := record.outcome
 				outcome.Replayed = true
 				e.mu.Unlock()
-				cancel()
 				return outcome, nil
 			}
 			done := record.done
 			e.mu.Unlock()
-			cancel()
 			select {
 			case <-done:
 				e.mu.Lock()
 				outcome := record.outcome
-				outcome.Replayed = true
 				e.mu.Unlock()
+				outcome.Replayed = true
 				return outcome, nil
 			case <-ctx.Done():
 				return Outcome{}, ctx.Err()
@@ -149,35 +130,75 @@ func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Comman
 	state := e.state
 	if state != StateReady {
 		e.mu.Unlock()
-		cancel()
 		if state == StateDraining {
 			return Outcome{}, ErrShuttingDown
 		}
 		return Outcome{}, ErrUnavailable
 	}
+	if e.cleanupPending || e.cleanupRunning {
+		e.mu.Unlock()
+		return Outcome{}, ErrUnavailable
+	}
+	if e.lease == nil {
+		e.mu.Unlock()
+		return Outcome{}, ErrLeaseNotFound
+	}
+	if e.lease.State != LeaseStateLeased {
+		e.mu.Unlock()
+		return Outcome{}, ErrLeaseExpired
+	}
 	if err := e.leaseValidLocked(principalID, leaseID); err != nil {
 		e.mu.Unlock()
-		cancel()
 		return Outcome{}, err
 	}
-	j.leaseGeneration = e.lease.Generation
 	if len(e.queue) >= e.queueCapacity {
 		e.mu.Unlock()
-		cancel()
 		return Outcome{}, ErrQueueFull
 	}
 	if meta.ID != "" {
+		e.purgeRequestsLocked(e.now())
 		if len(e.requests) >= e.outcomeCapacity {
-			e.purgeRequestsLocked(e.now())
-			if len(e.requests) >= e.outcomeCapacity && !e.evictRequestLocked() {
-				e.mu.Unlock()
-				cancel()
-				return Outcome{}, ErrOutcomeCapacity
+			e.mu.Unlock()
+			return Outcome{}, ErrOutcomeCapacity
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		e.mu.Unlock()
+		return Outcome{}, err
+	}
+
+	jobTimeout := e.commandTimeout
+	jobContext := ctx
+	if meta.ID != "" {
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining < jobTimeout {
+				jobTimeout = remaining
 			}
 		}
+		jobContext = context.WithoutCancel(ctx)
+	}
+	if jobTimeout <= 0 {
+		e.mu.Unlock()
+		return Outcome{}, ErrExecutionTimeout
+	}
+	jobCtx, cancel := context.WithTimeout(jobContext, jobTimeout)
+	j := &job{
+		ctx:         jobCtx,
+		commands:    commands,
+		principalID: principalID,
+		leaseID:     leaseID,
+		requestID:   meta.ID,
+		done:        make(chan struct{}),
+		cancel:      cancel,
+	}
+	j.leaseGeneration = e.lease.Generation
+	if meta.ID != "" {
 		record := &requestRecord{
-			fingerprint: fingerprint,
-			done:        make(chan struct{}),
+			fingerprint:     fingerprint,
+			leaseID:         leaseID,
+			leaseGeneration: e.lease.Generation,
+			instanceID:      e.instanceID,
+			done:            make(chan struct{}),
 		}
 		e.requests[key] = record
 		j.request = record
@@ -186,15 +207,20 @@ func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Comman
 	e.cond.Signal()
 	e.mu.Unlock()
 
+	if meta.ID != "" {
+		<-j.done
+		cancel()
+		return j.outcome, nil
+	}
 	select {
-	case outcome := <-j.result:
+	case <-j.done:
 		cancel()
-		return outcome, nil
-	case <-jobCtx.Done():
+		return j.outcome, nil
+	case <-ctx.Done():
 		e.cancelQueuedOrActive(j)
-		outcome := <-j.result
+		<-j.done
 		cancel()
-		return outcome, nil
+		return j.outcome, nil
 	}
 }
 
@@ -209,9 +235,12 @@ func (e *Executor) RequestOutcome(principalID, requestID string) (RequestOutcome
 		return RequestOutcome{}, false
 	}
 	return RequestOutcome{
-		RequestID: requestID,
-		Outcome:   record.outcome,
-		Terminal:  record.terminal,
+		RequestID:       requestID,
+		LeaseID:         record.leaseID,
+		LeaseGeneration: record.leaseGeneration,
+		InstanceID:      record.instanceID,
+		Outcome:         record.outcome,
+		Terminal:        record.terminal,
 	}, true
 }
 
@@ -227,12 +256,59 @@ func (e *Executor) completeRequestLocked(j *job, outcome Outcome) {
 	close(j.request.done)
 }
 
+// commitJobLocked is the single linearisation point for a job's terminal
+// outcome. It publishes the same immutable value to the original waiter, the
+// request registry and any coalesced retries.
+func (e *Executor) commitJobLocked(j *job, outcome Outcome) {
+	if j.committed {
+		return
+	}
+	if outcome.RequestID == "" {
+		outcome.RequestID = j.requestID
+	}
+	if outcome.InstanceID == "" {
+		outcome.InstanceID = e.instanceID
+	}
+	if outcome.LeaseID == "" {
+		outcome.LeaseID = j.leaseID
+	}
+	if outcome.LeaseGeneration == 0 {
+		outcome.LeaseGeneration = j.leaseGeneration
+	}
+	j.outcome = outcome
+	j.committed = true
+	if j.request != nil {
+		e.completeRequestLocked(j, outcome)
+	}
+	close(j.done)
+	e.cond.Broadcast()
+}
+
+func (e *Executor) closeLeaseRequestsLocked(leaseID string, generation uint64, now time.Time) {
+	for _, record := range e.requests {
+		if record.leaseID == leaseID && record.leaseGeneration == generation && record.closedAt.IsZero() {
+			record.closedAt = now
+		}
+	}
+}
+
 func (e *Executor) requestRecordLocked(key requestKey, now time.Time) *requestRecord {
 	record := e.requests[key]
 	if record == nil {
 		return nil
 	}
-	if record.terminal && now.Sub(record.completedAt) > e.outcomeRetention {
+	if e.lease != nil && record.leaseID == e.lease.ID && record.leaseGeneration == e.lease.Generation &&
+		e.lease.State == LeaseStateLeased {
+		return record
+	}
+	if !record.terminal || record.closedAt.IsZero() {
+		return record
+	}
+	base := record.completedAt
+	if record.closedAt.After(base) {
+		base = record.closedAt
+	}
+	if now.Sub(base) > e.outcomeRetention {
 		delete(e.requests, key)
 		return nil
 	}
@@ -241,30 +317,15 @@ func (e *Executor) requestRecordLocked(key requestKey, now time.Time) *requestRe
 
 func (e *Executor) purgeRequestsLocked(now time.Time) {
 	for key, record := range e.requests {
-		if record.terminal && now.Sub(record.completedAt) > e.outcomeRetention {
+		if !record.terminal || record.closedAt.IsZero() {
+			continue
+		}
+		base := record.completedAt
+		if record.closedAt.After(base) {
+			base = record.closedAt
+		}
+		if now.Sub(base) > e.outcomeRetention {
 			delete(e.requests, key)
 		}
 	}
-}
-
-func (e *Executor) evictRequestLocked() bool {
-	var (
-		oldestKey  requestKey
-		oldestTime time.Time
-		found      bool
-	)
-	for key, record := range e.requests {
-		if !record.terminal {
-			continue
-		}
-		if !found || record.completedAt.Before(oldestTime) {
-			oldestKey = key
-			oldestTime = record.completedAt
-			found = true
-		}
-	}
-	if found {
-		delete(e.requests, oldestKey)
-	}
-	return found
 }

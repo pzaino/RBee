@@ -49,6 +49,9 @@ var (
 	ErrInvalidParameter = errors.New("invalid command parameter")
 	// ErrInvalidKey is returned for a key outside the supported tap set.
 	ErrInvalidKey = errors.New("invalid key")
+	// ErrGeometryRequired reports a v2 coordinate command without an expected
+	// display generation.
+	ErrGeometryRequired = errors.New("expected geometry generation required")
 )
 
 // Limits carries deployment limits applied to a command.
@@ -62,10 +65,11 @@ type Limits struct {
 
 // Command is one desktop command request.
 type Command struct {
-	Action Action `json:"action"`
-	Value  string `json:"value,omitempty"`
-	X      int    `json:"x,omitempty"`
-	Y      int    `json:"y,omitempty"`
+	Action             Action  `json:"action"`
+	Value              string  `json:"value,omitempty"`
+	X                  int     `json:"x,omitempty"`
+	Y                  int     `json:"y,omitempty"`
+	ExpectedGeneration *uint64 `json:"expected_generation,omitempty"`
 
 	hasX bool
 	hasY bool
@@ -75,12 +79,13 @@ type Command struct {
 // omitempty tags cannot distinguish from an omitted field.
 func (c Command) MarshalJSON() ([]byte, error) {
 	type wireCommand struct {
-		Action Action `json:"action"`
-		Value  string `json:"value,omitempty"`
-		X      *int   `json:"x,omitempty"`
-		Y      *int   `json:"y,omitempty"`
+		Action             Action  `json:"action"`
+		Value              string  `json:"value,omitempty"`
+		X                  *int    `json:"x,omitempty"`
+		Y                  *int    `json:"y,omitempty"`
+		ExpectedGeneration *uint64 `json:"expected_generation,omitempty"`
 	}
-	wire := wireCommand{Action: c.Action, Value: c.Value}
+	wire := wireCommand{Action: c.Action, Value: c.Value, ExpectedGeneration: c.ExpectedGeneration}
 	if c.hasX || c.X != 0 {
 		x := c.X
 		wire.X = &x
@@ -101,6 +106,39 @@ func (c Command) HasTarget() bool {
 // HasPartialTarget reports whether only one target coordinate was supplied.
 func (c Command) HasPartialTarget() bool {
 	return c.hasX != c.hasY
+}
+
+// SetExpectedGeneration binds a coordinate-dependent command to the geometry
+// generation the caller observed.
+func (c *Command) SetExpectedGeneration(generation uint64) {
+	c.ExpectedGeneration = &generation
+}
+
+// RequiresGeometry reports whether the command depends on live generation.
+func (c Command) RequiresGeometry() bool {
+	if c.Action == ActionMoveMouse {
+		return true
+	}
+	return (c.Action == ActionClick || c.Action == ActionRightClick) && c.HasTarget()
+}
+
+// ValidateV2 applies the v2-only geometry and parameter requirements.
+func (c Command) ValidateV2() error {
+	return c.ValidateV2WithLimits(Limits{})
+}
+
+// ValidateV2WithLimits applies v2-only requirements plus deployment limits.
+func (c Command) ValidateV2WithLimits(limits Limits) error {
+	if c.RequiresGeometry() && c.ExpectedGeneration == nil {
+		return fmt.Errorf("%w: expected_generation is required", ErrGeometryRequired)
+	}
+	if c.ExpectedGeneration != nil && !c.RequiresGeometry() {
+		return fmt.Errorf("%w: expected_generation is not supported for this action", ErrInvalidParameter)
+	}
+	if (c.Action == ActionType || c.Action == ActionKeyTap) && (c.hasX || c.hasY) {
+		return fmt.Errorf("%w: coordinates are not supported for this action", ErrInvalidParameter)
+	}
+	return c.ValidateWithLimits(limits)
 }
 
 // SetTarget marks the command as carrying an explicit target coordinate.
@@ -285,6 +323,12 @@ func DecodeCommand(r io.Reader) (Command, error) {
 				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
 			}
 			command.hasY = true
+		case "expected_generation":
+			var generation uint64
+			if err := json.Unmarshal(raw, &generation); err != nil {
+				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+			}
+			command.ExpectedGeneration = &generation
 		default:
 			return Command{}, fmt.Errorf("decode command: unknown field %q", key)
 		}
@@ -408,6 +452,24 @@ func (b BatchRequest) ValidateWithLimits(limits Limits) error {
 	return nil
 }
 
+// ValidateV2 validates every command with the v2 geometry contract.
+func (b BatchRequest) ValidateV2() error {
+	return b.ValidateV2WithLimits(Limits{})
+}
+
+// ValidateV2WithLimits validates every command with the v2 contract and limits.
+func (b BatchRequest) ValidateV2WithLimits(limits Limits) error {
+	if len(b.Commands) == 0 {
+		return ErrEmptyBatch
+	}
+	for i := range b.Commands {
+		if err := b.Commands[i].ValidateV2WithLimits(limits); err != nil {
+			return fmt.Errorf("command %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // DecodeBatch strictly decodes exactly one batch object with one commands
 // array. Each command is decoded with the same strict rules as DecodeCommand.
 func DecodeBatch(r io.Reader) (BatchRequest, error) {
@@ -486,7 +548,46 @@ const (
 
 // Result is the successful command response body.
 type Result struct {
-	Status Status `json:"status"`
+	Status  Status            `json:"status"`
+	Outcome *ExecutionOutcome `json:"outcome,omitempty"`
+}
+
+// OutcomeStatus is the terminal state of an accepted execution.
+type OutcomeStatus string
+
+const (
+	OutcomeStatusCompleted   OutcomeStatus = "completed"
+	OutcomeStatusFailed      OutcomeStatus = "failed"
+	OutcomeStatusTimeout     OutcomeStatus = "timeout"
+	OutcomeStatusCancelled   OutcomeStatus = "cancelled"
+	OutcomeStatusUnavailable OutcomeStatus = "unavailable"
+	OutcomeStatusInProgress  OutcomeStatus = "in_progress"
+)
+
+// OutcomeEffect describes whether native side effects may have occurred.
+type OutcomeEffect string
+
+const (
+	OutcomeEffectNotStarted OutcomeEffect = "not_started"
+	OutcomeEffectDispatched OutcomeEffect = "dispatched"
+	OutcomeEffectPartial    OutcomeEffect = "partial"
+	OutcomeEffectUnknown    OutcomeEffect = "unknown"
+)
+
+// ExecutionOutcome is the typed, reconciled result of an accepted request.
+// Identity fields bind the result to the instance, lease and request ID that
+// produced it. A missing outcome is not evidence that no side effect occurred.
+type ExecutionOutcome struct {
+	Status          OutcomeStatus `json:"status"`
+	Effect          OutcomeEffect `json:"effect"`
+	Completed       int           `json:"completed"`
+	Total           int           `json:"total"`
+	FailedIndex     int           `json:"failed_index"`
+	ErrorCode       ErrorCode     `json:"error_code,omitempty"`
+	RequestID       string        `json:"request_id,omitempty"`
+	InstanceID      string        `json:"instance_id,omitempty"`
+	LeaseID         string        `json:"lease_id,omitempty"`
+	LeaseGeneration uint64        `json:"lease_generation,omitempty"`
 }
 
 // ErrorCode is a stable, machine-readable error identifier.
@@ -508,6 +609,8 @@ const (
 	ErrorLeaseExpired         ErrorCode = "lease_expired"
 	ErrorInvalidRequestID     ErrorCode = "invalid_request_id"
 	ErrorRequestIDConflict    ErrorCode = "request_id_conflict"
+	ErrorStaleGeometry        ErrorCode = "stale_geometry"
+	ErrorGeometryRequired     ErrorCode = "geometry_generation_required"
 	ErrorInternal             ErrorCode = "internal_error"
 	ErrorUnavailable          ErrorCode = "unavailable"
 )
@@ -521,7 +624,8 @@ type ErrorDetail struct {
 // ErrorResponse is the error response body. The HTTP status conveys the class;
 // Code is stable across releases.
 type ErrorResponse struct {
-	Error ErrorDetail `json:"error"`
+	Error   ErrorDetail       `json:"error"`
+	Outcome *ExecutionOutcome `json:"outcome,omitempty"`
 }
 
 // BatchCommandResult is the outcome for one command in a batch.
@@ -537,4 +641,5 @@ type BatchCommandResult struct {
 type BatchResult struct {
 	Status  Status               `json:"status"`
 	Results []BatchCommandResult `json:"results"`
+	Outcome *ExecutionOutcome    `json:"outcome,omitempty"`
 }

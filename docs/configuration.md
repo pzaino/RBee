@@ -179,10 +179,13 @@ no direct native path.
 - `execution.max_batch_commands` bounds batch length.
 - `execution.lease_duration` is the initial and renewed desktop lease lifetime.
 - `execution.cleanup_timeout` bounds native cleanup after quiescence.
-- `execution.outcome_retention` bounds how long a terminal request outcome is
-  retained for replay and lookup.
-- `execution.outcome_capacity` bounds the number of retained request-outcome
-  records, including requests still in flight.
+- `execution.outcome_retention` bounds how long a terminal request outcome of a
+  closed lease is retained for replay and lookup. Records of the live lease are
+  never expired or evicted.
+- `execution.outcome_capacity` is a hard bound on retained records, including
+  in-flight requests. When the table has no expired closed-lease record, a new
+  identifier is rejected before any side effect; protected records are not
+  silently evicted.
 - `execution.max_scroll_magnitude` remains reserved and is not enforced in
   this revision.
 
@@ -190,13 +193,20 @@ Command and batch requests must carry a valid `X-RBee-Lease-ID` owned by the
 authenticated principal. Lease acquisition requires `lease.manage`; commands
 still require their input scope. See `docs/api.md`.
 
-An optional `X-RBee-Request-ID` provides at-most-once execution within the
-outcome retention window. The registry is keyed by the authenticated principal
-and request identifier, bounded by `execution.outcome_capacity`, and evicts the
-oldest terminal outcome before admitting a new identifier. When the table is
-full of in-flight requests, new identifiers are shed with 503 and
-`Retry-After: 1`. After retention expiry or eviction, the same identifier can
-execute again; clients must not retry beyond the configured window.
+An optional `X-RBee-Request-ID` provides at-most-once execution while the
+originating lease and its retained records are protected. The registry is keyed
+by principal and request identifier and additionally records the originating
+lease, generation and instance. A duplicate with a different lease or request
+shape is a conflict, never a replay.
+
+Live-lease records survive TTL and capacity pressure. After a lease closes,
+terminal records remain for `execution.outcome_retention`, measured from
+release/failure or terminal completion, whichever is later. When
+`execution.outcome_capacity` is full and no closed-lease record has expired, new
+unique identifiers are rejected with 503 and `Retry-After: 1` before execution.
+There is no silent eviction of protected records. Clients must finish/release
+leases and rotate request identifiers; a missing outcome after retention or
+restart is not permission to repeat ambiguous work.
 
 Body-size and concurrent-request limits are separate from the executor queue
 and are applied on the command routes as described below.
@@ -226,28 +236,32 @@ geometry and outcome lookup are admitted in three stages:
 
 1. `rate_limit.pre_auth_per_second` and `rate_limit.pre_auth_burst` bound each
    connection source before authentication. The source is the TCP peer address;
-   forwarding headers are not trusted.
+   forwarding headers are not trusted. A fixed global pre-authentication cap
+   (1000/s, burst 1000) also bounds total pre-auth work.
 2. `rate_limit.per_client` and `rate_limit.burst` bound each authenticated
-   principal independently.
+   native-work principal independently.
 3. `rate_limit.global_per_second` and `rate_limit.global_burst` cap all
-   authenticated work on the server.
+   authenticated native work on the server.
 
-The authenticated stages charge work units after the request has passed syntax,
-authorization, lease and request-ID checks. A single command costs one unit, a
-batch costs its command count, and each lease, capability, geometry or outcome
-request costs one unit. Malformed, unauthorized or rejected requests do not
-consume an authenticated budget. A principal and global reservation is taken
-together; if the global budget denies the work, the principal reservation is
-cancelled instead of charging for work that did not run.
+Command and batch admission reserves authenticated work after syntax,
+authorization, lease-header and request-ID checks. A single command costs one
+unit and a batch its command count. The reservation is cancelled if the executor
+rejects the submission or the request turns out to be a replay/coalesced
+duplicate. Malformed, unauthorized, invalid-lease, queue-full and duplicate work
+does not consume the native-work budget. Geometry reads consume one work unit.
+
+Lease acquisition, renewal, release, status, capabilities and outcome
+reconciliation use a separate fixed control budget (5/s per principal, burst 5;
+50/s global, burst 50). This keeps recovery and reconciliation available while
+native work is saturated; it is not an unlimited bypass.
 
 `rate_limit.burst` must be at least the largest batch an operator intends to
 admit; the default `32` covers the default `execution.max_batch_commands` of
-32. A batch larger than the available burst receives 429 rather than being split
-or partially executed. Admission applies to lease renewal and release too, so
-the lease duration must cover any period in which the owning principal has
-exhausted its own or the global budget. Health probes are exempt. Keyed limiter
-state is held in memory and bounded to 4096 keys per stage; entries idle for ten
-minutes are reclaimed when the table reaches capacity.
+32. A batch larger than the available burst receives 429 as a whole. Keyed
+limiter state is held in memory and bounded to 4096 keys per stage; entries idle
+for ten minutes are reclaimed. If the table is full with active keys and none
+have expired, new keys are rejected fail-closed instead of evicting an active
+bucket. Health probes are exempt.
 
 `-ratelimit RATE,BURST` overrides the per-principal budget only; the
 pre-authentication and global budgets are configured through the file or

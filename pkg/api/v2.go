@@ -96,6 +96,13 @@ func RequestFingerprint(kind string, commands []Command) [32]byte {
 			targetState = 2
 		}
 		_, _ = hash.Write([]byte{targetState})
+		generationState := byte(0)
+		if command.ExpectedGeneration != nil {
+			generationState = 1
+			binary.BigEndian.PutUint64(buffer[:], *command.ExpectedGeneration)
+			_, _ = hash.Write(buffer[:])
+		}
+		_, _ = hash.Write([]byte{generationState})
 	}
 
 	var result [32]byte
@@ -157,10 +164,14 @@ type DesktopGeometry struct {
 // request. Status is "in_progress" until the worker publishes a terminal
 // result.
 type RequestOutcome struct {
-	RequestID   string `json:"request_id"`
-	Status      string `json:"status"`
-	Effect      string `json:"effect,omitempty"`
-	Completed   int    `json:"completed"`
-	Total       int    `json:"total"`
-	FailedIndex int    `json:"failed_index"`
+	RequestID       string    `json:"request_id"`
+	Status          string    `json:"status"`
+	Effect          string    `json:"effect,omitempty"`
+	Completed       int       `json:"completed"`
+	Total           int       `json:"total"`
+	FailedIndex     int       `json:"failed_index"`
+	InstanceID      string    `json:"instance_id,omitempty"`
+	LeaseID         string    `json:"lease_id,omitempty"`
+	LeaseGeneration uint64    `json:"lease_generation,omitempty"`
+	ErrorCode       ErrorCode `json:"error_code,omitempty"`
 }

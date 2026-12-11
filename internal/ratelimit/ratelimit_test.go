@@ -136,7 +136,7 @@ func TestGlobalBudgetIsShared(t *testing.T) {
 	}
 }
 
-func TestKeyedLimiterEvictsOldestEntryWhenFull(t *testing.T) {
+func TestKeyedLimiterFailsClosedWhenFull(t *testing.T) {
 	now := time.Unix(1000, 0)
 	advance := func() time.Time {
 		now = now.Add(time.Second)
@@ -145,17 +145,16 @@ func TestKeyedLimiterEvictsOldestEntryWhenFull(t *testing.T) {
 	limiter := newKeyedLimiter(rate.Inf, 1, 0, 2)
 	limiter.now = advance
 
-	limiter.allow("a")
-	limiter.allow("b")
-	limiter.allow("c")
-
+	if !limiter.allow("a") || !limiter.allow("b") {
+		t.Fatal("initial keys were denied")
+	}
+	if limiter.allow("c") {
+		t.Fatal("new key was admitted after the table filled")
+	}
 	if got := len(limiter.entries); got != 2 {
 		t.Fatalf("tracked entries = %d, want 2", got)
 	}
-	if _, ok := limiter.entries["a"]; ok {
-		t.Fatal("oldest entry was not evicted")
-	}
-	for _, key := range []string{"b", "c"} {
+	for _, key := range []string{"a", "b"} {
 		if _, ok := limiter.entries[key]; !ok {
 			t.Fatalf("entry %q is missing", key)
 		}
@@ -273,5 +272,68 @@ func TestAllowWorkRollsBackPrincipalOnGlobalDenial(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if allowed, stage := set.AllowWork("engine-2", 1); !allowed || stage != "" {
 		t.Fatalf("work after global refill = %v %q; principal budget was not rolled back", allowed, stage)
+	}
+}
+
+func TestReserveWorkCancelRestoresBudget(t *testing.T) {
+	cfg := validConfig()
+	cfg.PerPrincipalPerSecond = rate.Limit(0.000001)
+	cfg.PerPrincipalBurst = 1
+	cfg.GlobalPerSecond = rate.Limit(0.000001)
+	cfg.GlobalBurst = 1
+	set, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	commit, cancel, allowed, stage := set.ReserveWork("engine-1", 1)
+	if !allowed {
+		t.Fatalf("first reservation denied: %s", stage)
+	}
+	commit()
+	cancel()
+	commit2, _, allowed, stage := set.ReserveWork("engine-1", 1)
+	if !allowed {
+		t.Fatalf("reservation after cancel denied: %s", stage)
+	}
+	commit2()
+}
+
+func TestControlBudgetIsIndependentOfWork(t *testing.T) {
+	cfg := validConfig()
+	cfg.PerPrincipalPerSecond = rate.Limit(0.000001)
+	cfg.PerPrincipalBurst = 1
+	cfg.GlobalPerSecond = rate.Limit(0.000001)
+	cfg.GlobalBurst = 1
+	set, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if commit, _, allowed, stage := set.ReserveWork("engine-1", 1); !allowed {
+		t.Fatalf("work reservation denied: %s", stage)
+	} else {
+		commit()
+	}
+	if !set.AllowControl("engine-1") {
+		t.Fatal("control budget was blocked by native-work saturation")
+	}
+}
+
+func TestPreAuthGlobalCapBoundsSourceChurn(t *testing.T) {
+	cfg := validConfig()
+	cfg.PreAuthPerSecond = rate.Inf
+	cfg.PreAuthBurst = 100000
+	set, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	denied := false
+	for i := 0; i < preAuthGlobalBurst*2; i++ {
+		if !set.AllowPreAuth("198.51.100." + strconv.Itoa(i)) {
+			denied = true
+			break
+		}
+	}
+	if !denied {
+		t.Fatal("pre-auth global cap did not bound source churn")
 	}
 }

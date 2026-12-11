@@ -84,7 +84,11 @@ base, err := client.New(client.Config{
 })
 lease, err := base.AcquireLease(ctx)
 leased, err := base.WithLease(lease.LeaseID)
-result, err := leased.ExecuteV2(ctx, api.Command{Action: api.ActionClick})
+geometry, err := leased.Geometry(ctx)
+command := api.Command{Action: api.ActionClick}
+command.SetTarget(640, 480)
+command.SetExpectedGeneration(geometry.GeometryGeneration)
+result, err := leased.ExecuteV2(ctx, command)
 _, err = leased.ReleaseLease(ctx, lease.LeaseID)
 ```
 

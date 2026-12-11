@@ -72,7 +72,16 @@ published artifact associated with this workspace.
   can be admitted. Work is charged by command count, not one unit per batch.
 - Rate admission happens after syntax, authorization, lease and request-ID
   checks; malformed or denied requests no longer consume authenticated budget.
-- V2 targeted clicks use coordinates; v1 continues to ignore them.
+- V2 coordinate commands require `expected_generation` from `/v2/geometry`;
+  missing or stale generations are rejected before input.
+- V2 responses carry a typed outcome with lease/instance identity and stable
+  error codes. Clients must inspect it rather than assuming 2xx means success.
+- Request-ID records are bound to the originating lease; live-lease records are
+  never expired or evicted. Capacity exhaustion rejects new identifiers.
+- TLS private keys must be restricted from group/other users and are validated
+  through their opened descriptors.
+- Duplicate Authorization, lease or request-ID headers are rejected.
+- Lease control/reconciliation has a separate bounded budget from native work.
 - Leases and request outcomes do not survive restart.
 
 Existing deployments must read [migration.md](migration.md) before upgrading.
@@ -91,6 +100,21 @@ Existing deployments must read [migration.md](migration.md) before upgrading.
 | Non-ASCII type text | Not supported |
 | Held inputs/scroll | Not implemented |
 
+## Release-gate remediation
+
+The release gate was revalidated after the first documentation candidate. The
+executor now protects live-lease request records, binds deduplication to the
+originating lease, serialises cleanup on the native worker, commits one terminal
+outcome, rechecks lease/context/geometry at native dispatch boundaries, and
+exposes typed v2 outcomes with identity and stable error codes. Configuration
+and credential parsing, secret-file permission checks, duplicate headers,
+work-admission rollback and keyed-limiter fail-closed behavior were hardened.
+
+See [release-validation.md](release-validation.md) for the finding table,
+regression matrix and unresolved conditions. In particular, the pinned Go
+1.26.11 standard library still carries three `net/http` findings fixed in Go
+1.26.12; that requires an explicit maintainer decision.
+
 ## Known limitations
 
 - Remote listeners are refused. mTLS is loopback-only in this revision.
@@ -103,6 +127,11 @@ Existing deployments must read [migration.md](migration.md) before upgrading.
   occurred. Do not automatically retry ambiguous commands.
 - Automatic unfencing after a fault is not provided. Reset the display/VDI and
   start a new process.
+- Cleanup is a serial-worker job. A non-cooperative cleanup can only bound the
+  observer; it cannot be forcibly stopped by Go/CGO.
+- External display resize/focus changes between OS operations cannot be
+  eliminated even with generation checks; do not guess browser-to-desktop
+  coordinate offsets.
 - Audit records go to the process logger only; there is no tamper-evident or
   remote audit sink.
 - Client renewal is explicit; callers must renew before expiry or handle

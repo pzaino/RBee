@@ -73,17 +73,25 @@ When a valid identifier is supplied:
   shape and receive the recorded outcome without a second native execution;
 - a duplicate that arrives while the original is queued or executing waits for
   that original result instead of starting another job;
-- reusing the identifier with different commands, a different command order or
-  a different request kind receives `409 request_id_conflict`;
+- reusing the identifier with different commands, a different command order, a
+  different request kind or a different originating lease receives
+  `409 request_id_conflict`;
 - the acceptance is detached from the client connection, so a lost response
   does not abort an accepted idempotent job;
-- terminal outcomes remain available for `execution.outcome_retention` and
-  while the bounded `execution.outcome_capacity` table retains them.
+- records belonging to the live lease are never expired or evicted, even after
+  the retention time or under capacity pressure;
+- terminal records of a closed lease remain available for
+  `execution.outcome_retention`, measured from release/failure or terminal
+  completion, whichever is later;
+- `execution.outcome_capacity` is a hard bound: if no closed-lease record has
+  expired, a new identifier is rejected with `503 unavailable` before any
+  side effect. Protected records are never silently evicted.
 
-Retries after retention expiry or eviction can execute again. Clients must use
-a request identifier once for one logical operation and keep it within the
-configured retention window. The registry is process-local: a restart forgets
-all identifiers and outcomes.
+A closed-lease record past retention may be forgotten; after that, or after a
+restart, the identifier can execute again under a fresh lease. The SDK and
+engine must never treat a missing outcome as permission to repeat ambiguous
+work. The registry is process-local and there is no cross-restart exactly-once
+guarantee.
 
 `GET /v2/requests/{request_id}` returns the authoritative outcome. It requires
 `desktop.read` and only exposes outcomes owned by the authenticated principal.
@@ -97,14 +105,20 @@ with `status` `in_progress` and `Retry-After: 1`. A terminal result returns:
   "effect": "dispatched",
   "completed": 1,
   "total": 1,
-  "failed_index": -1
+  "failed_index": -1,
+  "instance_id": "9a3e...",
+  "lease_id": "f1c2...",
+  "lease_generation": 1
 }
 ```
 
 `status` is one of `completed`, `failed`, `timeout`, `cancelled` or
 `unavailable`. `effect` is `dispatched`, `not_started`, `partial` or `unknown`.
-The counts preserve a known completed prefix. Unknown or expired identifiers
-return `404 not_found`.
+The counts preserve a known completed prefix. A non-completed terminal record
+also carries a stable `error_code`. Identity fields bind the outcome to the
+process instance, lease and generation that produced it. Unknown or expired
+identifiers return `404 not_found`; a missing outcome is not evidence that no
+side effect occurred.
 
 ## API versions
 
@@ -114,8 +128,9 @@ return `404 not_found`.
 | v1 | `POST /v1/rb`, `POST /v1/rb/batch` | only when `api.enable_v1=true` |
 
 Both versions require a lease and accept an optional `X-RBee-Request-ID`. Both
-enforce the same authentication, rate, body-size, concurrency and authorization
-policy. When v1 is disabled, `/v1/rb` and `/v1/rb/batch` return `404 not_found`.
+enforce the same authentication, body-size, concurrency and authorization
+policy. V2 returns typed execution outcomes; v1 keeps its historical response
+shapes. When v1 is disabled, `/v1/rb` and `/v1/rb/batch` return `404 not_found`.
 `GET /v2/capabilities` reports the registered versions in `api_versions`.
 
 ## v2 commands
@@ -127,23 +142,42 @@ X-RBee-Lease-ID: <lease_id>
 X-RBee-Request-ID: <optional idempotency key>
 Content-Type: application/json
 
-{"action":"click","x":640,"y":480}
+{"action":"click","x":640,"y":480,"expected_generation":2}
 ```
 
-The v2 command schema is the v1 schema plus targeted clicks:
+The v2 command schema is the v1 schema plus targeted clicks and an explicit
+display-generation guard:
 
 | Action | Target behaviour |
 |---|---|
-| `moveMouse` | Requires `x` and `y`; moves the pointer |
-| `click` | Both `x` and `y` move the pointer and then click at that point; neither clicks at the current pointer |
+| `moveMouse` | Requires `x`, `y` and `expected_generation`; moves the pointer |
+| `click` | Both `x` and `y` move and click; `expected_generation` is required. Neither coordinate clicks at the current pointer without a generation |
 | `right_click` | Same target rules as `click`, using the right button |
-| `type` | Sends `value` to the current focus; coordinates are ignored |
-| `keyTap` | Presses the allow-listed key in `value`; coordinates are ignored |
+| `type` | Sends `value` to the current focus; coordinates and generation are rejected |
+| `keyTap` | Presses the allow-listed key in `value`; coordinates and generation are rejected |
+
+`expected_generation` must be the `geometry_generation` observed from
+`GET /v2/geometry`. The executor reads live geometry through the serial worker
+immediately before the move and again before a targeted click. A mismatch
+returns `409 stale_geometry`; a missing generation returns
+`400 geometry_generation_required`. Coordinate bounds are checked against the
+live display before input. External resize/focus changes between OS operations
+cannot be perfectly eliminated; do not convert browser viewport coordinates with
+guessed offsets.
 
 A targeted click is one command: the move and click execute contiguously on the
-serial worker and the command is not reported complete until both succeed. One
-coordinate without the other receives `400 invalid_request` before native input.
-Coordinates are validated against the current display by the native backend.
+serial worker. A move failure prevents the click. If the lease, context or
+geometry changes after the move but before the click, the click is not
+dispatched and the outcome reports the known partial effect.
+
+CSV batch example: each coordinate-dependent command needs its own generation:
+
+```json
+{"commands":[
+  {"action":"moveMouse","x":640,"y":480,"expected_generation":2},
+  {"action":"click"}
+]}
+```
 
 The v2 batch route is:
 
@@ -155,7 +189,7 @@ X-RBee-Request-ID: <optional idempotency key>
 Content-Type: application/json
 
 {"commands":[
-  {"action":"moveMouse","x":640,"y":480},
+  {"action":"moveMouse","x":640,"y":480,"expected_generation":2},
   {"action":"click"}
 ]}
 ```
@@ -188,6 +222,38 @@ returning a cached startup value:
 The generation increases when the detected screen size changes. A geometry
 read never requires a lease and cannot overlap a command, probe or cleanup. A
 display-unavailable result faults the executor and makes `/readyz` return 503.
+
+## V2 typed outcomes
+
+A v2 success response includes a typed `outcome` in addition to `status`:
+
+```json
+{
+  "status": "ok",
+  "outcome": {
+    "status": "completed",
+    "effect": "dispatched",
+    "completed": 1,
+    "total": 1,
+    "failed_index": -1,
+    "request_id": "request-123",
+    "instance_id": "9a3e...",
+    "lease_id": "f1c2...",
+    "lease_generation": 1
+  }
+}
+```
+
+When an accepted v2 execution fails after admission, the error envelope carries
+the same `outcome` and a stable `error.code`; transport-level or pre-admission
+rejections do not carry an outcome. A v2 batch response carries an overall
+`outcome` together with per-command results. A 2xx status alone is not proof of
+execution success; clients must inspect the typed outcome.
+
+`status` is `completed`, `failed`, `timeout`, `cancelled` or `unavailable`;
+`effect` is `dispatched`, `not_started`, `partial` or `unknown`. A non-completed
+outcome carries `error_code`. Identity fields make a missing or stale outcome
+detectable; they do not turn a missing outcome into proof of no side effect.
 
 ## v1 command request (opt-in)
 
@@ -291,7 +357,9 @@ change.
 | 409 | `lease_required` | Missing, malformed or foreign lease |
 | 409 | `lease_conflict` | Another lease already owns the desktop |
 | 409 | `lease_expired` | The lease is no longer valid |
-| 409 | `request_id_conflict` | Identifier reused for a different request |
+| 409 | `request_id_conflict` | Identifier reused for a different request or lease |
+| 409 | `stale_geometry` | Caller's expected display generation is stale |
+| 400 | `geometry_generation_required` | Coordinate command omitted expected generation |
 | 413 | `request_too_large` | Body exceeds the configured limit |
 | 415 | `unsupported_media_type` | Missing or non-JSON content type |
 | 429 | `rate_limited` | Admission or rate limit exceeded |
@@ -314,7 +382,7 @@ X-RBee-Request-ID: <optional idempotency key>
 Content-Type: application/json
 
 {"commands":[
-  {"action":"moveMouse","x":640,"y":480},
+  {"action":"moveMouse","x":640,"y":480,"expected_generation":2},
   {"action":"click"}
 ]}
 ```
@@ -374,11 +442,13 @@ lease, err := base.AcquireLease(ctx)
 leased, err := base.WithLease(lease.LeaseID)
 
 result, err := leased.ExecuteV2(ctx, api.Command{Action: api.ActionClick})
+geometry, err := leased.Geometry(ctx)
+move := api.Command{Action: api.ActionMoveMouse, X: 640, Y: 480}
+move.SetExpectedGeneration(geometry.GeometryGeneration)
 batch, err := leased.ExecuteBatchV2(ctx, []api.Command{
-	{Action: api.ActionMoveMouse, X: 640, Y: 480},
+	move,
 	{Action: api.ActionClick},
 })
-geometry, err := leased.Geometry(ctx)
 _, err = leased.ReleaseLease(ctx, lease.LeaseID)
 ```
 
@@ -387,6 +457,7 @@ A targeted v2 click is built explicitly:
 ```go
 command := api.Command{Action: api.ActionClick}
 command.SetTarget(640, 480)
+command.SetExpectedGeneration(geometry.GeometryGeneration)
 result, err := leased.ExecuteV2(ctx, command)
 ```
 
@@ -408,9 +479,11 @@ Client properties:
 - `WithLease` returns a copy of the client bound to the lease; the original is
   unchanged and remains safe for concurrent use across sessions.
 - `ExecuteV2` and `ExecuteBatchV2` use the primary v2 routes and require a
-  bound lease. The `...WithRequestID` variants validate and send
-  `X-RBee-Request-ID`. `Outcome` reads the authoritative recorded result and
-  accepts both terminal and `in_progress` responses.
+  bound lease. Coordinate commands require
+  `SetExpectedGeneration(geometry.GeometryGeneration)`. The
+  `...WithRequestID` variants validate and send `X-RBee-Request-ID`. `Outcome`
+  reads the authoritative recorded result and validates identity, counts,
+  effect, status and error codes.
 - `Geometry` reads live display bounds and generation. `Capabilities` reports
   the enabled API versions and feature flags.
 - `Execute`, `ExecuteBatch`, `ExecuteWithRequestID` and

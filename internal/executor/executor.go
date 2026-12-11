@@ -62,16 +62,27 @@ const (
 	EffectUnknown    Effect = "unknown"
 )
 
+type preDispatchError struct {
+	err error
+}
+
+func (e *preDispatchError) Error() string { return e.err.Error() }
+func (e *preDispatchError) Unwrap() error { return e.err }
+
 // Outcome is the internal, non-wire result of a job.
 type Outcome struct {
-	Status      Status
-	Effect      Effect
-	Completed   int
-	Total       int
-	FailedIndex int
-	Err         error
-	Info        desktop.Info
-	Replayed    bool
+	Status          Status
+	Effect          Effect
+	Completed       int
+	Total           int
+	FailedIndex     int
+	Err             error
+	Info            desktop.Info
+	Replayed        bool
+	RequestID       string
+	InstanceID      string
+	LeaseID         string
+	LeaseGeneration uint64
 }
 
 var (
@@ -115,24 +126,17 @@ type job struct {
 	leaseID         string
 	leaseGeneration uint64
 	request         *requestRecord
+	requestID       string
 	probe           bool
 	geometry        bool
-	result          chan Outcome
-	once            sync.Once
+	cleanup         bool
+	done            chan struct{}
+	outcome         Outcome
+	committed       bool
 	cancelled       bool
 	started         bool
-	completed       bool
 	progress        int
 	cancel          context.CancelFunc
-}
-
-func (j *job) finish(outcome Outcome) {
-	j.once.Do(func() {
-		select {
-		case j.result <- outcome:
-		default:
-		}
-	})
 }
 
 // Executor serialises native work for one desktop.
@@ -149,9 +153,11 @@ type Executor struct {
 	geometrySet    bool
 	workerDone     chan struct{}
 	probeRequested bool
+	cleanupPending bool
+	cleanupRunning bool
 	cleanupDone    bool
-	cleanupMu      sync.Mutex
-	releaseCount   int
+	cleanupErr     error
+	cleanupJob     *job
 
 	commandTimeout   time.Duration
 	desktopID        string
@@ -227,7 +233,7 @@ func (e *Executor) Probe(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("probe: nil context")
 	}
-	j := &job{ctx: ctx, probe: true, result: make(chan Outcome, 1)}
+	j := &job{ctx: ctx, probe: true, done: make(chan struct{})}
 
 	e.mu.Lock()
 	if e.state != StateStarting || e.probeRequested {
@@ -240,7 +246,8 @@ func (e *Executor) Probe(ctx context.Context) error {
 	e.mu.Unlock()
 
 	select {
-	case outcome := <-j.result:
+	case <-j.done:
+		outcome := j.outcome
 		if outcome.Status == StatusCompleted && outcome.Err == nil {
 			return nil
 		}
@@ -249,6 +256,7 @@ func (e *Executor) Probe(ctx context.Context) error {
 		}
 		return ErrUnavailable
 	case <-ctx.Done():
+		e.cancelQueuedOrActive(j)
 		return ctx.Err()
 	}
 }
@@ -260,11 +268,12 @@ func (e *Executor) Geometry(ctx context.Context) (desktop.Info, error) {
 		return desktop.Info{}, fmt.Errorf("geometry: nil context")
 	}
 	jobCtx, cancel := context.WithTimeout(ctx, e.commandTimeout)
-	j := &job{ctx: jobCtx, geometry: true, result: make(chan Outcome, 1)}
+	j := &job{ctx: jobCtx, geometry: true, done: make(chan struct{})}
 
 	e.mu.Lock()
 	state := e.state
-	if state != StateReady {
+	if state != StateReady || e.cleanupPending || e.cleanupRunning ||
+		(e.lease != nil && e.lease.State == LeaseStateReleasing) {
 		e.mu.Unlock()
 		cancel()
 		if state == StateDraining {
@@ -282,20 +291,20 @@ func (e *Executor) Geometry(ctx context.Context) (desktop.Info, error) {
 	e.mu.Unlock()
 
 	select {
-	case outcome := <-j.result:
+	case <-j.done:
 		cancel()
-		if outcome.Status == StatusCompleted {
-			return outcome.Info, nil
+		if j.outcome.Status == StatusCompleted {
+			return j.outcome.Info, nil
 		}
-		return desktop.Info{}, geometryError(outcome, jobCtx)
+		return desktop.Info{}, geometryError(j.outcome, jobCtx)
 	case <-jobCtx.Done():
 		e.cancelQueuedOrActive(j)
-		outcome := <-j.result
+		<-j.done
 		cancel()
-		if outcome.Status == StatusCompleted {
-			return outcome.Info, nil
+		if j.outcome.Status == StatusCompleted {
+			return j.outcome.Info, nil
 		}
-		return desktop.Info{}, geometryError(outcome, jobCtx)
+		return desktop.Info{}, geometryError(j.outcome, jobCtx)
 	}
 }
 
@@ -327,7 +336,7 @@ func (e *Executor) SubmitLease(ctx context.Context, commands []api.Command, prin
 
 func (e *Executor) cancelQueuedOrActive(j *job) {
 	e.mu.Lock()
-	if j.completed {
+	if j.committed {
 		e.mu.Unlock()
 		return
 	}
@@ -346,9 +355,8 @@ func (e *Executor) cancelQueuedOrActive(j *job) {
 				FailedIndex: -1,
 				Err:         j.ctx.Err(),
 			}
-			e.completeRequestLocked(j, outcome)
+			e.commitJobLocked(j, outcome)
 			e.mu.Unlock()
-			j.finish(outcome)
 			return
 		}
 		e.mu.Unlock()
@@ -417,11 +425,21 @@ func (e *Executor) BeginShutdown() {
 		e.leaseTimer.Stop()
 		e.leaseTimer = nil
 	}
-	if e.lease != nil {
-		e.lease.State = LeaseStateReleasing
+	var active *job
+	if e.state != StateFaulted {
+		if e.lease != nil {
+			if e.lease.State == LeaseStateLeased {
+				e.lease.State = LeaseStateReleasing
+				active = e.active
+				e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrShuttingDown)
+				e.enqueueCleanupLocked()
+			} else if e.lease.State == LeaseStateReleasing && e.cleanupJob == nil {
+				e.enqueueCleanupLocked()
+			}
+		} else if !e.cleanupDone && (e.cleanupJob == nil || e.cleanupJob.committed) {
+			e.enqueueCleanupLocked()
+		}
 	}
-	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrShuttingDown)
-	active := e.active
 	e.cond.Broadcast()
 	e.mu.Unlock()
 
@@ -431,57 +449,35 @@ func (e *Executor) BeginShutdown() {
 }
 
 // Wait waits for the native worker to terminate or for the context deadline.
+// Cleanup jobs execute on the same worker, so worker termination implies that
+// no cleanup, geometry, probe or command call remains active.
 func (e *Executor) Wait(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("wait: nil context")
 	}
 	select {
 	case <-e.workerDone:
-	default:
-		select {
-		case <-e.workerDone:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-
-	return e.waitReleases(ctx)
-}
-
-func (e *Executor) waitReleases(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.releaseCount == 0 {
 		return nil
+	default:
 	}
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-ctx.Done():
-			e.mu.Lock()
-			e.cond.Broadcast()
-			e.mu.Unlock()
-		case <-stop:
-		}
-	}()
-	for e.releaseCount > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		e.cond.Wait()
+	select {
+	case <-e.workerDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return nil
 }
 
-// Cleanup runs only after the worker has terminated, so it cannot overlap a
-// native operation.
+// Cleanup reports the result of the cleanup job that BeginShutdown enqueued on
+// the serial worker. It never calls the backend directly.
 func (e *Executor) Cleanup(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("cleanup: nil context")
 	}
 	e.mu.Lock()
 	state := e.state
+	done := e.cleanupDone
+	err := e.cleanupErr
 	e.mu.Unlock()
 	if state == StateReady || state == StateStarting {
 		return fmt.Errorf("executor cleanup requires shutdown")
@@ -491,26 +487,10 @@ func (e *Executor) Cleanup(ctx context.Context) error {
 	default:
 		return fmt.Errorf("executor worker is still active")
 	}
-	if err := e.waitReleases(ctx); err != nil {
-		return err
+	if !done {
+		return fmt.Errorf("executor cleanup was not confirmed")
 	}
-
-	e.cleanupMu.Lock()
-	defer e.cleanupMu.Unlock()
-	e.mu.Lock()
-	if e.cleanupDone {
-		e.mu.Unlock()
-		return nil
-	}
-	e.mu.Unlock()
-
-	if err := e.backend.Cleanup(ctx); err != nil {
-		return err
-	}
-	e.mu.Lock()
-	e.cleanupDone = true
-	e.mu.Unlock()
-	return nil
+	return err
 }
 
 func (e *Executor) worker() {
@@ -521,7 +501,8 @@ func (e *Executor) worker() {
 		for len(e.queue) == 0 && (e.state == StateStarting || e.state == StateReady) {
 			e.cond.Wait()
 		}
-		if e.state == StateFaulted || (e.state == StateDraining && len(e.queue) == 0) {
+		if e.state == StateFaulted {
+			e.failPendingCleanupLocked(ErrUnavailable)
 			e.mu.Unlock()
 			return
 		}
@@ -532,22 +513,38 @@ func (e *Executor) worker() {
 
 		j := e.queue[0]
 		e.queue = e.queue[1:]
+		if j.cleanup {
+			j.started = true
+			e.active = j
+			e.cleanupPending = false
+			e.cleanupRunning = true
+			e.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), e.cleanupTimeout)
+			cleanupErr := e.backend.Cleanup(ctx)
+			cancel()
+
+			e.mu.Lock()
+			e.finishCleanupLocked(j, cleanupErr)
+			e.active = nil
+			e.cond.Broadcast()
+			e.mu.Unlock()
+			continue
+		}
 		if j.cancelled || j.ctx.Err() != nil {
 			status := StatusCancelled
 			if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
 				status = StatusTimeout
 			}
 			outcome := Outcome{Status: status, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: j.ctx.Err()}
-			e.completeRequestLocked(j, outcome)
+			e.commitJobLocked(j, outcome)
 			e.mu.Unlock()
-			j.finish(outcome)
 			continue
 		}
-		if !j.probe && !j.geometry && !e.leaseValidForJobLocked(j) {
+		if !j.probe && !j.geometry && !j.cleanup && !e.leaseValidForJobLocked(j) {
 			outcome := Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: ErrLeaseExpired}
-			e.completeRequestLocked(j, outcome)
+			e.commitJobLocked(j, outcome)
 			e.mu.Unlock()
-			j.finish(outcome)
 			continue
 		}
 		j.started = true
@@ -557,12 +554,10 @@ func (e *Executor) worker() {
 		outcome := e.runJob(j)
 
 		e.mu.Lock()
-		j.completed = true
+		e.commitJobLocked(j, outcome)
 		e.active = nil
-		e.completeRequestLocked(j, outcome)
 		e.cond.Broadcast()
 		e.mu.Unlock()
-		j.finish(outcome)
 	}
 }
 
@@ -669,8 +664,30 @@ func (e *Executor) runJob(j *job) Outcome {
 			return outcome
 		}
 
-		dispatched, err := executeCommand(j.ctx, command, e.backend)
+		dispatched, err := e.executeCommand(j, command)
 		if err != nil {
+			var preDispatch *preDispatchError
+			if errors.As(err, &preDispatch) {
+				outcome.Completed = i
+				outcome.FailedIndex = i
+				outcome.Err = preDispatch.err
+				outcome.Effect = EffectPartial
+				switch {
+				case errors.Is(preDispatch.err, desktop.ErrUnavailable):
+					e.fault()
+					outcome.Status = StatusUnavailable
+				case errors.Is(preDispatch.err, ErrLeaseExpired), errors.Is(preDispatch.err, ErrUnavailable):
+					outcome.Status = StatusUnavailable
+				case errors.Is(preDispatch.err, context.DeadlineExceeded):
+					outcome.Status = StatusTimeout
+				case errors.Is(preDispatch.err, context.Canceled):
+					outcome.Status = StatusCancelled
+				default:
+					outcome.Status = StatusFailed
+				}
+				e.recordProgress(j, i)
+				return outcome
+			}
 			outcome.Completed = i
 			outcome.FailedIndex = i
 			outcome.Err = err
@@ -679,7 +696,7 @@ func (e *Executor) runJob(j *job) Outcome {
 			case errors.Is(err, desktop.ErrUnavailable):
 				e.fault()
 				outcome.Status = StatusUnavailable
-			case errors.Is(err, desktop.ErrInvalidInput), errors.Is(err, desktop.ErrUnsupported):
+			case errors.Is(err, desktop.ErrStaleGeometry), errors.Is(err, desktop.ErrInvalidInput), errors.Is(err, desktop.ErrUnsupported):
 				outcome.Status = StatusFailed
 			case errors.Is(err, desktop.ErrUncertain):
 				e.fault()
@@ -721,16 +738,12 @@ func (e *Executor) recordProgress(j *job, completed int) {
 
 func (e *Executor) fenceJob(j *job, status Status, effect Effect, err error) {
 	e.mu.Lock()
-	if e.active != j || j.completed {
+	if e.active != j || j.committed {
 		e.mu.Unlock()
 		return
 	}
 	progress := j.progress
-	if e.state != StateFaulted {
-		e.state = StateFaulted
-		e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrUnavailable)
-		e.cond.Broadcast()
-	}
+	e.faultLocked()
 	outcome := Outcome{
 		Status:      status,
 		Effect:      effect,
@@ -739,67 +752,139 @@ func (e *Executor) fenceJob(j *job, status Status, effect Effect, err error) {
 		FailedIndex: -1,
 		Err:         err,
 	}
-	e.completeRequestLocked(j, outcome)
+	e.commitJobLocked(j, outcome)
 	e.mu.Unlock()
-	j.finish(outcome)
 }
 
 func (e *Executor) fault() {
 	e.mu.Lock()
-	if e.state != StateFaulted {
-		e.state = StateFaulted
-		if e.leaseTimer != nil {
-			e.leaseTimer.Stop()
-			e.leaseTimer = nil
-		}
-		if e.lease != nil {
-			e.lease.State = LeaseStateFailed
-		}
-		e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrUnavailable)
-		e.cond.Broadcast()
-	}
+	e.faultLocked()
 	e.mu.Unlock()
 }
 
-func (e *Executor) drainQueueLocked(status Status, effect Effect, err error) {
-	for _, queued := range e.queue {
-		outcome := Outcome{Status: status, Effect: effect, Total: len(queued.commands), FailedIndex: -1, Err: err}
-		e.completeRequestLocked(queued, outcome)
-		queued.finish(outcome)
+// faultLocked applies the single fault transition. The active native call, if
+// any, is not cleared until the worker actually returns; its terminal outcome
+// is committed separately by the fence or worker.
+func (e *Executor) faultLocked() {
+	if e.state == StateFaulted {
+		return
 	}
-	e.queue = nil
+	e.state = StateFaulted
+	if e.leaseTimer != nil {
+		e.leaseTimer.Stop()
+		e.leaseTimer = nil
+	}
+	if e.lease != nil {
+		e.lease.State = LeaseStateFailed
+		e.closeLeaseRequestsLocked(e.lease.ID, e.lease.Generation, e.now())
+	}
+	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrUnavailable)
+	e.cond.Broadcast()
 }
 
-// executeCommand runs one logical command. The boolean reports whether a
-// native call in the command already returned successfully, which is possible
-// for a targeted click that moved but then failed to click.
-func executeCommand(ctx context.Context, command api.Command, backend desktop.Backend) (bool, error) {
+func (e *Executor) failPendingCleanupLocked(err error) {
+	e.cleanupPending = false
+	e.cleanupRunning = false
+	e.cleanupDone = true
+	if e.cleanupErr == nil {
+		e.cleanupErr = err
+	}
+	for _, queued := range e.queue {
+		if queued.cleanup {
+			e.commitJobLocked(queued, Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err})
+		}
+	}
+	e.queue = nil
+	e.failLeaseLocked(LeaseStateFailed)
+}
+
+func (e *Executor) drainQueueLocked(status Status, effect Effect, err error) {
+	remaining := e.queue[:0]
+	for _, queued := range e.queue {
+		if queued.cleanup {
+			remaining = append(remaining, queued)
+			continue
+		}
+		outcome := Outcome{Status: status, Effect: effect, Total: len(queued.commands), FailedIndex: -1, Err: err}
+		e.commitJobLocked(queued, outcome)
+	}
+	e.queue = remaining
+}
+
+func (e *Executor) checkExpectedGeometry(j *job, command api.Command) error {
+	if command.ExpectedGeneration == nil {
+		return nil
+	}
+	info, err := e.backend.Info(j.ctx)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.geometry = info
+	e.geometrySet = true
+	e.mu.Unlock()
+	if info.GeometryGeneration != *command.ExpectedGeneration {
+		return fmt.Errorf("%w: expected %d, got %d", desktop.ErrStaleGeometry, *command.ExpectedGeneration, info.GeometryGeneration)
+	}
+	if command.RequiresGeometry() {
+		target := desktop.Point{X: command.X, Y: command.Y}
+		bounds := info.DisplayBounds
+		if target.X < bounds.X || target.Y < bounds.Y ||
+			target.X >= bounds.X+bounds.Width || target.Y >= bounds.Y+bounds.Height {
+			return fmt.Errorf("%w: target %d,%d outside display", desktop.ErrInvalidInput, target.X, target.Y)
+		}
+	}
+	return nil
+}
+
+// executeCommand runs one logical command. Before every native call it checks
+// the job context and the originating lease generation. The boolean reports
+// whether a native call already returned successfully.
+func (e *Executor) executeCommand(j *job, command api.Command) (bool, error) {
 	if command.HasPartialTarget() {
 		return false, fmt.Errorf("%w: target requires both x and y", desktop.ErrInvalidInput)
 	}
+	check := func() error {
+		if err := j.ctx.Err(); err != nil {
+			return err
+		}
+		if !e.jobLeaseValid(j) {
+			return ErrLeaseExpired
+		}
+		return e.checkExpectedGeometry(j, command)
+	}
+	if err := check(); err != nil {
+		return false, err
+	}
 	switch command.Action {
 	case api.ActionMoveMouse:
-		return false, backend.Move(ctx, desktop.Point{X: command.X, Y: command.Y})
+		return false, e.backend.Move(j.ctx, desktop.Point{X: command.X, Y: command.Y})
 	case api.ActionClick:
 		if command.HasTarget() {
-			if err := backend.Move(ctx, desktop.Point{X: command.X, Y: command.Y}); err != nil {
+			if err := e.backend.Move(j.ctx, desktop.Point{X: command.X, Y: command.Y}); err != nil {
 				return false, err
 			}
-			return true, backend.Click(ctx, desktop.ButtonLeft)
+			if err := check(); err != nil {
+				return true, &preDispatchError{err: err}
+			}
+			return true, e.backend.Click(j.ctx, desktop.ButtonLeft)
 		}
-		return false, backend.Click(ctx, desktop.ButtonLeft)
+		return false, e.backend.Click(j.ctx, desktop.ButtonLeft)
 	case api.ActionRightClick:
 		if command.HasTarget() {
-			if err := backend.Move(ctx, desktop.Point{X: command.X, Y: command.Y}); err != nil {
+			if err := e.backend.Move(j.ctx, desktop.Point{X: command.X, Y: command.Y}); err != nil {
 				return false, err
 			}
-			return true, backend.Click(ctx, desktop.ButtonRight)
+			if err := check(); err != nil {
+				return true, &preDispatchError{err: err}
+			}
+			return true, e.backend.Click(j.ctx, desktop.ButtonRight)
 		}
-		return false, backend.Click(ctx, desktop.ButtonRight)
+		return false, e.backend.Click(j.ctx, desktop.ButtonRight)
 	case api.ActionType:
-		return false, backend.Type(ctx, command.Value)
+		return false, e.backend.Type(j.ctx, command.Value)
 	case api.ActionKeyTap:
-		return false, backend.KeyTap(ctx, command.Value)
+		return false, e.backend.KeyTap(j.ctx, command.Value)
 	default:
 		return false, api.ErrUnknownAction
 	}

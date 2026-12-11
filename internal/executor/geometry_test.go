@@ -207,3 +207,117 @@ func TestGeometryQueueFull(t *testing.T) {
 		t.Fatalf("second SubmitLease: %v", err)
 	}
 }
+
+func TestStaleExpectedGeometryRejectsCoordinateInput(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newProbedExecutor(t, backend, 2, time.Second)
+	command := api.Command{Action: api.ActionMoveMouse, X: 10, Y: 20}
+	command.SetExpectedGeneration(2)
+
+	outcome, err := exec.SubmitLease(context.Background(), []api.Command{command}, "test", testLeaseIDs[exec])
+	if err != nil {
+		t.Fatalf("SubmitLease: %v", err)
+	}
+	if outcome.Status != StatusFailed || outcome.Effect != EffectNotStarted {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+	if ops := inputOperations(backend); len(ops) != 0 {
+		t.Fatalf("operations = %#v, want no input", ops)
+	}
+}
+
+type changingGeometryBackend struct {
+	*desktopfake.Backend
+	generation uint64
+}
+
+func (b *changingGeometryBackend) Info(ctx context.Context) (desktop.Info, error) {
+	info, err := b.Backend.Info(ctx)
+	info.GeometryGeneration = b.generation
+	return info, err
+}
+
+func (b *changingGeometryBackend) Move(ctx context.Context, target desktop.Point) error {
+	if err := b.Backend.Move(ctx, target); err != nil {
+		return err
+	}
+	b.generation++
+	return nil
+}
+
+func TestTargetedClickRechecksGeometryBeforeClick(t *testing.T) {
+	fake := desktopfake.New()
+	fake.SetInfo(testGeometry())
+	backend := &changingGeometryBackend{Backend: fake, generation: 1}
+	exec := newProbedExecutor(t, backend, 2, time.Second)
+	command := api.Command{Action: api.ActionClick}
+	command.SetTarget(10, 20)
+	command.SetExpectedGeneration(1)
+
+	outcome, err := exec.SubmitLease(context.Background(), []api.Command{command}, "test", testLeaseIDs[exec])
+	if err != nil {
+		t.Fatalf("SubmitLease: %v", err)
+	}
+	if outcome.Status != StatusFailed || outcome.Effect != EffectPartial {
+		t.Fatalf("outcome = %#v, want failed/partial", outcome)
+	}
+	ops := inputOperations(fake)
+	if len(ops) != 1 || ops[0].Name != desktopfake.OpMove {
+		t.Fatalf("operations = %#v, want only the move", ops)
+	}
+}
+
+type afterMoveBackend struct {
+	*desktopfake.Backend
+	afterMove func()
+}
+
+func (b *afterMoveBackend) Move(ctx context.Context, target desktop.Point) error {
+	if err := b.Backend.Move(ctx, target); err != nil {
+		return err
+	}
+	if b.afterMove != nil {
+		b.afterMove()
+	}
+	return nil
+}
+
+func TestTargetedClickRechecksLeaseBeforeClick(t *testing.T) {
+	fake := desktopfake.New()
+	fake.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, fake, testExecutorConfig(2, time.Second))
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	backend := &afterMoveBackend{Backend: fake}
+	backend.afterMove = func() {
+		exec.mu.Lock()
+		if exec.lease != nil {
+			exec.lease.State = LeaseStateReleasing
+		}
+		exec.mu.Unlock()
+	}
+	exec.backend = backend
+	command := api.Command{Action: api.ActionClick}
+	command.SetTarget(10, 20)
+	outcome, err := exec.SubmitLeaseRequest(context.Background(), []api.Command{command}, "engine-a", lease.ID,
+		testRequestMeta("lease-recheck-request", api.RequestKindSingle, []api.Command{command}))
+	if err != nil {
+		t.Fatalf("SubmitLeaseRequest: %v", err)
+	}
+	if outcome.Status != StatusUnavailable || outcome.Effect != EffectPartial {
+		t.Fatalf("outcome = %#v, want unavailable/partial", outcome)
+	}
+	ops := inputOperations(fake)
+	if len(ops) != 1 || ops[0].Name != desktopfake.OpMove {
+		t.Fatalf("operations = %#v, want only the move", ops)
+	}
+	// Restore a clean state for the executor cleanup hook.
+	exec.mu.Lock()
+	if exec.lease != nil {
+		exec.lease.State = LeaseStateLeased
+	}
+	exec.mu.Unlock()
+}

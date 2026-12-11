@@ -261,14 +261,14 @@ func TestRequestSourceUsesConnectionAddress(t *testing.T) {
 	}
 }
 
-func TestAdmitWorkRequiresPrincipalInContext(t *testing.T) {
+func TestReserveWorkRequiresPrincipalInContext(t *testing.T) {
 	admission := permissiveAdmission()
 	s := newTestServer(t, desktopfake.New(), admission)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
 	rr := httptest.NewRecorder()
-	if s.admitWork(rr, req, 1) {
-		t.Fatal("admitWork succeeded without a principal")
+	if _, ok := s.reserveWork(rr, req, 1); ok {
+		t.Fatal("reserveWork succeeded without a principal")
 	}
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
@@ -325,5 +325,64 @@ func TestWeightedBatchRateLimitConsumesWork(t *testing.T) {
 	}
 	if rr := serveBatch(t, s, `{"commands":[{"action":"click"}]}`); rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("follow-up batch status = %d, want 429", rr.Code)
+	}
+}
+
+func TestRejectedExecutorSubmissionCancelsWorkReservation(t *testing.T) {
+	limits, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rate.Limit(1_000_000),
+		PreAuthBurst:          1000,
+		PerPrincipalPerSecond: rate.Limit(0.000001),
+		PerPrincipalBurst:     1,
+		GlobalPerSecond:       rate.Limit(1_000_000),
+		GlobalBurst:           1000,
+	})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+	backend := desktopfake.New()
+	s, err := New(newTestExecutor(t, backend), limits, testLogger(), security.AuthenticatorFunc(leaseAuthenticator), testServerConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+
+	if rr := serveLease(t, s, http.MethodPost, "/v1/rb", `{"action":"click"}`, "", "unknown-lease"); rr.Code != http.StatusConflict {
+		t.Fatalf("invalid lease status = %d, want 409", rr.Code)
+	}
+	if rr := serveLease(t, s, http.MethodPost, "/v1/rb", `{"action":"click"}`, "", lease.LeaseID); rr.Code != http.StatusOK {
+		t.Fatalf("first valid status = %d, want 200", rr.Code)
+	}
+	if rr := serveLease(t, s, http.MethodPost, "/v1/rb", `{"action":"click"}`, "", lease.LeaseID); rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("second valid status = %d, want 429", rr.Code)
+	}
+}
+
+func TestControlBudgetSurvivesWorkSaturation(t *testing.T) {
+	limits, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rate.Limit(1_000_000),
+		PreAuthBurst:          1000,
+		PerPrincipalPerSecond: rate.Limit(0.000001),
+		PerPrincipalBurst:     1,
+		GlobalPerSecond:       rate.Limit(1_000_000),
+		GlobalBurst:           1000,
+	})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+	backend := desktopfake.New()
+	s, err := New(newTestExecutor(t, backend), limits, testLogger(), security.AuthenticatorFunc(leaseAuthenticator), testServerConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+	if rr := serveLease(t, s, http.MethodPost, "/v1/rb", `{"action":"click"}`, "", lease.LeaseID); rr.Code != http.StatusOK {
+		t.Fatalf("command status = %d, want 200", rr.Code)
+	}
+	if rr := serveLease(t, s, http.MethodGet, "/v2/sessions/"+lease.LeaseID, "", "", ""); rr.Code != http.StatusOK {
+		t.Fatalf("lease status under work saturation = %d, want 200", rr.Code)
+	}
+	if rr := serveLease(t, s, http.MethodDelete, "/v2/sessions/"+lease.LeaseID, `{}`, "", ""); rr.Code != http.StatusOK {
+		t.Fatalf("lease release under work saturation = %d, want 200", rr.Code)
 	}
 }

@@ -24,6 +24,7 @@ import (
 
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 	"github.com/pzaino/RBee/internal/security"
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 func auditLogger(buffer *bytes.Buffer) *slog.Logger {
@@ -124,5 +125,47 @@ func TestRequestReplayAndConflictAudit(t *testing.T) {
 	}
 	if strings.Contains(logged, "canary-action-value") {
 		t.Fatalf("audit log contains command payload: %q", logged)
+	}
+}
+
+func TestDuplicateSecurityHeadersAreRejected(t *testing.T) {
+	backend := desktopfake.New()
+	s := newLeaseTestServer(t, backend, security.AuthenticatorFunc(leaseAuthenticator))
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Add("Authorization", "Bearer first")
+	req.Header.Add("Authorization", "Bearer second")
+	req.Header.Add(api.LeaseHeader, lease.LeaseID)
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("duplicate Authorization status = %d, want 401", rr.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Add(api.LeaseHeader, lease.LeaseID)
+	req.Header.Add(api.LeaseHeader, "another-lease")
+	rr = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("duplicate lease status = %d, want 409", rr.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(api.LeaseHeader, lease.LeaseID)
+	req.Header.Add(api.RequestIDHeader, "first-request")
+	req.Header.Add(api.RequestIDHeader, "second-request")
+	rr = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate request id status = %d, want 400", rr.Code)
+	}
+	if ops := inputOperations(backend); len(ops) != 0 {
+		t.Fatalf("duplicate headers executed input: %#v", ops)
 	}
 }

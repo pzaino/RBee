@@ -80,6 +80,9 @@ func (e *Executor) AcquireLease(principalID string) (Lease, error) {
 	if e.lease != nil {
 		return Lease{}, ErrLeaseConflict
 	}
+	if e.cleanupPending || e.cleanupRunning {
+		return Lease{}, ErrUnavailable
+	}
 	if e.leaseGeneration == math.MaxUint64 {
 		return Lease{}, fmt.Errorf("lease generation exhausted")
 	}
@@ -102,6 +105,8 @@ func (e *Executor) AcquireLease(principalID string) (Lease, error) {
 		},
 	}
 	e.lease = lease
+	e.cleanupDone = false
+	e.cleanupErr = nil
 	e.leaseTimer = time.AfterFunc(e.leaseDuration, func() {
 		e.expireLease(lease.ID, lease.Generation)
 	})
@@ -112,6 +117,9 @@ func (e *Executor) AcquireLease(principalID string) (Lease, error) {
 func (e *Executor) RenewLease(principalID, leaseID string) (Lease, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.state != StateReady || e.cleanupPending || e.cleanupRunning {
+		return Lease{}, ErrUnavailable
+	}
 	lease, err := e.matchingLeaseLocked(principalID, leaseID)
 	if err != nil {
 		return Lease{}, err
@@ -133,28 +141,25 @@ func (e *Executor) RenewLease(principalID, leaseID string) (Lease, error) {
 	return lease.Lease, nil
 }
 
-// ReleaseLease begins release and returns only after cleanup is confirmed, or
-// returns an error when quiescence/cleanup cannot be confirmed.
+// ReleaseLease reserves cleanup and returns only after the cleanup job has
+// completed or the bounded observer deadline expires. The backend call itself
+// runs on the serial worker; no caller can start another cleanup.
 func (e *Executor) ReleaseLease(ctx context.Context, principalID, leaseID string) (Lease, error) {
 	if ctx == nil {
 		return Lease{}, fmt.Errorf("release: nil context")
 	}
-
-	// A caller disconnect must not abandon cleanup. The release runs under its
-	// own bounded budget so the desktop is either confirmed released or the
-	// executor is faulted; the caller only decides how long it waits.
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.releaseBudget())
 	defer cancel()
 
 	e.mu.Lock()
-	lease, err := e.matchingLeaseLocked(principalID, leaseID)
-	if err != nil {
+	lease := e.lease
+	if lease == nil || lease.ID != leaseID || lease.PrincipalID != principalID {
 		if retained, ok := e.releasedLeases[leaseID]; ok && retained.PrincipalID == principalID {
 			e.mu.Unlock()
 			return retainedForRelease(retained)
 		}
 		e.mu.Unlock()
-		return Lease{}, err
+		return Lease{}, ErrLeaseNotFound
 	}
 	if lease.State == LeaseStateFailed {
 		failed := lease.Lease
@@ -162,36 +167,54 @@ func (e *Executor) ReleaseLease(ctx context.Context, principalID, leaseID string
 		return failed, ErrLeaseReleaseUnconfirmed
 	}
 	if lease.State == LeaseStateReleasing {
+		cleanup := e.cleanupJob
 		e.mu.Unlock()
-		if err := e.waitLeaseFinal(releaseCtx, leaseID); err != nil {
-			status, statusErr := e.LeaseStatus(principalID, leaseID)
-			if statusErr != nil {
-				return Lease{}, statusErr
-			}
-			return status, fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, err)
-		}
-		return e.LeaseStatus(principalID, leaseID)
+		return e.waitReleaseCleanup(releaseCtx, principalID, leaseID, cleanup)
 	}
+
 	lease.State = LeaseStateReleasing
-	generation := lease.Generation
 	if e.leaseTimer != nil {
 		e.leaseTimer.Stop()
 		e.leaseTimer = nil
 	}
 	active := e.active
-	e.releaseCount++
 	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrLeaseExpired)
+	cleanup := e.enqueueCleanupLocked()
 	e.cond.Broadcast()
 	e.mu.Unlock()
 
 	if active != nil && active.cancel != nil {
 		active.cancel()
 	}
-	defer e.endRelease()
-	if err := e.finalizeRelease(releaseCtx, leaseID, generation); err != nil {
+	return e.waitReleaseCleanup(releaseCtx, principalID, leaseID, cleanup)
+}
+
+func (e *Executor) waitReleaseCleanup(ctx context.Context, principalID, leaseID string, cleanup *job) (Lease, error) {
+	if cleanup == nil {
+		e.failRelease(leaseID, ErrLeaseReleaseUnconfirmed)
+		return e.releaseResult(principalID, leaseID, ErrLeaseReleaseUnconfirmed)
+	}
+	select {
+	case <-cleanup.done:
+		if cleanup.outcome.Err != nil {
+			return e.releaseResult(principalID, leaseID, cleanup.outcome.Err)
+		}
+		return e.releaseResult(principalID, leaseID, nil)
+	case <-ctx.Done():
+		e.failRelease(leaseID, ctx.Err())
+		return e.releaseResult(principalID, leaseID, ctx.Err())
+	}
+}
+
+func (e *Executor) releaseResult(principalID, leaseID string, cause error) (Lease, error) {
+	lease, err := e.LeaseStatus(principalID, leaseID)
+	if err != nil {
 		return Lease{}, err
 	}
-	return e.LeaseStatus(principalID, leaseID)
+	if lease.State == LeaseStateFailed {
+		return lease, fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, cause)
+	}
+	return lease, nil
 }
 
 func retainedForRelease(lease Lease) (Lease, error) {
@@ -228,8 +251,8 @@ func (e *Executor) expireLease(leaseID string, generation uint64) {
 	lease.State = LeaseStateReleasing
 	e.leaseTimer = nil
 	active := e.active
-	e.releaseCount++
 	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrLeaseExpired)
+	cleanup := e.enqueueCleanupLocked()
 	e.cond.Broadcast()
 	e.mu.Unlock()
 
@@ -237,66 +260,83 @@ func (e *Executor) expireLease(leaseID string, generation uint64) {
 		active.cancel()
 	}
 	go func() {
-		defer e.endRelease()
 		ctx, cancel := context.WithTimeout(context.Background(), e.releaseBudget())
 		defer cancel()
-		_ = e.finalizeRelease(ctx, leaseID, generation)
+		_, _ = e.waitReleaseCleanup(ctx, lease.PrincipalID, leaseID, cleanup)
 	}()
 }
 
-func (e *Executor) finalizeRelease(ctx context.Context, leaseID string, generation uint64) error {
-	if err := e.waitIdle(ctx); err != nil {
-		e.fault()
-		e.retainLease(leaseID, generation, LeaseStateFailed)
-		return fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, err)
+// enqueueCleanupLocked reserves the only cleanup job for this executor. The job
+// runs on the serial worker after the current native call returns.
+func (e *Executor) enqueueCleanupLocked() *job {
+	if e.cleanupJob != nil && !e.cleanupJob.committed {
+		return e.cleanupJob
 	}
-
-	e.cleanupMu.Lock()
-	err := e.backend.Cleanup(ctx)
-	e.cleanupMu.Unlock()
-	if err != nil {
-		e.fault()
-		e.retainLease(leaseID, generation, LeaseStateFailed)
-		return fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, err)
-	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.lease == nil || e.lease.ID != leaseID || e.lease.Generation != generation {
-		return ErrLeaseExpired
-	}
-	released := e.lease.Lease
-	released.State = LeaseStateReleased
-	e.lease = nil
-	e.leaseTimer = nil
-	e.retainLeaseLocked(released)
-	e.cond.Broadcast()
-	return nil
+	cleanup := &job{cleanup: true, done: make(chan struct{})}
+	e.cleanupJob = cleanup
+	e.cleanupPending = true
+	e.queue = append([]*job{cleanup}, e.queue...)
+	e.cond.Signal()
+	return cleanup
 }
 
-func (e *Executor) releaseBudget() time.Duration {
-	return e.commandTimeout + e.cleanupTimeout
-}
-
-func (e *Executor) endRelease() {
-	e.mu.Lock()
-	if e.releaseCount > 0 {
-		e.releaseCount--
+// finishCleanupLocked publishes the cleanup job result and the terminal lease
+// state. It is called by the worker while holding e.mu.
+func (e *Executor) finishCleanupLocked(cleanup *job, cleanupErr error) {
+	e.cleanupPending = false
+	e.cleanupRunning = false
+	e.cleanupDone = true
+	if cleanupErr != nil || e.state == StateFaulted {
+		if e.cleanupErr == nil {
+			if cleanupErr != nil {
+				e.cleanupErr = cleanupErr
+			} else {
+				e.cleanupErr = ErrLeaseReleaseUnconfirmed
+			}
+		}
+		e.faultLocked()
+		e.failLeaseLocked(LeaseStateFailed)
+		e.commitJobLocked(cleanup, Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: cleanupErr})
+		return
 	}
-	e.cond.Broadcast()
-	e.mu.Unlock()
-}
-
-func (e *Executor) retainLease(leaseID string, generation uint64, state LeaseState) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.lease != nil && e.lease.ID == leaseID && e.lease.Generation == generation {
-		released := e.lease.Lease
-		released.State = state
+	e.cleanupErr = nil
+	lease := e.lease
+	if lease != nil {
+		released := lease.Lease
+		released.State = LeaseStateReleased
+		e.closeLeaseRequestsLocked(lease.ID, lease.Generation, e.now())
 		e.lease = nil
 		e.leaseTimer = nil
 		e.retainLeaseLocked(released)
 	}
+	e.commitJobLocked(cleanup, Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1})
+	e.cond.Broadcast()
+}
+
+func (e *Executor) failRelease(leaseID string, cause error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.cleanupErr = fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, cause)
+	e.faultLocked()
+	if e.lease != nil && e.lease.ID == leaseID {
+		e.failLeaseLocked(LeaseStateFailed)
+	}
+}
+
+func (e *Executor) failLeaseLocked(state LeaseState) {
+	if e.lease == nil {
+		return
+	}
+	failed := e.lease.Lease
+	failed.State = state
+	e.closeLeaseRequestsLocked(failed.ID, failed.Generation, e.now())
+	e.lease = nil
+	e.leaseTimer = nil
+	e.retainLeaseLocked(failed)
+}
+
+func (e *Executor) releaseBudget() time.Duration {
+	return e.commandTimeout + e.cleanupTimeout + cancelGrace
 }
 
 func (e *Executor) retainLeaseLocked(lease Lease) {
@@ -342,61 +382,13 @@ func (e *Executor) jobLeaseValid(j *job) bool {
 }
 
 func (e *Executor) leaseValidForJobLocked(j *job) bool {
+	if e.cleanupPending || e.cleanupRunning {
+		return false
+	}
 	if e.lease == nil || e.lease.ID != j.leaseID || e.lease.Generation != j.leaseGeneration {
 		return false
 	}
 	return e.lease.State == LeaseStateLeased && e.now().Before(e.lease.ExpiresAt)
-}
-
-func (e *Executor) waitIdle(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.active == nil && len(e.queue) == 0 {
-		return nil
-	}
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-ctx.Done():
-			e.mu.Lock()
-			e.cond.Broadcast()
-			e.mu.Unlock()
-		case <-stop:
-		}
-	}()
-	for e.active != nil || len(e.queue) != 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		e.cond.Wait()
-	}
-	return nil
-}
-
-func (e *Executor) waitLeaseFinal(ctx context.Context, leaseID string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-ctx.Done():
-			e.mu.Lock()
-			e.cond.Broadcast()
-			e.mu.Unlock()
-		case <-stop:
-		}
-	}()
-	for {
-		if e.lease == nil || e.lease.ID != leaseID || e.lease.State != LeaseStateReleasing {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		e.cond.Wait()
-	}
 }
 
 func randomHex(size int) (string, error) {

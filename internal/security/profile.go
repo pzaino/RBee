@@ -17,7 +17,10 @@
 package security
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
@@ -25,6 +28,8 @@ import (
 
 	"github.com/pzaino/RBee/internal/config"
 )
+
+const maxSecretFileBytes = 4 << 20
 
 // Mode identifies an authentication profile.
 type Mode string
@@ -61,7 +66,7 @@ func LoadProfile(cfg config.SecurityConfig) (Profile, error) {
 		if err := requireFile(profile.CertFile, "certificate"); err != nil {
 			return Profile{}, err
 		}
-		if err := requireFile(profile.KeyFile, "private key"); err != nil {
+		if err := requirePrivateKeyFile(profile.KeyFile); err != nil {
 			return Profile{}, err
 		}
 		if err := requireCredentialsFile(profile.CredentialsFile); err != nil {
@@ -71,7 +76,7 @@ func LoadProfile(cfg config.SecurityConfig) (Profile, error) {
 		if err := requireFile(profile.CertFile, "certificate"); err != nil {
 			return Profile{}, err
 		}
-		if err := requireFile(profile.KeyFile, "private key"); err != nil {
+		if err := requirePrivateKeyFile(profile.KeyFile); err != nil {
 			return Profile{}, err
 		}
 		if err := requireFile(profile.CAFile, "client CA"); err != nil {
@@ -159,6 +164,89 @@ func requireCredentialsFile(path string) error {
 		return fmt.Errorf("credentials file %q must not be accessible by group or other users", path)
 	}
 	return nil
+}
+
+func requirePrivateKeyFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("private key file %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("private key file %q is not a regular file", path)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("private key file %q is empty", path)
+	}
+	if info.Size() > maxSecretFileBytes {
+		return fmt.Errorf("private key file %q exceeds %d bytes", path, maxSecretFileBytes)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("private key file %q must not be accessible by group or other users", path)
+	}
+	return nil
+}
+
+func readSecretFile(path, label string, private bool) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s file %q: %w", label, path, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("%s file %q: %w", label, path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s file %q is not a regular file", label, path)
+	}
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("%s file %q is empty", label, path)
+	}
+	if info.Size() > maxSecretFileBytes {
+		return nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxSecretFileBytes)
+	}
+	if private && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%s file %q must not be accessible by group or other users", label, path)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxSecretFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s file %q: %w", label, path, err)
+	}
+	if len(data) > maxSecretFileBytes {
+		return nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxSecretFileBytes)
+	}
+	return data, nil
+}
+
+// LoadTLSCertificate reads and validates the certificate and private key from
+// their opened descriptors before constructing the TLS key pair.
+func LoadTLSCertificate(certPath, keyPath string) (tls.Certificate, error) {
+	certPEM, err := readSecretFile(certPath, "certificate", false)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	keyPEM, err := readSecretFile(keyPath, "private key", true)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certificate, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("load TLS key pair: %w", err)
+	}
+	return certificate, nil
+}
+
+// LoadCertPool reads a bounded PEM file and returns a certificate pool.
+func LoadCertPool(path, label string) (*x509.CertPool, error) {
+	data, err := readSecretFile(path, label, false)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("%s file %q contains no certificates", label, path)
+	}
+	return pool, nil
 }
 
 // nonEmptyList validates a required list of unique non-empty strings.

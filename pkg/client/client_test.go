@@ -139,7 +139,7 @@ func TestOutcome(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"request_id":"request-123","status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1}`)
+		_, _ = io.WriteString(w, `{"request_id":"request-123","status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"instance_id":"i-1","lease_id":"lease-1","lease_generation":1}`)
 	}))
 	defer server.Close()
 
@@ -165,7 +165,7 @@ func TestOutcomeInProgress(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusAccepted)
-		_, _ = io.WriteString(w, `{"request_id":"request-123","status":"in_progress","completed":0,"total":0,"failed_index":0}`)
+		_, _ = io.WriteString(w, `{"request_id":"request-123","status":"in_progress","completed":0,"total":0,"failed_index":-1,"instance_id":"i-1","lease_id":"lease-1","lease_generation":1}`)
 	}))
 	defer server.Close()
 
@@ -309,7 +309,7 @@ func TestWithLeaseAndExecuteV2(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"ok"}`)
+		_, _ = io.WriteString(w, `{"status":"ok","outcome":{"status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`)
 	}))
 	defer server.Close()
 
@@ -329,6 +329,7 @@ func TestWithLeaseAndExecuteV2(t *testing.T) {
 	}
 	command := api.Command{Action: api.ActionClick}
 	command.SetTarget(0, 0)
+	command.SetExpectedGeneration(1)
 	if _, err := leased.ExecuteV2(context.Background(), command); err != nil {
 		t.Fatalf("ExecuteV2: %v", err)
 	}
@@ -350,7 +351,7 @@ func TestExecuteBatchV2(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"ok","results":[{"index":0,"status":"ok"},{"index":1,"status":"ok"}]}`)
+		_, _ = io.WriteString(w, `{"status":"ok","results":[{"index":0,"status":"ok"},{"index":1,"status":"ok"}],"outcome":{"status":"completed","effect":"dispatched","completed":2,"total":2,"failed_index":-1,"instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`)
 	}))
 	defer server.Close()
 
@@ -358,8 +359,10 @@ func TestExecuteBatchV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	move := api.Command{Action: api.ActionMoveMouse, X: 1, Y: 2}
+	move.SetExpectedGeneration(1)
 	result, err := c.ExecuteBatchV2(context.Background(), []api.Command{
-		{Action: api.ActionMoveMouse, X: 1, Y: 2},
+		move,
 		{Action: api.ActionClick},
 	})
 	if err != nil {
@@ -650,7 +653,7 @@ func TestExecuteBatch(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"ok","results":[{"index":0,"status":"ok"},{"index":1,"status":"ok"}]}`)
+		_, _ = io.WriteString(w, `{"status":"ok","results":[{"index":0,"status":"ok"},{"index":1,"status":"ok"}],"outcome":{"status":"completed","effect":"dispatched","completed":2,"total":2,"failed_index":-1,"instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`)
 	}))
 	defer server.Close()
 
@@ -1055,7 +1058,7 @@ func TestExecuteNilContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	//nolint:staticcheck // explicit nil context is the behaviour under test.
+	//lint:ignore SA1012 explicit nil context is the behaviour under test.
 	if _, err := c.Execute(nil, api.Command{Action: api.ActionClick}); err == nil {
 		t.Fatal("Execute accepted a nil context")
 	}
@@ -1224,5 +1227,109 @@ func TestV2BatchRequiresLease(t *testing.T) {
 	}
 	if _, err := leased.ExecuteV2WithRequestID(context.Background(), api.Command{Action: api.ActionClick}, "bad request"); err == nil {
 		t.Fatal("invalid request id was accepted")
+	}
+}
+
+func TestRetryAfterOverflowIsClamped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "999999999999999999999999")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":"rate_limited","message":"too many requests"}}`)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = c.Execute(context.Background(), api.Command{Action: api.ActionClick})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter != 24*time.Hour {
+		t.Fatalf("RetryAfter = %v, want 24h", apiErr.RetryAfter)
+	}
+}
+
+func TestLeaseDescriptorValidation(t *testing.T) {
+	tests := []struct {
+		name     string
+		lease    api.LeaseDescriptor
+		expected string
+		state    api.OutcomeStatus
+	}{
+		{name: "valid", lease: api.LeaseDescriptor{LeaseID: "lease-1", DesktopID: "vdi-1", InstanceID: "i-1", Generation: 1, State: "leased", ExpiresAt: "2026-12-11T15:04:05Z"}, expected: "lease-1", state: "leased"},
+		{name: "wrong id", lease: api.LeaseDescriptor{LeaseID: "lease-2", DesktopID: "vdi-1", InstanceID: "i-1", Generation: 1, State: "leased", ExpiresAt: "2026-12-11T15:04:05Z"}, expected: "lease-1", state: "leased"},
+		{name: "wrong state", lease: api.LeaseDescriptor{LeaseID: "lease-1", DesktopID: "vdi-1", InstanceID: "i-1", Generation: 1, State: "released", ExpiresAt: "2026-12-11T15:04:05Z"}, expected: "lease-1", state: "leased"},
+		{name: "bad expiry", lease: api.LeaseDescriptor{LeaseID: "lease-1", DesktopID: "vdi-1", InstanceID: "i-1", Generation: 1, State: "leased", ExpiresAt: "soon"}, expected: "lease-1", state: "leased"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateLeaseDescriptor(test.lease, test.expected, test.state)
+			if test.name == "valid" {
+				if err != nil {
+					t.Fatalf("valid lease rejected: %v", err)
+				}
+			} else if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("validation error = %v, want ErrProtocol", err)
+			}
+		})
+	}
+}
+
+func TestOutcomeValidationRejectsInconsistentFields(t *testing.T) {
+	tests := []api.ExecutionOutcome{
+		{Status: api.OutcomeStatusCompleted, Effect: api.OutcomeEffectDispatched, Completed: 1, Total: 1, FailedIndex: -1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1},
+		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectUnknown, Completed: 2, Total: 1, FailedIndex: 0, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
+		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectUnknown, Completed: 1, Total: 2, FailedIndex: 3, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
+		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectUnknown, Completed: 1, Total: 2, FailedIndex: 0, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1},
+	}
+	for i, outcome := range tests {
+		if i == 0 {
+			if err := validateOutcomeFields(outcome); err != nil {
+				t.Fatalf("valid outcome rejected: %v", err)
+			}
+			continue
+		}
+		if err := validateOutcomeFields(outcome); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("outcome %d error = %v, want ErrProtocol", i, err)
+		}
+	}
+}
+
+func TestOutcomeFailedCarriesErrorCode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"request_id":"request-123","status":"failed","effect":"unknown","completed":1,"total":2,"failed_index":1,"error_code":"internal_error","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}`)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	outcome, err := c.Outcome(context.Background(), "request-123")
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.ErrorCode != api.ErrorInternal || outcome.Status != string(api.OutcomeStatusFailed) {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+}
+
+func TestExecuteV2TypedFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":{"code":"stale_geometry","message":"stale"},"outcome":{"status":"failed","effect":"not_started","completed":0,"total":1,"failed_index":0,"error_code":"stale_geometry","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	command := api.Command{Action: api.ActionMoveMouse, X: 1, Y: 2}
+	command.SetExpectedGeneration(1)
+	_, err = c.ExecuteV2(context.Background(), command)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != api.ErrorStaleGeometry || apiErr.Outcome == nil || apiErr.Outcome.ErrorCode != api.ErrorStaleGeometry {
+		t.Fatalf("ExecuteV2 error = %v", err)
 	}
 }

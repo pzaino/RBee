@@ -77,7 +77,7 @@ func TestV2TargetedClick(t *testing.T) {
 	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
 	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
 
-	rr := serveLease(t, s, http.MethodPost, "/v2/commands", `{"action":"click","x":12,"y":34}`, "", lease.LeaseID)
+	rr := serveLease(t, s, http.MethodPost, "/v2/commands", `{"action":"click","x":12,"y":34,"expected_generation":1}`, "", lease.LeaseID)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
 	}
@@ -96,7 +96,7 @@ func TestV2TargetedClickRequiresBothCoordinates(t *testing.T) {
 	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
 	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
 
-	rr := serveLease(t, s, http.MethodPost, "/v2/commands", `{"action":"click","x":12}`, "", lease.LeaseID)
+	rr := serveLease(t, s, http.MethodPost, "/v2/commands", `{"action":"click","x":12,"expected_generation":1}`, "", lease.LeaseID)
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
 	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("backend was called with a partial target: %#v", ops)
@@ -123,7 +123,7 @@ func TestV2BatchTargetedClick(t *testing.T) {
 	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
 	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
 
-	body := `{"commands":[{"action":"moveMouse","x":1,"y":2},{"action":"click","x":5,"y":6}]}`
+	body := `{"commands":[{"action":"moveMouse","x":1,"y":2,"expected_generation":1},{"action":"click","x":5,"y":6,"expected_generation":1}]}`
 	rr := serveLease(t, s, http.MethodPost, "/v2/commands/batch", body, "", lease.LeaseID)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
@@ -222,5 +222,102 @@ func TestV1ClickRequestIDIgnoresCoordinateDifferences(t *testing.T) {
 	}
 	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
 		t.Fatalf("operations = %#v, want one click", ops)
+	}
+}
+
+func TestV2TargetedClickReturnsTypedOutcome(t *testing.T) {
+	backend := desktopfake.New()
+	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+	requestID := "typed-outcome-request"
+	rr := serveRequestID(t, s, http.MethodPost, "/v2/commands",
+		`{"action":"click","x":12,"y":34,"expected_generation":1}`, "", lease.LeaseID, requestID)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	var result api.Result
+	if err := json.NewDecoder(rr.Body).Decode(&result); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	if result.Status != api.StatusOK || result.Outcome == nil {
+		t.Fatalf("result = %#v", result)
+	}
+	outcome := result.Outcome
+	if outcome.Status != api.OutcomeStatusCompleted || outcome.Effect != api.OutcomeEffectDispatched ||
+		outcome.Completed != 1 || outcome.Total != 1 || outcome.FailedIndex != -1 ||
+		outcome.RequestID != requestID || outcome.InstanceID == "" ||
+		outcome.LeaseID != lease.LeaseID || outcome.LeaseGeneration != lease.Generation {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+}
+
+func TestV2StaleGeometryIsStableRejection(t *testing.T) {
+	backend := desktopfake.New()
+	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+
+	rr := serveLease(t, s, http.MethodPost, "/v2/commands",
+		`{"action":"moveMouse","x":10,"y":20,"expected_generation":2}`, "", lease.LeaseID)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	var envelope api.ErrorResponse
+	if err := json.NewDecoder(rr.Body).Decode(&envelope); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if envelope.Error.Code != api.ErrorStaleGeometry || envelope.Outcome == nil ||
+		envelope.Outcome.Effect != api.OutcomeEffectNotStarted {
+		t.Fatalf("envelope = %#v", envelope)
+	}
+	if ops := inputOperations(backend); len(ops) != 0 {
+		t.Fatalf("operations = %#v, want no input", ops)
+	}
+}
+
+func TestV2BatchFailureReturnsTypedOutcome(t *testing.T) {
+	backend := desktopfake.New()
+	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+	backend.FailNext(desktopfake.OpClick, desktop.ErrUnavailable)
+	requestID := "typed-batch-failure"
+	body := `{"commands":[{"action":"click"},{"action":"click"}]}`
+	rr := serveRequestID(t, s, http.MethodPost, "/v2/commands/batch", body, "", lease.LeaseID, requestID)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	var envelope api.ErrorResponse
+	if err := json.NewDecoder(rr.Body).Decode(&envelope); err != nil {
+		t.Fatalf("decode batch error: %v", err)
+	}
+	if envelope.Outcome == nil ||
+		envelope.Outcome.Status != api.OutcomeStatusUnavailable || envelope.Outcome.FailedIndex != 0 ||
+		envelope.Outcome.RequestID != requestID || envelope.Outcome.LeaseID != lease.LeaseID {
+		t.Fatalf("envelope = %#v", envelope)
+	}
+}
+
+func TestV2CoordinateCommandRequiresGeneration(t *testing.T) {
+	backend := desktopfake.New()
+	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+	rr := serveLease(t, s, http.MethodPost, "/v2/commands", `{"action":"moveMouse","x":1,"y":2}`, "", lease.LeaseID)
+	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorGeometryRequired)
+	if ops := inputOperations(backend); len(ops) != 0 {
+		t.Fatalf("backend was called without generation: %#v", ops)
+	}
+}
+
+func TestV2OriginTargetedClick(t *testing.T) {
+	backend := desktopfake.New()
+	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+	rr := serveLease(t, s, http.MethodPost, "/v2/commands",
+		`{"action":"click","x":0,"y":0,"expected_generation":1}`, "", lease.LeaseID)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	ops := inputOperations(backend)
+	if len(ops) != 2 || ops[0].Name != desktopfake.OpMove || ops[0].Point != (desktop.Point{}) {
+		t.Fatalf("operations = %#v, want move to origin then click", ops)
 	}
 }

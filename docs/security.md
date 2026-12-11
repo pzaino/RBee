@@ -66,7 +66,10 @@ Rules:
   and `input.keyboard`;
 - the file must be restricted from group and other users (`0600` or stricter on
   Unix-like systems);
-- files over 1 MiB are rejected.
+- files over 1 MiB are rejected;
+- the opened descriptor, not only its path, is checked for regular-file type,
+  size and permissions. Trusted secret-manager symlinks are allowed, but the
+  resolved descriptor must satisfy the same rules.
 
 Only the SHA-256 digest of a bearer token is stored. Bearer tokens must be at
 least 32 bytes. Generate a token with a cryptographic random source and compute
@@ -79,6 +82,14 @@ printf '%s' "$token" | sha256sum | cut -d' ' -f1
 
 Deliver the token to the authorised client over a trusted channel. Do not place
 it in configuration, command-line flags, browser page context or logs.
+
+TLS private key files must also be regular, non-empty, bounded and restricted
+from group/other users on Unix-like systems. Certificate, key and CA files are
+read through validated descriptors before parsing; PEM material is size-bounded.
+
+Duplicate `Authorization`, `X-RBee-Lease-ID` or `X-RBee-Request-ID` headers are
+rejected rather than selecting one value. This prevents ambiguous identity or
+lease selection at the HTTP boundary.
 
 ## Authentication
 
@@ -119,10 +130,12 @@ material is never logged.
 ## Rate limiting
 
 The command and management routes are admitted in three stages. A source-keyed
-limiter is applied before authentication; independent per-principal and shared
-global budgets are charged after syntax, authorization, lease and request-ID
-checks. Malformed, unauthorized or rejected work therefore does not consume an
-authenticated budget. A rejected request receives 429 and never reaches the
+limiter and a fixed global cap are applied before authentication; authenticated
+native work is reserved after syntax, authorization, lease-header and
+request-ID checks. A reservation is cancelled when the executor rejects the
+submission or the request is a replay/coalesced duplicate, so malformed,
+unauthorized, invalid-lease, queue-full and duplicate work does not consume the
+native-work budget. A rejected request receives 429 and never reaches the
 desktop backend.
 
 A single command costs one work unit and a batch costs its command count, so a
@@ -130,6 +143,13 @@ batch cannot bypass the per-principal or global budget. The principal and global
 reservations are taken together: if the global budget denies the work, the
 principal reservation is cancelled. The configured burst must cover the largest
 batch an operator intends to admit.
+
+Lease acquisition, renewal, release, status, capabilities and outcome
+reconciliation use a separate bounded control budget (5/s per principal, burst
+5; 50/s global, burst 50). Recovery and reconciliation therefore remain
+available while native work is saturated. Keyed rate tables are bounded; a full
+table with no expired entries rejects new keys fail-closed rather than evicting
+an active bucket.
 
 The source key is the TCP peer address. `X-Forwarded-For`, `X-Real-IP` and
 similar forwarding headers are not trusted, because the listener is not placed
@@ -267,11 +287,15 @@ no other lease exists and the executor is ready. Acquisition is refused while a
 previous lease is releasing, even if its active job has already stopped.
 
 Release first marks the lease `releasing`, cancels queued jobs and requests
-cancellation of the active native call. It then waits for native quiescence and
-runs desktop cleanup before clearing the lease. A new principal cannot acquire
-the desktop before that cleanup succeeds. Cleanup failure or unconfirmed
-quiescence faults the executor, retains a failed lease record and requires
-supervised recovery. Lease expiry follows the same path.
+cancellation of the active native call. It enqueues the one privileged cleanup
+job on the same serial worker that owns probe, geometry and input; no caller or
+second goroutine calls cleanup directly. The lease is cleared only after that
+job completes successfully. A new principal cannot acquire the desktop before
+cleanup succeeds. Cleanup failure, cleanup timeout or unconfirmed quiescence
+faults the executor, retains a failed lease record and requires supervised
+recovery. Expiry and shutdown follow the same single-cleanup path. A
+non-cooperative cleanup can only be bounded for the observer; CGO cannot be
+forcibly stopped.
 
 A caller disconnect does not abandon release: the executor completes the
 bounded release operation even when the HTTP request context is cancelled. The
@@ -300,12 +324,15 @@ command timeout even after the client disconnects. Non-idempotent requests keep
 the cooperative cancellation behaviour.
 
 The registry is bounded by `execution.outcome_capacity` and
-`execution.outcome_retention`. Only terminal outcomes expire; in-flight requests
-remain until they finish or fault. When capacity is reached, the oldest terminal
-outcome is evicted; if every retained request is in flight, a new identifier is
-shed with 503 and `Retry-After: 1`. Eviction or retention expiry means a later
-reuse of the identifier can execute again. This is at-most-once within the
-retention window, not permanent exactly-once delivery.
+`execution.outcome_retention`. Records of the live lease are never expired or
+evicted; in-flight requests remain protected until they finish or fault.
+Terminal records of a closed lease remain for the configured retention window,
+measured from release/failure or terminal completion, whichever is later. When
+capacity is reached and no closed-lease record has expired, a new unique
+identifier is shed with 503 and `Retry-After: 1` before any side effect.
+Protected records are not silently evicted. Retention expiry or restart means a
+later reuse of the identifier can execute again, so a missing outcome is not
+permission to repeat ambiguous work.
 
 `GET /v2/requests/{request_id}` requires `desktop.read`, applies the desktop
 grant, and only exposes records owned by the authenticated principal. A record
@@ -343,9 +370,10 @@ return 503. Geometry reads do not require or consume a lease.
 - Remote access is refused at startup; mTLS is currently loopback-only.
 - Leases are process-local and do not survive restart. A restart creates a new
   instance ID and begins a new lease generation.
-- Request-ID deduplication is opt-in and process-local. It provides no
-  cross-replica guarantee and forgets records on restart, retention expiry or
-  capacity eviction.
+- Request-ID deduplication is opt-in and process-local. Records of the live
+  lease are never expired or evicted. Closed-lease records are retained for the
+  configured window; capacity exhaustion rejects new identifiers rather than
+  silently dropping protection. Restart still forgets records.
 - The outcome registry is global rather than per-principal; one principal can
   evict another principal's terminal outcomes by consuming capacity. Per-client
   quotas remain future hardening.

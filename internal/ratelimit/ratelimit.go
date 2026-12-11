@@ -30,6 +30,14 @@ import (
 const (
 	maxTrackedKeys = 4096
 	keyIdleTimeout = 10 * time.Minute
+
+	controlPerPrincipal    = 5
+	controlPrincipalBurst  = 5
+	controlGlobalPerSecond = 50
+	controlGlobalBurst     = 50
+
+	preAuthGlobalPerSecond = 1000
+	preAuthGlobalBurst     = 1000
 )
 
 // Config describes the three admission stages. Every rate and burst must be
@@ -45,9 +53,38 @@ type Config struct {
 
 // Set implements the three admission stages. It is safe for concurrent use.
 type Set struct {
-	preAuth    *keyedLimiter
-	principals *keyedLimiter
-	global     *rate.Limiter
+	preAuth           *keyedLimiter
+	preAuthGlobal     *rate.Limiter
+	principals        *keyedLimiter
+	global            *rate.Limiter
+	controlPrincipals *keyedLimiter
+	controlGlobal     *rate.Limiter
+}
+
+// WorkReservation is a committed or cancellable admission reservation.
+type WorkReservation struct {
+	principal *rate.Reservation
+	global    *rate.Reservation
+	now       time.Time
+	once      sync.Once
+}
+
+// Commit keeps the reserved work budget.
+func (r *WorkReservation) Commit() {}
+
+// Cancel returns an unexecuted reservation to both budgets.
+func (r *WorkReservation) Cancel() {
+	if r == nil {
+		return
+	}
+	r.once.Do(func() {
+		if r.principal != nil {
+			r.principal.CancelAt(r.now)
+		}
+		if r.global != nil {
+			r.global.CancelAt(r.now)
+		}
+	})
 }
 
 // New validates the configuration and builds the admission stages.
@@ -63,18 +100,37 @@ func New(cfg Config) (*Set, error) {
 	}
 
 	return &Set{
-		preAuth:    newKeyedLimiter(cfg.PreAuthPerSecond, cfg.PreAuthBurst, keyIdleTimeout, maxTrackedKeys),
-		principals: newKeyedLimiter(cfg.PerPrincipalPerSecond, cfg.PerPrincipalBurst, keyIdleTimeout, maxTrackedKeys),
-		global:     rate.NewLimiter(cfg.GlobalPerSecond, cfg.GlobalBurst),
+		preAuth:           newKeyedLimiter(cfg.PreAuthPerSecond, cfg.PreAuthBurst, keyIdleTimeout, maxTrackedKeys),
+		preAuthGlobal:     rate.NewLimiter(preAuthGlobalPerSecond, preAuthGlobalBurst),
+		principals:        newKeyedLimiter(cfg.PerPrincipalPerSecond, cfg.PerPrincipalBurst, keyIdleTimeout, maxTrackedKeys),
+		global:            rate.NewLimiter(cfg.GlobalPerSecond, cfg.GlobalBurst),
+		controlPrincipals: newKeyedLimiter(controlPerPrincipal, controlPrincipalBurst, keyIdleTimeout, maxTrackedKeys),
+		controlGlobal:     rate.NewLimiter(controlGlobalPerSecond, controlGlobalBurst),
 	}, nil
 }
 
 // AllowPreAuth reports whether a source may proceed before authentication.
 func (s *Set) AllowPreAuth(source string) bool {
-	if s == nil || s.preAuth == nil {
+	if s == nil || s.preAuth == nil || s.preAuthGlobal == nil {
 		return false
 	}
-	return s.preAuth.allow(source)
+	now := time.Now()
+	sourceReservation := s.preAuth.reserveN(source, 1, now)
+	if sourceReservation == nil || !sourceReservation.OK() || sourceReservation.Delay() > 0 {
+		if sourceReservation != nil && sourceReservation.OK() {
+			sourceReservation.CancelAt(now)
+		}
+		return false
+	}
+	globalReservation := s.preAuthGlobal.ReserveN(now, 1)
+	if !globalReservation.OK() || globalReservation.Delay() > 0 {
+		sourceReservation.CancelAt(now)
+		if globalReservation.OK() {
+			globalReservation.CancelAt(now)
+		}
+		return false
+	}
+	return true
 }
 
 // AllowPrincipal reports whether an authenticated principal may proceed.
@@ -93,24 +149,24 @@ func (s *Set) AllowGlobal() bool {
 	return s.global.Allow()
 }
 
-// AllowWork admits one authenticated request weighted by the number of command
-// steps it will execute. It reserves the principal and global budgets together:
-// if the global budget denies the work, the principal reservation is cancelled
-// so a global shortage cannot consume a principal's budget.
-func (s *Set) AllowWork(principalID string, work int) (bool, string) {
+// ReserveWork admits one authenticated request weighted by the number of
+// command steps it will execute. The caller must Cancel when the work was not
+// accepted and Commit when it was. Principal and global reservations are
+// rolled back together.
+func (s *Set) ReserveWork(principalID string, work int) (func(), func(), bool, string) {
 	if s == nil || s.principals == nil || s.global == nil {
-		return false, "principal"
+		return nil, nil, false, "principal"
 	}
 	if work < 1 {
 		work = 1
 	}
 	now := time.Now()
 	principalReservation := s.principals.reserveN(principalID, work, now)
-	if !principalReservation.OK() || principalReservation.Delay() > 0 {
-		if principalReservation.OK() {
+	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
+		if principalReservation != nil && principalReservation.OK() {
 			principalReservation.CancelAt(now)
 		}
-		return false, "principal"
+		return nil, nil, false, "principal"
 	}
 	globalReservation := s.global.ReserveN(now, work)
 	if !globalReservation.OK() || globalReservation.Delay() > 0 {
@@ -118,9 +174,46 @@ func (s *Set) AllowWork(principalID string, work int) (bool, string) {
 		if globalReservation.OK() {
 			globalReservation.CancelAt(now)
 		}
-		return false, "global"
+		return nil, nil, false, "global"
 	}
+	reservation := &WorkReservation{principal: principalReservation, global: globalReservation, now: now}
+	return reservation.Commit, reservation.Cancel, true, ""
+}
+
+// AllowWork is the non-cancellable form used by tests and simple callers.
+func (s *Set) AllowWork(principalID string, work int) (bool, string) {
+	commit, _, allowed, stage := s.ReserveWork(principalID, work)
+	if !allowed {
+		return false, stage
+	}
+	commit()
 	return true, ""
+}
+
+// AllowControl admits a bounded control operation such as lease release,
+// renewal, status or outcome reconciliation. Control capacity is independent of
+// native work so saturation cannot starve recovery or reconciliation.
+func (s *Set) AllowControl(principalID string) bool {
+	if s == nil || s.controlPrincipals == nil || s.controlGlobal == nil {
+		return false
+	}
+	now := time.Now()
+	principalReservation := s.controlPrincipals.reserveN(principalID, 1, now)
+	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
+		if principalReservation != nil && principalReservation.OK() {
+			principalReservation.CancelAt(now)
+		}
+		return false
+	}
+	globalReservation := s.controlGlobal.ReserveN(now, 1)
+	if !globalReservation.OK() || globalReservation.Delay() > 0 {
+		principalReservation.CancelAt(now)
+		if globalReservation.OK() {
+			globalReservation.CancelAt(now)
+		}
+		return false
+	}
+	return true
 }
 
 func validLimit(limit rate.Limit) bool {
@@ -154,14 +247,22 @@ func newKeyedLimiter(limit rate.Limit, burst int, ttl time.Duration, maxKeys int
 }
 
 func (k *keyedLimiter) allow(key string) bool {
-	return k.entry(key).Allow()
+	limiter, ok := k.entry(key)
+	if !ok {
+		return false
+	}
+	return limiter.Allow()
 }
 
 func (k *keyedLimiter) reserveN(key string, n int, now time.Time) *rate.Reservation {
-	return k.entry(key).ReserveN(now, n)
+	limiter, ok := k.entry(key)
+	if !ok {
+		return nil
+	}
+	return limiter.ReserveN(now, n)
 }
 
-func (k *keyedLimiter) entry(key string) *rate.Limiter {
+func (k *keyedLimiter) entry(key string) (*rate.Limiter, bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
@@ -171,14 +272,14 @@ func (k *keyedLimiter) entry(key string) *rate.Limiter {
 		if len(k.entries) >= k.maxKeys {
 			k.removeExpiredLocked(now)
 			if len(k.entries) >= k.maxKeys {
-				k.removeOldestLocked()
+				return nil, false
 			}
 		}
 		entry = &keyedEntry{limiter: rate.NewLimiter(k.limit, k.burst)}
 		k.entries[key] = entry
 	}
 	entry.lastSeen = now
-	return entry.limiter
+	return entry.limiter, true
 }
 
 // removeExpiredLocked drops entries idle for at least the configured TTL. A
@@ -191,26 +292,5 @@ func (k *keyedLimiter) removeExpiredLocked(now time.Time) {
 		if now.Sub(entry.lastSeen) >= k.ttl {
 			delete(k.entries, key)
 		}
-	}
-}
-
-// removeOldestLocked evicts the least recently seen entry when the key table
-// is full of active entries. This bounds memory at the cost of forgetting the
-// oldest bucket under heavy key churn.
-func (k *keyedLimiter) removeOldestLocked() {
-	var (
-		oldestKey string
-		oldest    time.Time
-		found     bool
-	)
-	for key, entry := range k.entries {
-		if !found || entry.lastSeen.Before(oldest) {
-			oldestKey = key
-			oldest = entry.lastSeen
-			found = true
-		}
-	}
-	if found {
-		delete(k.entries, oldestKey)
 	}
 }

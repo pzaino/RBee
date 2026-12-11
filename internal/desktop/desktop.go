@@ -31,6 +31,9 @@ var (
 	ErrInvalidInput = errors.New("desktop input rejected")
 	// ErrUncertain reports that a native call failed with an unknown effect.
 	ErrUncertain = errors.New("desktop input outcome uncertain")
+	// ErrStaleGeometry reports that a caller's expected geometry generation no
+	// longer matches the live display.
+	ErrStaleGeometry = errors.New("desktop geometry changed")
 )
 
 // Point is a native screen-space coordinate.

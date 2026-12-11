@@ -108,10 +108,17 @@ The executor owns:
 one queue slot but one absolute budget for all of its steps. Steps within an
 accepted batch run contiguously; another request cannot interleave between them.
 
-Before each command step the worker checks cancellation, the absolute deadline
-and the lease generation. A job admitted under a lease cannot continue after
-that lease has been released, expired or replaced. A completed outcome is
-published before the caller result is delivered.
+Before each command step, and before each native call inside a targeted click,
+the worker checks cancellation, the absolute deadline and the lease generation.
+A coordinate-dependent v2 command also checks its expected geometry generation
+through a live read on the same worker, and rechecks it after a move before
+dispatching the click. A job admitted under a lease cannot continue after that
+lease has been released, expired or replaced.
+
+Terminal outcomes are committed at one linearisation point under the executor
+mutex. The original caller, coalesced retries and the outcome registry all
+observe the same immutable status/effect/progress value; a late worker return
+cannot overwrite a timeout or fault outcome.
 
 The worker cannot be pre-empted by Go during a CGO/X11 call. If a native call
 remains active past the deadline, the executor faults and refuses replacement
@@ -132,12 +139,18 @@ retains recent released/failed records for status queries.
 
 Acquisition is refused unless the executor is ready and no lease or release is
 in progress. Release marks the lease `releasing`, drains queued work, cancels
-the active job and waits for native quiescence. The lease is cleared only after
-cleanup succeeds, so a new owner cannot inherit native state. Release failure or
-unconfirmed quiescence faults the executor and retains a `failed` record.
+the active job and enqueues the one privileged cleanup job on the serial worker.
+The lease is cleared only after that job completes successfully, so a new owner
+cannot inherit native state. Cleanup, probe, geometry and input cannot overlap;
+geometry is rejected while release/cleanup is reserved. Release failure,
+cleanup timeout or unconfirmed quiescence faults the executor and retains a
+`failed` record. The observer wait and cleanup deadline are separate; CGO cannot
+be forcibly stopped.
 
-Expiry follows the same path. Leases are process-local and do not survive a
-restart; the instance ID and generation begin anew.
+Expiry and shutdown follow the same cleanup job. Only one cleanup invocation can
+exist at a time; repeated/concurrent release calls observe the same terminal
+result. Leases are process-local and do not survive a restart; the instance ID
+and generation begin anew.
 
 ## Idempotency and outcomes
 
@@ -148,13 +161,21 @@ replaying a different request.
 
 Behaviour:
 
-- a terminal duplicate returns the recorded outcome without native input;
+- a record is bound to the originating principal, lease, generation, instance,
+  kind and command fingerprint;
+- a terminal duplicate with the same lease returns the recorded outcome without
+  native input;
 - an in-flight duplicate waits for the original result;
-- a conflicting fingerprint returns `409 request_id_conflict`;
+- a conflicting fingerprint, request kind or lease returns
+  `409 request_id_conflict`;
 - accepted idempotent jobs are detached from client cancellation but keep the
   absolute command deadline;
-- terminal outcomes are retained for a configured duration and bounded count;
-- expired or evicted identifiers may execute again.
+- records of the live lease are never expired or evicted;
+- terminal closed-lease records are retained for a configured duration and
+  bounded count;
+- capacity exhaustion rejects a new identifier instead of evicting protected
+  records; after clean retention expiry or restart an identifier may execute
+  again, with no cross-lease guarantee.
 
 The registry is process-local and is consulted before lease validity, so a
 completed outcome can be replayed after release or a fault. `GET
@@ -163,15 +184,20 @@ completed outcome can be replayed after release or a fault. `GET
 ## Rate and work admission
 
 The pre-authentication stage keys by TCP source. After syntax, authorization,
-lease and request-ID checks, the authenticated stages charge work units:
+lease-header and request-ID checks, native work is reserved:
 
 - one command = one unit;
 - one batch = its command count;
-- one lease/capability/geometry/outcome request = one unit.
+- one geometry read = one unit.
 
-Principal and global reservations are made together. If global admission fails,
-the principal reservation is cancelled. Keyed limiter state is bounded; idle
-entries are reclaimed at capacity.
+The reservation is cancelled if the executor rejects the submission or the
+request is a replay/coalesced duplicate. Principal and global reservations are
+made together; if global admission fails, the principal reservation is
+cancelled. Lease acquisition, renewal, release, status, capabilities and
+outcome reconciliation use a separate bounded control budget so recovery
+remains available during native-work saturation. Pre-authentication admission
+has a per-source budget plus a fixed global cap. Keyed tables are bounded and
+fail closed when full of active keys rather than evicting an active bucket.
 
 ## Readiness, faults and shutdown
 

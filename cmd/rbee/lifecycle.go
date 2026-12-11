@@ -23,10 +23,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"time"
 
 	"github.com/pzaino/RBee/internal/config"
+	"github.com/pzaino/RBee/internal/security"
 )
 
 func newHTTPServer(cfg config.Config, handler http.Handler) *http.Server {
@@ -51,23 +51,19 @@ func loadTLSConfig(cfg config.SecurityConfig) (*tls.Config, error) {
 	case "local_token":
 		return nil, nil
 	case "tls_token":
-		certificate, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		certificate, err := security.LoadTLSCertificate(cfg.CertFile, cfg.KeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("load TLS key pair: %w", err)
+			return nil, err
 		}
 		return tlsConfigForCertificate(certificate), nil
 	case "mtls":
-		certificate, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		certificate, err := security.LoadTLSCertificate(cfg.CertFile, cfg.KeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("load TLS key pair: %w", err)
+			return nil, err
 		}
-		caPEM, err := os.ReadFile(cfg.CAFile)
+		pool, err := security.LoadCertPool(cfg.CAFile, "client CA")
 		if err != nil {
-			return nil, fmt.Errorf("read client CA: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caPEM) {
-			return nil, fmt.Errorf("client CA contains no certificates")
+			return nil, err
 		}
 		return mtlsConfigForCertificate(certificate, pool), nil
 	default:

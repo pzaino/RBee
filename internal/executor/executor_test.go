@@ -506,8 +506,8 @@ func TestStuckBackendFaultsAndDoesNotStartAnotherCall(t *testing.T) {
 	if ops := backend.Operations(); len(ops) != 2 || ops[1].Name != desktopfake.OpMove {
 		t.Fatalf("operations = %#v, want probe and stuck call", ops)
 	}
-	if err := exec.Cleanup(waitCtx); err != nil {
-		t.Fatalf("Cleanup after fault: %v", err)
+	if err := exec.Cleanup(waitCtx); err == nil {
+		t.Fatal("Cleanup after a fault unexpectedly reported confirmed cleanup")
 	}
 }
 
@@ -527,6 +527,9 @@ func TestDisplayLossFaultsExecutor(t *testing.T) {
 	waitForState(t, exec, StateFaulted)
 	if _, err := submitTest(exec, context.Background(), []api.Command{{Action: api.ActionClick}}, "after"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Submit after display loss error = %v, want ErrUnavailable", err)
+	}
+	if _, err := exec.RenewLease("test", testLeaseIDs[exec]); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("RenewLease after fault error = %v, want ErrUnavailable", err)
 	}
 }
 

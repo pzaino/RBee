@@ -192,7 +192,7 @@ func TestRequestReplayAfterLeaseRelease(t *testing.T) {
 	}
 }
 
-func TestRequestOutcomeRetentionAndCapacityBounds(t *testing.T) {
+func TestRequestProtectionUnderLiveLeaseAndClosedRetention(t *testing.T) {
 	backend := desktopfake.New()
 	backend.SetInfo(testGeometry())
 	cfg := testExecutorConfig(2, time.Second)
@@ -209,80 +209,62 @@ func TestRequestOutcomeRetentionAndCapacityBounds(t *testing.T) {
 	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID, metaOne); err != nil {
 		t.Fatalf("first request: %v", err)
 	}
+	time.Sleep(40 * time.Millisecond)
+	if record, found := exec.RequestOutcome("engine-a", metaOne.ID); !found || !record.Terminal {
+		t.Fatal("live-lease request was expired or evicted")
+	}
+
+	metaTwo := testRequestMeta("request-two", api.RequestKindSingle, commands)
+	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID, metaTwo); !errors.Is(err, ErrOutcomeCapacity) {
+		t.Fatalf("capacity error = %v, want ErrOutcomeCapacity", err)
+	}
+	if record, found := exec.RequestOutcome("engine-a", metaOne.ID); !found || !record.Terminal {
+		t.Fatal("protected request was removed by capacity pressure")
+	}
+
+	if _, err := exec.ReleaseLease(context.Background(), "engine-a", lease.ID); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
 	if _, found := exec.RequestOutcome("engine-a", metaOne.ID); !found {
-		t.Fatal("completed request was not retained")
+		t.Fatal("closed-lease request was not retained")
 	}
 	time.Sleep(40 * time.Millisecond)
 	if _, found := exec.RequestOutcome("engine-a", metaOne.ID); found {
-		t.Fatal("expired request was still retained")
+		t.Fatal("closed-lease request did not expire after retention")
 	}
+}
 
-	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID, metaOne); err != nil {
-		t.Fatalf("request after retention: %v", err)
+func TestInFlightRequestProtectsCapacity(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	cfg := testExecutorConfig(2, time.Second)
+	cfg.OutcomeCapacity = 1
+	exec := newLeaseExecutor(t, backend, cfg)
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
 	}
-	metaTwo := testRequestMeta("request-two", api.RequestKindSingle, commands)
-	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID, metaTwo); err != nil {
-		t.Fatalf("second request: %v", err)
-	}
-	if _, found := exec.RequestOutcome("engine-a", metaOne.ID); found {
-		t.Fatal("oldest outcome was not evicted at capacity")
-	}
-	if _, found := exec.RequestOutcome("engine-a", metaTwo.ID); !found {
-		t.Fatal("new outcome was not retained")
-	}
-
+	commands := []api.Command{{Action: api.ActionClick}}
 	block := backend.BlockNext(desktopfake.OpClick)
 	defer block.Release()
-	inFlight := testRequestMeta("request-three", api.RequestKindSingle, commands)
 	done := make(chan error, 1)
 	go func() {
-		_, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID, inFlight)
+		_, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID,
+			testRequestMeta("in-flight-capacity", api.RequestKindSingle, commands))
 		done <- err
 	}()
 	waitForStarted(t, block.Started())
-	blocked := testRequestMeta("request-four", api.RequestKindSingle, commands)
-	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID, blocked); !errors.Is(err, ErrOutcomeCapacity) {
+
+	metaTwo := testRequestMeta("request-two", api.RequestKindSingle, commands)
+	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID, metaTwo); !errors.Is(err, ErrOutcomeCapacity) {
 		t.Fatalf("capacity error = %v, want ErrOutcomeCapacity", err)
 	}
 	block.Release()
 	if err := <-done; err != nil {
 		t.Fatalf("in-flight request: %v", err)
 	}
-}
-
-func TestRequestIDSpaceIsScopedToPrincipal(t *testing.T) {
-	backend := desktopfake.New()
-	backend.SetInfo(testGeometry())
-	exec := newLeaseExecutor(t, backend, testExecutorConfig(2, time.Second))
-	firstLease, err := exec.AcquireLease("engine-a")
-	if err != nil {
-		t.Fatalf("AcquireLease engine-a: %v", err)
-	}
-	commands := []api.Command{{Action: api.ActionClick}}
-	meta := testRequestMeta("shared-request", api.RequestKindSingle, commands)
-	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", firstLease.ID, meta); err != nil {
-		t.Fatalf("engine-a request: %v", err)
-	}
-	if _, err := exec.ReleaseLease(context.Background(), "engine-a", firstLease.ID); err != nil {
-		t.Fatalf("ReleaseLease engine-a: %v", err)
-	}
-	secondLease, err := exec.AcquireLease("engine-b")
-	if err != nil {
-		t.Fatalf("AcquireLease engine-b: %v", err)
-	}
-	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-b", secondLease.ID, meta); err != nil {
-		t.Fatalf("engine-b request: %v", err)
-	}
-	if ops := inputOperations(backend); len(ops) != 2 {
-		t.Fatalf("operations = %#v, want both principals to execute", ops)
-	}
-	recordA, found := exec.RequestOutcome("engine-a", meta.ID)
-	if !found || recordA.Outcome.Status != StatusCompleted {
-		t.Fatalf("engine-a record = %#v, found = %v", recordA, found)
-	}
-	recordB, found := exec.RequestOutcome("engine-b", meta.ID)
-	if !found || recordB.Outcome.Status != StatusCompleted {
-		t.Fatalf("engine-b record = %#v, found = %v", recordB, found)
+	if _, found := exec.RequestOutcome("engine-a", "in-flight-capacity"); !found {
+		t.Fatal("in-flight request record was lost")
 	}
 }
 
@@ -371,5 +353,140 @@ func TestLeaseReleaseRecordsQueuedRequestOutcome(t *testing.T) {
 	if !found || !record.Terminal || record.Outcome.Status != StatusUnavailable ||
 		record.Outcome.Total != 1 || record.Outcome.Effect != EffectNotStarted {
 		t.Fatalf("queued outcome = %#v, found = %v", record, found)
+	}
+}
+
+func TestFencedOutcomeIsSingleAndReplayable(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newProbedExecutor(t, backend, 2, 200*time.Millisecond)
+	commands := []api.Command{{Action: api.ActionMoveMouse, X: 1, Y: 1}}
+	meta := testRequestMeta("fenced-request", api.RequestKindSingle, commands)
+	block := backend.BlockNextNonCooperative(desktopfake.OpMove)
+	defer block.Release()
+
+	outcome, err := exec.SubmitLeaseRequest(context.Background(), commands, "test", testLeaseIDs[exec], meta)
+	if err != nil {
+		t.Fatalf("SubmitLeaseRequest: %v", err)
+	}
+	if outcome.Status != StatusTimeout {
+		t.Fatalf("outcome = %#v, want timeout", outcome)
+	}
+	replay, err := exec.SubmitLeaseRequest(context.Background(), commands, "test", testLeaseIDs[exec], meta)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if replay.Status != outcome.Status || !replay.Replayed {
+		t.Fatalf("replay = %#v, want same timeout with Replayed", replay)
+	}
+	record, found := exec.RequestOutcome("test", meta.ID)
+	if !found || !record.Terminal || record.Outcome.Status != outcome.Status {
+		t.Fatalf("record = %#v, found = %v", record, found)
+	}
+	block.Release()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = exec.Wait(waitCtx)
+}
+
+func TestReplayWithDifferentLeaseIsConflict(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, backend, testExecutorConfig(2, time.Second))
+	firstLease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease first: %v", err)
+	}
+	commands := []api.Command{{Action: api.ActionClick}}
+	meta := testRequestMeta("lease-bound-request", api.RequestKindSingle, commands)
+	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", firstLease.ID, meta); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", "arbitrary-lease", meta); !errors.Is(err, ErrRequestConflict) {
+		t.Fatalf("arbitrary lease replay error = %v, want ErrRequestConflict", err)
+	}
+	if _, err := exec.ReleaseLease(context.Background(), "engine-a", firstLease.ID); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	secondLease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease second: %v", err)
+	}
+	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", secondLease.ID, meta); !errors.Is(err, ErrRequestConflict) {
+		t.Fatalf("new lease replay error = %v, want ErrRequestConflict", err)
+	}
+	if ops := inputOperations(backend); len(ops) != 1 {
+		t.Fatalf("operations = %#v, want only the original execution", ops)
+	}
+}
+
+func TestRequestOutcomeIncludesLeaseIdentity(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, backend, testExecutorConfig(2, time.Second))
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	commands := []api.Command{{Action: api.ActionClick}}
+	meta := testRequestMeta("identity-request", api.RequestKindSingle, commands)
+	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", lease.ID, meta); err != nil {
+		t.Fatalf("SubmitLeaseRequest: %v", err)
+	}
+	record, found := exec.RequestOutcome("engine-a", meta.ID)
+	if !found {
+		t.Fatal("outcome not found")
+	}
+	if record.LeaseID != lease.ID || record.LeaseGeneration != lease.Generation || record.InstanceID != exec.InstanceID() {
+		t.Fatalf("identity = %#v, lease = %#v", record, lease)
+	}
+}
+
+func TestStaleLeaseCannotExecuteAfterRecordPurge(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	cfg := testExecutorConfig(2, time.Second)
+	cfg.OutcomeRetention = 20 * time.Millisecond
+	exec := newLeaseExecutor(t, backend, cfg)
+	firstLease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	commands := []api.Command{{Action: api.ActionClick}}
+	meta := testRequestMeta("purged-stale-request", api.RequestKindSingle, commands)
+	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", firstLease.ID, meta); err != nil {
+		t.Fatalf("SubmitLeaseRequest: %v", err)
+	}
+	if _, err := exec.ReleaseLease(context.Background(), "engine-a", firstLease.ID); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if _, found := exec.RequestOutcome("engine-a", meta.ID); found {
+		t.Fatal("closed request did not expire")
+	}
+	if _, err := exec.SubmitLeaseRequest(context.Background(), commands, "engine-a", firstLease.ID, meta); !errors.Is(err, ErrLeaseNotFound) {
+		t.Fatalf("stale lease execution error = %v, want ErrLeaseNotFound", err)
+	}
+	if ops := inputOperations(backend); len(ops) != 1 {
+		t.Fatalf("operations = %#v, want no stale execution", ops)
+	}
+}
+
+func TestCancelledContextIsRejectedBeforeRecordCreation(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newProbedExecutor(t, backend, 2, time.Second)
+	commands := []api.Command{{Action: api.ActionClick}}
+	meta := testRequestMeta("cancelled-admission", api.RequestKindSingle, commands)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := exec.SubmitLeaseRequest(ctx, commands, "test", testLeaseIDs[exec], meta); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SubmitLeaseRequest error = %v, want context.Canceled", err)
+	}
+	if _, found := exec.RequestOutcome("test", meta.ID); found {
+		t.Fatal("cancelled request created a record")
+	}
+	if ops := inputOperations(backend); len(ops) != 0 {
+		t.Fatalf("operations = %#v, want none", ops)
 	}
 }

@@ -357,3 +357,207 @@ func TestLeaseLookupAndExpiredRenewalErrors(t *testing.T) {
 		t.Fatalf("SubmitLease expired error = %v, want ErrLeaseExpired", err)
 	}
 }
+
+func TestGeometryRejectedDuringRelease(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, backend, testExecutorConfig(2, time.Second))
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	block := backend.BlockNext(desktopfake.OpCleanup)
+	defer block.Release()
+	releaseDone := make(chan error, 1)
+	go func() {
+		_, err := exec.ReleaseLease(context.Background(), "engine-a", lease.ID)
+		releaseDone <- err
+	}()
+	waitForStarted(t, block.Started())
+
+	if _, err := exec.Geometry(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Geometry during release error = %v, want ErrUnavailable", err)
+	}
+	if active := backend.Active(); active > 1 {
+		t.Fatalf("active native calls = %d, want at most 1", active)
+	}
+	block.Release()
+	if err := <-releaseDone; err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if peak := backend.MaxActive(); peak > 1 {
+		t.Fatalf("peak native concurrency = %d, want 1", peak)
+	}
+}
+
+func TestNonCooperativeCleanupFailsReleaseClosed(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	cfg := testExecutorConfig(2, 50*time.Millisecond)
+	cfg.CleanupTimeout = 20 * time.Millisecond
+	exec := newLeaseExecutor(t, backend, cfg)
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	block := backend.BlockNextNonCooperative(desktopfake.OpCleanup)
+	releaseDone := make(chan error, 1)
+	go func() {
+		_, err := exec.ReleaseLease(context.Background(), "engine-a", lease.ID)
+		releaseDone <- err
+	}()
+	waitForStarted(t, block.Started())
+
+	select {
+	case err := <-releaseDone:
+		if !errors.Is(err, ErrLeaseReleaseUnconfirmed) {
+			t.Fatalf("ReleaseLease error = %v, want ErrLeaseReleaseUnconfirmed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReleaseLease did not return a bounded failure")
+	}
+	status, err := exec.LeaseStatus("engine-a", lease.ID)
+	if err != nil || status.State != LeaseStateFailed {
+		t.Fatalf("lease status = %#v, %v; want failed", status, err)
+	}
+	if _, err := exec.AcquireLease("engine-b"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("AcquireLease after cleanup failure error = %v, want ErrUnavailable", err)
+	}
+	if _, err := exec.Geometry(context.Background()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Geometry after cleanup failure error = %v, want ErrUnavailable", err)
+	}
+	if peak := backend.MaxActive(); peak > 1 {
+		t.Fatalf("peak native concurrency = %d, want 1", peak)
+	}
+	block.Release()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = exec.Wait(waitCtx)
+	if err := exec.Cleanup(waitCtx); err == nil {
+		t.Fatal("Cleanup after unconfirmed release reported success")
+	}
+}
+
+func TestConcurrentReleaseCleanupFailureIsConsistent(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, backend, testExecutorConfig(2, time.Second))
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	backend.FailNext(desktopfake.OpCleanup, errors.New("synthetic cleanup failure"))
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := exec.ReleaseLease(context.Background(), "engine-a", lease.ID)
+			results <- err
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-results; !errors.Is(err, ErrLeaseReleaseUnconfirmed) {
+			t.Fatalf("concurrent release error = %v, want ErrLeaseReleaseUnconfirmed", err)
+		}
+	}
+	status, err := exec.LeaseStatus("engine-a", lease.ID)
+	if err != nil || status.State != LeaseStateFailed {
+		t.Fatalf("lease status = %#v, %v; want failed", status, err)
+	}
+}
+
+func TestShutdownDuringCleanupDoesNotStartSecondCleanup(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	cfg := testExecutorConfig(2, 100*time.Millisecond)
+	cfg.CleanupTimeout = 50 * time.Millisecond
+	exec := newLeaseExecutor(t, backend, cfg)
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	block := backend.BlockNextNonCooperative(desktopfake.OpCleanup)
+	releaseDone := make(chan error, 1)
+	go func() {
+		_, err := exec.ReleaseLease(context.Background(), "engine-a", lease.ID)
+		releaseDone <- err
+	}()
+	waitForStarted(t, block.Started())
+	exec.BeginShutdown()
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	_ = exec.Wait(shortCtx)
+	shortCancel()
+	block.Release()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := exec.Wait(waitCtx); err != nil {
+		t.Fatalf("Wait after cleanup return: %v", err)
+	}
+	if err := <-releaseDone; !errors.Is(err, ErrLeaseReleaseUnconfirmed) {
+		t.Fatalf("ReleaseLease error = %v, want ErrLeaseReleaseUnconfirmed", err)
+	}
+	if err := exec.Cleanup(waitCtx); err == nil {
+		t.Fatal("Cleanup reported success after unconfirmed cleanup")
+	}
+	cleanupCalls := 0
+	for _, op := range backend.Operations() {
+		if op.Name == desktopfake.OpCleanup {
+			cleanupCalls++
+		}
+	}
+	if cleanupCalls != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", cleanupCalls)
+	}
+}
+
+func TestExpiryAndExplicitReleaseDoNotDuplicateCleanup(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	cfg := testExecutorConfig(2, time.Second)
+	cfg.LeaseDuration = 20 * time.Millisecond
+	exec := newLeaseExecutor(t, backend, cfg)
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	waitForLeaseState(t, exec, lease.ID, "engine-a", LeaseStateReleased)
+	if _, err := exec.RenewLease("engine-a", lease.ID); !errors.Is(err, ErrLeaseNotFound) && !errors.Is(err, ErrLeaseExpired) {
+		t.Fatalf("RenewLease after expiry error = %v", err)
+	}
+	released, err := exec.ReleaseLease(context.Background(), "engine-a", lease.ID)
+	if err != nil || released.State != LeaseStateReleased {
+		t.Fatalf("explicit release after expiry = %#v, %v", released, err)
+	}
+	if calls := cleanupOperations(backend); calls != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", calls)
+	}
+}
+
+func TestGeometryFloodDuringReleaseDoesNotStarveCleanup(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, backend, testExecutorConfig(4, time.Second))
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	block := backend.BlockNext(desktopfake.OpCleanup)
+	defer block.Release()
+	releaseDone := make(chan error, 1)
+	go func() {
+		_, err := exec.ReleaseLease(context.Background(), "engine-a", lease.ID)
+		releaseDone <- err
+	}()
+	waitForStarted(t, block.Started())
+	for i := 0; i < 10; i++ {
+		if _, err := exec.Geometry(context.Background()); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("geometry %d error = %v, want ErrUnavailable", i, err)
+		}
+	}
+	block.Release()
+	if err := <-releaseDone; err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if peak := backend.MaxActive(); peak > 1 {
+		t.Fatalf("peak native concurrency = %d, want 1", peak)
+	}
+}

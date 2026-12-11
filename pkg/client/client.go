@@ -95,6 +95,7 @@ type APIError struct {
 	Code       api.ErrorCode
 	Message    string
 	RetryAfter time.Duration
+	Outcome    *api.ExecutionOutcome
 }
 
 // Error implements error.
@@ -137,13 +138,13 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	if cfg.TLSConfig != nil && cfg.TLSConfig.InsecureSkipVerify {
-		return nil, fmt.Errorf("TLSConfig must not disable certificate verification")
+		return nil, fmt.Errorf("tls config must not disable certificate verification")
 	}
 	if cfg.HTTPClient != nil && cfg.TLSConfig != nil {
-		return nil, fmt.Errorf("HTTPClient and TLSConfig cannot be combined")
+		return nil, fmt.Errorf("http client and tls config cannot be combined")
 	}
 	if cfg.HTTPClient != nil && cfg.Timeout != 0 {
-		return nil, fmt.Errorf("Timeout applies only to the internal HTTP client")
+		return nil, fmt.Errorf("timeout applies only to the internal HTTP client")
 	}
 	if cfg.Timeout < 0 {
 		return nil, fmt.Errorf("timeout must not be negative")
@@ -218,7 +219,7 @@ func (c *Client) ExecuteV2(ctx context.Context, command api.Command) (api.Result
 
 // ExecuteV2WithRequestID sends one v2 command with an idempotency key.
 func (c *Client) ExecuteV2WithRequestID(ctx context.Context, command api.Command, requestID string) (api.Result, error) {
-	if err := command.Validate(); err != nil {
+	if err := command.ValidateV2(); err != nil {
 		return api.Result{}, err
 	}
 	if err := c.requireLease(); err != nil {
@@ -232,6 +233,18 @@ func (c *Client) ExecuteV2WithRequestID(ctx context.Context, command api.Command
 	if result.Status != api.StatusOK {
 		return api.Result{}, fmt.Errorf("%w: unexpected command status %q", ErrProtocol, result.Status)
 	}
+	if result.Outcome == nil {
+		return api.Result{}, fmt.Errorf("%w: v2 response has no typed outcome", ErrProtocol)
+	}
+	if err := validateOutcomeFields(*result.Outcome); err != nil {
+		return api.Result{}, err
+	}
+	if result.Outcome.Status != api.OutcomeStatusCompleted {
+		return api.Result{}, fmt.Errorf("%w: successful HTTP response carries %q outcome", ErrProtocol, result.Outcome.Status)
+	}
+	if requestID != "" && result.Outcome.RequestID != requestID {
+		return api.Result{}, fmt.Errorf("%w: outcome request id %q", ErrProtocol, result.Outcome.RequestID)
+	}
 	return result, nil
 }
 
@@ -244,7 +257,7 @@ func (c *Client) ExecuteBatchV2(ctx context.Context, commands []api.Command) (ap
 // key.
 func (c *Client) ExecuteBatchV2WithRequestID(ctx context.Context, commands []api.Command, requestID string) (api.BatchResult, error) {
 	request := api.BatchRequest{Commands: commands}
-	if err := request.Validate(); err != nil {
+	if err := request.ValidateV2(); err != nil {
 		return api.BatchResult{}, err
 	}
 	if err := c.requireLease(); err != nil {
@@ -258,6 +271,15 @@ func (c *Client) ExecuteBatchV2WithRequestID(ctx context.Context, commands []api
 	if err := validateBatchResult(result, len(commands)); err != nil {
 		return api.BatchResult{}, err
 	}
+	if result.Outcome == nil {
+		return api.BatchResult{}, fmt.Errorf("%w: v2 batch response has no typed outcome", ErrProtocol)
+	}
+	if err := validateOutcomeFields(*result.Outcome); err != nil {
+		return api.BatchResult{}, err
+	}
+	if requestID != "" && result.Outcome.RequestID != requestID {
+		return api.BatchResult{}, fmt.Errorf("%w: outcome request id %q", ErrProtocol, result.Outcome.RequestID)
+	}
 	return result, nil
 }
 
@@ -268,7 +290,7 @@ func (c *Client) AcquireLease(ctx context.Context) (api.LeaseDescriptor, error) 
 	if err := c.request(ctx, http.MethodPost, sessionsPath, struct{}{}, &lease, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
-	if err := validateLeaseDescriptor(lease); err != nil {
+	if err := validateLeaseDescriptor(lease, "", "leased"); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
 	return lease, nil
@@ -288,7 +310,7 @@ func (c *Client) RenewLease(ctx context.Context, leaseID string) (api.LeaseDescr
 	if err := c.request(ctx, http.MethodPut, path, struct{}{}, &lease, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
-	if err := validateLeaseDescriptor(lease); err != nil {
+	if err := validateLeaseDescriptor(lease, leaseID, "leased"); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
 	return lease, nil
@@ -308,7 +330,7 @@ func (c *Client) ReleaseLease(ctx context.Context, leaseID string) (api.LeaseDes
 	if err := c.request(ctx, http.MethodDelete, path, struct{}{}, &lease, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
-	if err := validateLeaseDescriptor(lease); err != nil {
+	if err := validateLeaseDescriptor(lease, leaseID, "released"); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
 	return lease, nil
@@ -328,7 +350,7 @@ func (c *Client) LeaseStatus(ctx context.Context, leaseID string) (api.LeaseDesc
 	if err := c.request(ctx, http.MethodGet, path, nil, &lease, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
-	if err := validateLeaseDescriptor(lease); err != nil {
+	if err := validateLeaseDescriptor(lease, leaseID, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
 	return lease, nil
@@ -415,14 +437,12 @@ func (c *Client) Outcome(ctx context.Context, requestID string) (api.RequestOutc
 	}
 
 	var outcome api.RequestOutcome
-	if err := c.request(ctx, http.MethodGet, requestsPath+url.PathEscape(requestID), nil, &outcome, ""); err != nil {
+	status, err := c.requestStatus(ctx, http.MethodGet, requestsPath+url.PathEscape(requestID), nil, &outcome, "")
+	if err != nil {
 		return api.RequestOutcome{}, err
 	}
-	if outcome.RequestID != requestID {
-		return api.RequestOutcome{}, fmt.Errorf("%w: outcome request id %q", ErrProtocol, outcome.RequestID)
-	}
-	if outcome.Status == "" {
-		return api.RequestOutcome{}, fmt.Errorf("%w: outcome has no status", ErrProtocol)
+	if err := validateRequestOutcome(outcome, requestID, status); err != nil {
+		return api.RequestOutcome{}, err
 	}
 	return outcome, nil
 }
@@ -430,10 +450,6 @@ func (c *Client) Outcome(ctx context.Context, requestID string) (api.RequestOutc
 // CloseIdleConnections closes idle connections held by the client transport.
 func (c *Client) CloseIdleConnections() {
 	c.httpClient.CloseIdleConnections()
-}
-
-func (c *Client) post(ctx context.Context, path string, payload, result any) error {
-	return c.postWithRequestID(ctx, path, payload, result, "")
 }
 
 func (c *Client) postWithRequestID(ctx context.Context, path string, payload, result any, requestID string) error {
@@ -447,21 +463,26 @@ func (c *Client) postWithRequestID(ctx context.Context, path string, payload, re
 }
 
 func (c *Client) request(ctx context.Context, method, path string, payload, result any, requestID string) error {
+	_, err := c.requestStatus(ctx, method, path, payload, result, requestID)
+	return err
+}
+
+func (c *Client) requestStatus(ctx context.Context, method, path string, payload, result any, requestID string) (int, error) {
 	if ctx == nil {
-		return fmt.Errorf("rbee request: nil context")
+		return 0, fmt.Errorf("rbee request: nil context")
 	}
 
 	var body io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
 		if err != nil {
-			return fmt.Errorf("encode rbee request: %w", err)
+			return 0, fmt.Errorf("encode rbee request: %w", err)
 		}
 		body = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
-		return fmt.Errorf("build rbee request: %w", err)
+		return 0, fmt.Errorf("build rbee request: %w", err)
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -480,25 +501,25 @@ func (c *Client) request(ctx context.Context, method, path string, payload, resu
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("rbee request failed: %w", err)
+		return 0, fmt.Errorf("rbee request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return fmt.Errorf("read rbee response: %w", err)
+		return 0, fmt.Errorf("read rbee response: %w", err)
 	}
 	if len(data) > maxResponseBytes {
-		return fmt.Errorf("%w: response exceeds %d bytes", ErrProtocol, maxResponseBytes)
+		return 0, fmt.Errorf("%w: response exceeds %d bytes", ErrProtocol, maxResponseBytes)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return newAPIError(resp, data)
+		return resp.StatusCode, newAPIError(resp, data)
 	}
 	if err := json.Unmarshal(data, result); err != nil {
-		return fmt.Errorf("%w: decode response: %v", ErrProtocol, err)
+		return resp.StatusCode, fmt.Errorf("%w: decode response: %v", ErrProtocol, err)
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 func validateLeaseID(leaseID string) error {
@@ -516,9 +537,113 @@ func validateLeaseID(leaseID string) error {
 	return nil
 }
 
-func validateLeaseDescriptor(lease api.LeaseDescriptor) error {
-	if lease.LeaseID == "" || lease.DesktopID == "" || lease.State == "" {
+func validateLeaseDescriptor(lease api.LeaseDescriptor, expectedID string, expectedState api.OutcomeStatus) error {
+	if lease.LeaseID == "" || lease.DesktopID == "" || lease.InstanceID == "" ||
+		lease.Generation == 0 || lease.State == "" || lease.ExpiresAt == "" {
 		return fmt.Errorf("%w: invalid lease response", ErrProtocol)
+	}
+	if expectedID != "" && lease.LeaseID != expectedID {
+		return fmt.Errorf("%w: lease id %q, want %q", ErrProtocol, lease.LeaseID, expectedID)
+	}
+	state := api.OutcomeStatus(lease.State)
+	switch state {
+	case api.OutcomeStatusCompleted, api.OutcomeStatusCancelled,
+		api.OutcomeStatusUnavailable, api.OutcomeStatusInProgress:
+		return fmt.Errorf("%w: invalid lease state %q", ErrProtocol, lease.State)
+	case "leased":
+		if expectedState != "" && expectedState != "leased" {
+			return fmt.Errorf("%w: lease state %q, want %q", ErrProtocol, lease.State, expectedState)
+		}
+	case "releasing":
+		if expectedState != "" && expectedState != "releasing" {
+			return fmt.Errorf("%w: lease state %q, want %q", ErrProtocol, lease.State, expectedState)
+		}
+	case "released":
+		if expectedState != "" && expectedState != "released" {
+			return fmt.Errorf("%w: lease state %q, want %q", ErrProtocol, lease.State, expectedState)
+		}
+	case "failed":
+		if expectedState != "" && expectedState != "failed" {
+			return fmt.Errorf("%w: lease state %q, want %q", ErrProtocol, lease.State, expectedState)
+		}
+	default:
+		return fmt.Errorf("%w: invalid lease state %q", ErrProtocol, lease.State)
+	}
+	if _, err := time.Parse(time.RFC3339, lease.ExpiresAt); err != nil {
+		return fmt.Errorf("%w: invalid lease expiry", ErrProtocol)
+	}
+	return nil
+}
+
+func validateRequestOutcome(outcome api.RequestOutcome, requestID string, status int) error {
+	if outcome.RequestID != requestID {
+		return fmt.Errorf("%w: outcome request id %q", ErrProtocol, outcome.RequestID)
+	}
+	if outcome.InstanceID == "" || outcome.LeaseID == "" || outcome.LeaseGeneration == 0 {
+		return fmt.Errorf("%w: outcome has no lease identity", ErrProtocol)
+	}
+	switch outcome.Status {
+	case string(api.OutcomeStatusInProgress):
+		if status != http.StatusAccepted {
+			return fmt.Errorf("%w: in-progress outcome returned HTTP %d", ErrProtocol, status)
+		}
+		if outcome.Effect != "" || outcome.Completed != 0 || outcome.Total != 0 || outcome.FailedIndex != -1 {
+			return fmt.Errorf("%w: inconsistent in-progress outcome", ErrProtocol)
+		}
+	case string(api.OutcomeStatusCompleted), string(api.OutcomeStatusFailed),
+		string(api.OutcomeStatusTimeout), string(api.OutcomeStatusCancelled),
+		string(api.OutcomeStatusUnavailable):
+		if status != http.StatusOK {
+			return fmt.Errorf("%w: terminal outcome returned HTTP %d", ErrProtocol, status)
+		}
+		if err := validateOutcomeFields(api.ExecutionOutcome{
+			Status:    api.OutcomeStatus(outcome.Status),
+			Effect:    api.OutcomeEffect(outcome.Effect),
+			Completed: outcome.Completed, Total: outcome.Total, FailedIndex: outcome.FailedIndex,
+			RequestID: outcome.RequestID, InstanceID: outcome.InstanceID,
+			LeaseID: outcome.LeaseID, LeaseGeneration: outcome.LeaseGeneration,
+			ErrorCode: outcome.ErrorCode,
+		}); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("%w: unknown outcome status %q", ErrProtocol, outcome.Status)
+	}
+	return nil
+}
+
+func validateOutcomeFields(outcome api.ExecutionOutcome) error {
+	switch outcome.Status {
+	case api.OutcomeStatusCompleted, api.OutcomeStatusFailed, api.OutcomeStatusTimeout,
+		api.OutcomeStatusCancelled, api.OutcomeStatusUnavailable:
+	default:
+		return fmt.Errorf("%w: invalid outcome status %q", ErrProtocol, outcome.Status)
+	}
+	switch outcome.Effect {
+	case api.OutcomeEffectNotStarted, api.OutcomeEffectDispatched,
+		api.OutcomeEffectPartial, api.OutcomeEffectUnknown:
+	default:
+		return fmt.Errorf("%w: invalid outcome effect %q", ErrProtocol, outcome.Effect)
+	}
+	if outcome.Total < 0 || outcome.Completed < 0 || outcome.Completed > outcome.Total {
+		return fmt.Errorf("%w: invalid outcome counts %d/%d", ErrProtocol, outcome.Completed, outcome.Total)
+	}
+	if outcome.FailedIndex < -1 || outcome.FailedIndex >= outcome.Total {
+		return fmt.Errorf("%w: invalid failed index %d", ErrProtocol, outcome.FailedIndex)
+	}
+	if outcome.InstanceID == "" || outcome.LeaseID == "" || outcome.LeaseGeneration == 0 {
+		return fmt.Errorf("%w: outcome has no lease identity", ErrProtocol)
+	}
+	if outcome.Status == api.OutcomeStatusCompleted && outcome.Effect != api.OutcomeEffectDispatched {
+		return fmt.Errorf("%w: completed outcome has effect %q", ErrProtocol, outcome.Effect)
+	}
+	if outcome.Status != api.OutcomeStatusCompleted && outcome.ErrorCode == "" {
+		return fmt.Errorf("%w: failed outcome has no stable error code", ErrProtocol)
+	}
+	if outcome.RequestID != "" {
+		if err := api.ValidateRequestID(outcome.RequestID); err != nil {
+			return fmt.Errorf("%w: %v", ErrProtocol, err)
+		}
 	}
 	return nil
 }
@@ -535,11 +660,17 @@ func newAPIError(resp *http.Response, data []byte) error {
 
 	var envelope api.ErrorResponse
 	if err := json.Unmarshal(data, &envelope); err == nil && envelope.Error.Code != "" {
+		if envelope.Outcome != nil {
+			if err := validateOutcomeFields(*envelope.Outcome); err != nil {
+				return fmt.Errorf("%w: invalid error outcome: %v", ErrProtocol, err)
+			}
+		}
 		return &APIError{
 			StatusCode: resp.StatusCode,
 			Code:       envelope.Error.Code,
 			Message:    envelope.Error.Message,
 			RetryAfter: retryAfter,
+			Outcome:    envelope.Outcome,
 		}
 	}
 	return &APIError{
@@ -684,10 +815,22 @@ func noRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+const maxRetryAfter = 24 * time.Hour
+
 func parseRetryAfter(value string) time.Duration {
-	seconds, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || seconds < 0 {
+	trimmed := strings.TrimSpace(value)
+	seconds, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(trimmed, "-") {
+			return maxRetryAfter
+		}
 		return 0
+	}
+	if seconds < 0 {
+		return 0
+	}
+	if seconds > int64(maxRetryAfter/time.Second) {
+		return maxRetryAfter
 	}
 	return time.Duration(seconds) * time.Second
 }

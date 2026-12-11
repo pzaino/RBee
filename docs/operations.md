@@ -123,7 +123,9 @@ RBee must run with:
 - `XAUTHORITY` pointing at a readable authority file, when the display uses
   one;
 - read access to the X socket and X authority;
-- no competing input automation on the same display.
+- no competing input automation on the same display;
+- restricted private key and credential files (`0600` or stricter) on Unix-like
+  systems, including the resolved target of any trusted secret-manager symlink.
 
 The service probes the display before readiness. A nonempty `DISPLAY` alone is
 not sufficient.
@@ -189,6 +191,10 @@ bodies, typed text, key names, credentials, tokens, raw backend errors or
 unknown action names. Lease identifiers are not logged; desktop and generation
 are recorded instead. Successful high-volume events are debug-level.
 
+Request outcomes include the process instance, lease and generation, so a
+missing or mismatched identity is visible. A missing outcome is not proof that
+no input occurred; do not automatically retry an ambiguous command.
+
 There is no metrics endpoint and no separate tamper-evident audit sink in this
 revision. Collect logs through the supervisor or platform logging layer.
 
@@ -207,7 +213,15 @@ Defaults:
 A single command costs one work unit and a batch costs its command count.
 `rate_limit.burst` and `rate_limit.global_burst` must be at least the largest
 batch the deployment intends to admit. A batch larger than the available burst
-is rejected with 429 as a whole.
+is rejected with 429 as a whole. Work reservations are cancelled when execution
+is rejected or a replay is served. Lease control and outcome reconciliation use
+a separate fixed control budget so they remain available while native work is
+saturated.
+
+V2 coordinate commands require `expected_generation` from
+`GET /v2/geometry`. Re-read geometry before constructing moves or targeted
+clicks; a stale generation is rejected with `409 stale_geometry`. Do not guess
+desktop offsets from browser viewport coordinates.
 
 The client's default request timeout is 20 seconds. If command or cleanup
 budgets are increased, increase the client timeout accordingly.

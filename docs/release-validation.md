@@ -1,171 +1,189 @@
 # Release validation
 
-This document records the validation performed for the current RBee release. It
-separates executed evidence from unverified conditions. The source revision is
-the committed baseline `4099a67db4bb71648e282594228637b829b82cd5` plus the
-documentation patch produced for this release.
+This document records the release-gate remediation performed on top of the
+reviewed baseline. It separates executed evidence from unverified conditions.
+The original checkout was not modified; all work and evidence are in an isolated
+clone.
 
-The original checkout was not modified. Validation ran in an isolated clone.
+## Baseline and environment
 
-## Environment
+| Item | Value |
+|---|---|
+| Reviewed baseline | `fa8ff21cdec0de2893b55c4f1864c5617a34a6ff` (`develop`) |
+| Prior reviewed revision | `e5df85a4ded3910c2caf42faa19f5d49d15c52ab` |
+| Toolchain | Go 1.26.11, `GOTOOLCHAIN=go1.26.11` |
+| Host | Linux amd64, CGO enabled |
+| Native libraries | X11/XTest development files, Xvfb, xdotool |
+| Original checkout | clean at baseline before and after this work |
+| CROWler checkout | read-only, not modified |
 
-- Platform: Linux amd64.
-- Go: 1.26.11, selected with `GOTOOLCHAIN=go1.26.11`.
-- CGO: enabled for the full and race suites.
-- X11: Xvfb 800x600x24 plus XTest development libraries.
-- No GitHub Actions execution from this environment.
-- No arm64 CGO-native or real VDI environment.
-- `govulncheck`, `staticcheck` and `shellcheck` were not installed.
+The repository-reported release validation at `4099a67` was treated as prior
+evidence, not as proof of the reviewed revision. The full baseline was rerun in
+the isolated worktree before edits.
 
-## Build and static checks
+## Baseline evidence
+
+- Baseline `go test ./...`, `go test -race ./...`,
+  `CGO_ENABLED=0 go test ./...`, `go vet ./...` and `go mod verify` passed.
+- The executor, request registry, lease lifecycle, server admission, API,
+  native adapter, client and lifecycle call graph were inspected.
+- The unsafe expectation in the former
+  `TestRequestOutcomeRetentionAndCapacityBounds` was replaced with tests that
+  protect live-lease records and retain closed-lease records.
+- Deterministic tests were added for cleanup/native mutual exclusion,
+  non-cooperative cleanup, concurrent release, expiry/release deduplication,
+  terminal outcome commitment, wrong-lease replay, live-lease TTL/capacity,
+  stale lease after purge, cancelled admission, targeted move/click checks,
+  stale geometry, duplicate headers, key permissions and typed outcomes.
+
+## Remediation summary
+
+| Finding | Status | Resolution |
+|---|---|---|
+| Live-lease registry protection | fixed | Records are bound to lease/generation/instance. Live-lease records are never expired or evicted. Closed-lease retention starts at max(release/failure, completion). Capacity rejection occurs before side effects; no protected eviction. |
+| Lease-bound replay validation | fixed | Replay/coalescing requires the originating lease ID and fingerprint. Different lease/kind/payload returns conflict. Original lease may reconcile after release; no stale execution. |
+| Serial cleanup exclusion | fixed | Cleanup is a privileged job on the serial worker. Geometry is rejected during release; no native operation overlaps cleanup. Probe, input, geometry and cleanup peak concurrency is one. |
+| Cleanup authority and bounded release | fixed | One cleanup authority; observer wait and cleanup deadline are separate. Non-cooperative cleanup yields a bounded unconfirmed result and fault; no handover or second cleanup. Concurrent release callers share the terminal result. |
+| Single terminal outcome commitment | fixed | `commitJobLocked` is the single terminal linearisation point. Original caller, registry, retries and fence observe one immutable outcome; late worker return cannot overwrite it. Fault transition stops timers, marks the lease failed, drains queued work and preserves active native ownership until return. |
+| Admission and dispatch rechecks | fixed | Already-cancelled/deadline-exhausted requests are rejected before record creation. Only accepted identified jobs detach cancellation. Lease/context are rechecked before every native call, including before the click of move+click. |
+| Coordinate generation guard | fixed | V2 coordinate commands require `expected_generation`. The worker reads live geometry immediately before move and again before click, validates bounds and rejects stale generations with `409 stale_geometry`. V1 rejects the v2-only field. |
+| SDK semantic validation | fixed | Lease responses validate requested ID, state, instance, generation and RFC3339 expiry. Outcomes validate status/effect/counts/index/identity/error code and HTTP 200/202 semantics. Retry-After overflow is clamped to 24h. |
+| Work reservation and control fairness | fixed | Native-work reservations are cancellable and rolled back on executor rejection or replay. Control operations use an independent bounded budget. Pre-authentication has a global cap; keyed tables fail closed when full rather than evicting active buckets. |
+| Secret and header hardening | fixed | Credentials and private keys are checked through opened descriptors, including Unix permissions and size. TLS PEM is read through validated descriptors. Duplicate Authorization/lease/request-ID headers are rejected. |
+| Typed v2 reconciliation | fixed | V2 success, accepted failure and batch responses carry typed outcomes with stable error code and instance/lease/generation identity. GET outcome carries the same identity. V1 response shapes are unchanged. Request IDs remain optional; a missing ID is explicitly non-reconcilable. |
+
+## Regression matrix
+
+| Scenario | Result | Evidence |
+|---|---|---|
+| geometry during cleanup | PASS | `TestGeometryRejectedDuringRelease` |
+| geometry flood during release | PASS | `TestGeometryFloodDuringReleaseDoesNotStarveCleanup` |
+| non-cooperative cleanup | PASS | `TestNonCooperativeCleanupFailsReleaseClosed` |
+| shutdown during non-cooperative cleanup | PASS | `TestShutdownDuringCleanupDoesNotStartSecondCleanup` |
+| concurrent release cleanup failure | PASS | `TestConcurrentReleaseCleanupFailureIsConsistent` |
+| expiry/release deduplication | PASS | `TestExpiryAndExplicitReleaseDoNotDuplicateCleanup`; timer/state checks |
+| fence vs worker completion | PASS | `TestFencedOutcomeIsSingleAndReplayable` |
+| late worker return | PASS | same fence test and non-cooperative cleanup tests |
+| faulted lease renewal | PASS | `TestDisplayLossFaultsExecutor` checks renew denial |
+| cancelled context before admission | PASS | `TestCancelledContextIsRejectedBeforeRecordCreation` |
+| disconnect after accepted submit | PASS | `TestIdempotentRequestCompletesAfterCallerCancellation` |
+| lease change between move and click | PASS | `TestTargetedClickRechecksLeaseBeforeClick` |
+| shutdown/release/expiry interleave | PASS | shutdown cleanup and expiry tests |
+| retry same ID after TTL with live lease | PASS | `TestRequestProtectionUnderLiveLeaseAndClosedRetention` |
+| full registry live records | PASS | same test; new ID rejected, protected record retained |
+| renewal extends protection | PASS by invariant | Live-lease records are protected independent of TTL; no renewal-specific purge |
+| full registry all in-flight | PASS | `TestInFlightRequestProtectsCapacity` |
+| closed-lease retained retry | PASS | `TestRequestReplayAfterLeaseRelease` |
+| same principal/new lease same ID | PASS | `TestReplayWithDifferentLeaseIsConflict` |
+| wrong nonempty lease replay | PASS | same test |
+| different principal query/replay | PASS | `TestRequestOutcomeIsScopedToPrincipal` |
+| expired record and stale lease | PASS | `TestStaleLeaseCannotExecuteAfterRecordPurge` |
+| concurrent identical retries | PASS | `TestInFlightRequestCoalesces`, reservation cancellation tests |
+| invalid lease/full queue/work failure | PASS | `TestRejectedExecutorSubmissionCancelsWorkReservation`; queue rejection cancels reservation |
+| work saturation/control traffic | PASS | `TestControlBudgetSurvivesWorkSaturation` |
+| v2 coordinate presence/origin | PASS | API target tests, `TestV2OriginTargetedClick` |
+| stale generation | PASS | `TestStaleExpectedGeometryRejectsCoordinateInput`, server stale tests |
+| geometry change after move | PASS | `TestTargetedClickRechecksGeometryBeforeClick` |
+| v1 coordinates and opt-in | PASS | `TestV1ClickStillIgnoresCoordinates`, v1 registration tests |
+| malformed lease responses | PASS | `TestLeaseDescriptorValidation`, client lifecycle tests |
+| invalid outcome fields | PASS | `TestOutcomeValidationRejectsInconsistentFields` |
+| timeout reconciliation | PASS | fenced outcome/read tests and typed v2 failure tests |
+| restart/missing outcome | PARTIAL | Process-local semantics documented; no restart-outcome persistence by design |
+| Retry-After overflow | PASS | `TestRetryAfterOverflowIsClamped` |
+| pre-auth churn/concurrent reservations | PASS | fail-closed key table and global pre-auth tests |
+| unsafe key/credential mode, duplicate headers | PASS | security permission tests and `TestDuplicateSecurityHeadersAreRejected` |
+| authz scopes across v1/v2/read/lease/outcome | PASS | Existing authorization/integration suites; no input on denial |
+| remote listener refusal | PASS | `startupPolicyError` tests; remote still refused |
+| native fixture/live smoke | PASS | Xvfb fixture and live v2 client run |
+| full suite/race/build/vet/scanners | PARTIAL | Suite/race/vet/build pass; staticcheck clean; govulncheck has pinned-Go findings; shellcheck unavailable |
+
+## Final commands and results
+
+All commands used `GOTOOLCHAIN=go1.26.11` unless marked otherwise.
 
 | Command | Result |
 |---|---|
+| `go version` | `go1.26.11 linux/amd64` |
+| `go env GOVERSION GOOS GOARCH CGO_ENABLED` | `go1.26.11 linux amd64 1` |
+| `git diff --check` | clean |
 | `gofmt -l cmd internal pkg integration` | clean |
-| `GOTOOLCHAIN=go1.26.11 go build ./...` | pass |
-| `GOTOOLCHAIN=go1.26.11 ./autobuild.sh all` | pass, produced `./bin/rbee` |
-| `GOTOOLCHAIN=go1.26.11 go mod tidy` | no changes |
-| `GOTOOLCHAIN=go1.26.11 go mod verify` | all modules verified |
-| `GOTOOLCHAIN=go1.26.11 go vet ./...` | pass |
-| `GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 go vet ./...` | pass |
-| `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/rbee` | pass |
-| `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/rbee` | pass |
+| `go mod verify` | all modules verified |
+| `go mod tidy` | only committed `golang.org/x/image` security upgrade; no unrelated dependency changes |
+| `go build ./...` | pass |
+| `./autobuild.sh all` | pass, `./bin/rbee` |
+| `go test ./...` | pass |
+| `go test -race ./...` | pass |
+| `go test -race -count=20 -timeout=10m ./internal/executor ./internal/server ./integration ./pkg/client ./internal/ratelimit` | pass |
+| `CGO_ENABLED=0 go test ./...` | pass |
+| `go vet ./...` and `CGO_ENABLED=0 go vet ./...` | pass |
+| Windows amd64 and linux/arm64 no-CGO builds | pass |
+| Native X11 fixture | pass on amd64 Xvfb |
+| Live v2 client | lease, geometry, targeted click, stale-generation rejection, batch, request-ID outcome, release, post-release rejection, SIGTERM 0 |
 
-The cross-builds validate the unsupported-target adapter only. They do not prove
-CGO-native arm64 input.
+Final test count: **347 top-level tests and 268 subtests**.
 
-## Test suites
-
-| Command | Result |
-|---|---|
-| `GOTOOLCHAIN=go1.26.11 go test ./...` | pass |
-| `GOTOOLCHAIN=go1.26.11 go test -race ./...` | pass |
-| `GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 go test ./...` | pass |
-| `go test -race -count=10` on executor, server, integration, client, ratelimit, strictjson, security and config | pass |
-
-Final test count: 316 top-level tests and 264 subtests.
-
-## Coverage
-
-`go test -coverprofile=... ./...` produced:
+Coverage:
 
 | Package | Statement coverage |
 |---|---:|
 | `internal/config` | 97.8% |
-| `internal/ratelimit` | 96.8% |
-| `pkg/api` | 92.8% |
-| `pkg/client` | 92.0% |
-| `internal/security` | 89.1% |
-| `internal/server` | 85.5% |
+| `internal/executor` | 79.1% |
+| `internal/ratelimit` | 88.1% |
+| `internal/security` | 79.8% |
+| `internal/server` | 83.5% |
 | `internal/strictjson` | 82.8% |
-| `internal/executor` | 79.8% |
-| **Total** | **82.2%** |
+| `pkg/api` | 83.8% |
+| `pkg/client` | 86.3% |
+| **Total** | **79.8%** |
 
-Coverage is evidence of exercised code, not proof of native correctness. The
-executor and native packages retain paths that require a real display or fault
-injection.
-
-## Cross-boundary tests
-
-The integration suite uses the real server, client, security loaders, rate
-limiter, HTTP/TLS/mTLS listeners and a fake desktop backend. It covers:
-
-- command and batch execution;
-- lease acquisition, conflict, release and post-release rejection;
-- request-ID replay, in-flight coalescing and conflict;
-- v2 targeted clicks, geometry and capabilities;
-- TLS bearer and mTLS certificate lifecycles;
-- authorization, authentication and rate admission failures.
-
-## Native X11 fixture
-
-```sh
-Xvfb :99 -screen 0 800x600x24 &
-DISPLAY=:99 RBEE_NATIVE_X11_TEST=1 \
-  GOTOOLCHAIN=go1.26.11 go test -tags nativex11 \
-  -run TestNativeX11Fixture -v ./internal/desktop/native
-```
-
-Result: pass on amd64. The fixture verifies display geometry, pointer movement,
-position verification, click delivery, map bounds rejection, exact printable
-ASCII typing and Enter delivery.
-
-One earlier Xvfb invocation failed during display startup with an EOF before the
-fixture ran; rerunning on a fresh display passed. The failure was environmental,
-not a source failure.
-
-## Live Xvfb smoke test
-
-A temporary credentials file and a v2-only configuration were used with an
-isolated Xvfb display. The real `pkg/client` performed:
-
-1. lease acquisition;
-2. targeted v2 click at `220,240`;
-3. geometry read;
-4. capabilities read;
-5. request-ID replay and outcome query;
-6. lease renewal;
-7. lease release;
-8. post-release command rejection.
-
-Observed:
-
-```text
-lease=<id> state=released generation=1
-geometry=800x600 generation=1
-api_versions=[v2] targeted=true
-outcome=completed effect=dispatched completed=1/1
-post_release=lease_required
-pointer=x:220 y:240
-v1-disabled=404 {"error":{"code":"not_found","message":"not found"}}
-rbee-exit=0
-```
-
-This verifies the v2 client, lease lifecycle, live geometry, targeted click,
-idempotency, post-release fencing and graceful `SIGTERM` exit.
-
-## Admission and strict parsing smoke test
-
-A live run with per-client burst 3 and a two-command batch:
-
-- lease acquisition consumed one work unit;
-- the two-command batch consumed two units and succeeded;
-- the next command returned 429;
-- the audit log recorded `scope=principal`, `work=1`.
-
-A credentials file with a duplicate `version` key and a configuration file with
-a duplicate `port` key both failed startup with `duplicate object key` and exit
-status 1.
+Coverage is not proof of native correctness or concurrency invariants; the
+controlled-channel tests provide the release-gate evidence.
 
 ## Patch applicability
 
-The documentation patch was generated from the isolated worktree against the
-committed base `4099a67db4bb71648e282594228637b829b82cd5`. It was applied to a
-fresh clone of that base with `git apply --check` and `git apply`; the full build,
-test, race, CGO-free, vet and module checks passed in the applied tree. The
-applied tree matched the worktree outside ignored build artifacts and the local
-progress record.
+The remediation patch was generated from the isolated worktree against the
+reviewed baseline `fa8ff21cdec0de2893b55c4f1864c5617a34a6ff` with
+`git diff --binary --full-index --no-ext-diff`. It was applied to a fresh clone
+of that baseline with `git apply --check` and `git apply`. The full test, race,
+CGO-free, vet, build, autobuild and module verification suite passed in the
+applied tree, and the applied tree matched the worktree outside ignored build
+artifacts and local progress notes.
 
-## Unverified conditions
+## Security scanning
 
-- **GitHub CI:** workflows were syntax-checked in earlier increments but not
-  executed on GitHub from this environment.
-- **arm64 CGO-native input:** the no-CGO arm64 build links the unsupported-target
-  adapter. RobotGo/XTEST runtime behaviour on arm64 was not exercised.
-- **Real VDI image:** the downstream CROWler/VDI image was not built or run.
-- **CROWler integration:** CROWler was not modified or executed against this
-  release.
-- **Remote deployment:** remote listeners are refused by design; remote TLS and
-  mTLS networking were not exercised beyond loopback.
-- **Security tooling:** `govulncheck`, `staticcheck` and `shellcheck` were
-  unavailable and are not reported as passing.
-- **Fault injection:** non-cooperative native calls, display hot-unplug and
-  supervisor recovery were covered by unit/fake tests, not a real VDI failure.
-- **Unicode input:** intentionally unsupported; printable ASCII only.
+- `staticcheck ./...` with a Go 1.26.11-built scanner: clean.
+- `govulncheck ./...` found four reachable findings at the baseline:
+  three standard-library `net/http` issues fixed in Go 1.26.12, and one
+  `golang.org/x/image` TIFF issue fixed in `v0.38.0`. The x/image dependency was
+  upgraded to `v0.38.0`; tests pass.
+- The three standard-library findings remain because the assignment pins Go
+  1.26.11. They require a maintainer decision to move to Go 1.26.12 or accept
+  the risk. The affected traces are in the loopback HTTP client/server; remote
+  exposure is refused and the service remains loopback-only.
+- `shellcheck` was not installed in the verified toolchain. No shell script
+  scanner result is claimed.
+- GitHub Actions were not executed from this environment. The reported push
+  workflow run was not independently confirmed.
+
+## Unverified conditions and blockers
+
+- Standard-library vulnerabilities fixed only in Go 1.26.12 remain. This is a
+  release-risk decision, not a pass.
+- arm64 CGO-native RobotGo/XTEST runtime and a real VDI image were not
+  available. The no-CGO cross-build is not native evidence.
+- CROWler was not modified or executed against this revision.
+- Remote listeners remain refused by design; TLS/mTLS over a real management
+  network and multi-container deployment were not exercised.
+- Fault injection uses the fake backend; real display hot-unplug and supervisor
+  reset were not exercised.
+- Request IDs remain optional. Missing/retained-expired outcomes are not proof
+  of no side effect, and there is no cross-restart exactly-once guarantee.
 
 ## Release decision
 
-The release is validated for loopback Linux X11 operation on amd64 with the
-documented security and operational limits. It is not validated for remote
-exposure, arm64 CGO-native operation or production VDI deployment without the
-downstream checks listed above.
+The P0 release blockers are fixed and the regression matrix passes for the
+tested loopback amd64 environment. The protocol and SDK now agree on typed
+reconciliation, lease identity, live geometry and work admission. The candidate
+is not a production release until the Go 1.26.12 vulnerability decision,
+arm64/native VDI evidence, CROWler migration and external CI are resolved by
+the maintainer.

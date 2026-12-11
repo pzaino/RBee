@@ -13,9 +13,9 @@ The current API is documented in [api.md](api.md). Configuration is documented i
 |---|---|---|
 | Command route | `POST /v1/rb` always present, no authentication | `POST /v2/commands` primary; v1 only when `api.enable_v1=true` |
 | Lease | None | Required exclusive lease on every command and batch |
-| Request IDs | None | Optional `X-RBee-Request-ID`, bounded deduplication and outcomes |
-| Click coordinates | Ignored | V2 targeted click; v1 still ignores coordinates |
-| Geometry | Cached only, no route | `GET /v2/geometry` live read |
+| Request IDs | None | Optional `X-RBee-Request-ID`, lease-bound deduplication and outcomes |
+| Click coordinates | Ignored | V2 targeted click with expected display generation; v1 still ignores coordinates |
+| Geometry | Cached only, no route | `GET /v2/geometry` live read and generation guard |
 | Security | Anonymous | Bearer token, TLS token or mTLS profile |
 | Rate admission | One per-request limiter | Pre-auth + per-principal/global work budgets |
 | Configuration | Flags only | Strict typed JSON + environment + explicit CLI overrides |
@@ -128,12 +128,18 @@ X-RBee-Lease-ID: <lease_id>
 X-RBee-Request-ID: <optional idempotency key>
 Content-Type: application/json
 
-{"action":"click","x":640,"y":480}
+{"action":"click","x":640,"y":480,"expected_generation":2}
 ```
 
 `moveMouse`, `click`, `right_click`, `type` and `keyTap` keep their names. V2
 targeted `click` and `right_click` move before clicking; v1 ignores supplied
 click coordinates. A partial target receives 400.
+
+V2 coordinate commands (`moveMouse`, or `click`/`right_click` with coordinates)
+require `expected_generation`, normally read from `GET /v2/geometry`. A missing
+generation returns `400 geometry_generation_required`; a stale generation
+returns `409 stale_geometry` with a typed outcome. V1 does not accept
+`expected_generation`.
 
 Batches move to `POST /v2/commands/batch`. They are authorized as a whole,
 execute sequentially and stop on the first execution failure. A batch costs its
@@ -146,9 +152,13 @@ with the same principal and exact request returns the recorded outcome instead
 of executing again. Reuse with a different request returns
 `409 request_id_conflict`.
 
-Retention is bounded. A retry after retention expiry, capacity eviction or
-restart can execute again. Do not reuse an identifier for a different logical
-operation.
+Records are bound to the originating lease and are never expired or evicted
+while that lease is live. After release/failure they are retained for the
+configured window. Capacity exhaustion rejects new unique identifiers rather
+than dropping protection. A retry with a different lease is a conflict. After
+clean closed-lease retention or restart the identifier can execute again; do not
+reuse an identifier for a different logical operation, and never treat a missing
+outcome as permission to repeat ambiguous work.
 
 ### 5. Use geometry
 
@@ -158,8 +168,10 @@ operation.
 ### 6. Handle outcomes
 
 `GET /v2/requests/{request_id}` returns `202 in_progress` while queued or
-executing, then the terminal status/effect/completed prefix. It is scoped to the
-owning principal.
+executing, then the terminal status/effect/completed prefix, stable error code
+and the originating instance/lease/generation. It is scoped to the owning
+principal. V2 execution responses carry the same typed outcome; inspect it
+rather than assuming a 2xx response means successful input.
 
 ## Go client migration
 

@@ -471,3 +471,17 @@ func TestCredentialsRejectDuplicateKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateKeyFilePermissionsAreValidated(t *testing.T) {
+	path := writeFile(t, "not-a-key", 0o644)
+	if _, err := readSecretFile(path, "private key", true); err == nil || !strings.Contains(err.Error(), "accessible") {
+		t.Fatalf("unsafe private key error = %v", err)
+	}
+	path = writeFile(t, "not-a-key", 0o600)
+	if _, err := readSecretFile(path, "private key", true); err != nil {
+		t.Fatalf("restricted private key rejected: %v", err)
+	}
+	if err := requirePrivateKeyFile(writeFile(t, "not-a-key", 0o640)); err == nil {
+		t.Fatal("requirePrivateKeyFile accepted group-readable key")
+	}
+}

@@ -176,7 +176,7 @@ func TestContractV2Surface(t *testing.T) {
 	defer httpServer.Close()
 
 	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
-	rr, body := leaseRequest(t, http.MethodPost, httpServer.URL+"/v2/commands", `{"action":"click","x":14,"y":15}`, fixture.full, leaseID, nil)
+	rr, body := leaseRequest(t, http.MethodPost, httpServer.URL+"/v2/commands", `{"action":"click","x":14,"y":15,"expected_generation":1}`, fixture.full, leaseID, nil)
 	if rr.StatusCode != http.StatusOK {
 		t.Fatalf("v2 command status = %d, body = %s", rr.StatusCode, body)
 	}
@@ -216,7 +216,7 @@ func TestContractV2BatchAndRequestID(t *testing.T) {
 
 	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
 	requestID := "v2-contract-request"
-	body := `{"commands":[{"action":"moveMouse","x":3,"y":4},{"action":"click","x":5,"y":6}]}`
+	body := `{"commands":[{"action":"moveMouse","x":3,"y":4,"expected_generation":1},{"action":"click","x":5,"y":6,"expected_generation":1}]}`
 	for i := 0; i < 2; i++ {
 		req, err := http.NewRequest(http.MethodPost, httpServer.URL+"/v2/commands/batch", strings.NewReader(body))
 		if err != nil {
@@ -282,6 +282,7 @@ func TestContractV2ClientLeaseLifecycle(t *testing.T) {
 
 	targeted := api.Command{Action: api.ActionClick}
 	targeted.SetTarget(14, 15)
+	targeted.SetExpectedGeneration(1)
 	if _, err := leased.ExecuteV2(context.Background(), targeted); err != nil {
 		t.Fatalf("ExecuteV2: %v", err)
 	}
@@ -724,7 +725,7 @@ func TestContractRateLimit(t *testing.T) {
 		PreAuthPerSecond:      rateLimitHuge,
 		PreAuthBurst:          1000,
 		PerPrincipalPerSecond: rateLimitTiny,
-		PerPrincipalBurst:     2,
+		PerPrincipalBurst:     1,
 		GlobalPerSecond:       rateLimitHuge,
 		GlobalBurst:           1000,
 	})
