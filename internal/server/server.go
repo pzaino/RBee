@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/pzaino/RBee/internal/authz"
+	"github.com/pzaino/RBee/internal/desktop"
 	"github.com/pzaino/RBee/internal/executor"
 	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/pkg/api"
@@ -53,6 +54,7 @@ type Execution interface {
 	RenewLease(string, string) (executor.Lease, error)
 	ReleaseLease(context.Context, string, string) (executor.Lease, error)
 	LeaseStatus(string, string) (executor.Lease, error)
+	Geometry(context.Context) (desktop.Info, error)
 	SubmitLeaseRequest(context.Context, []api.Command, string, string, executor.RequestMeta) (executor.Outcome, error)
 	RequestOutcome(string, string) (executor.RequestOutcome, bool)
 	BeginShutdown()
@@ -69,6 +71,7 @@ type Config struct {
 	MaxTextBytes          int
 	CommandTimeout        time.Duration
 	AuthScheme            string
+	EnableV1              bool
 }
 
 // Server owns the legacy HTTP routes, the injected desktop backend, the
@@ -84,6 +87,7 @@ type Server struct {
 	maxBatchCommands int
 	maxTextBytes     int
 	commandTimeout   time.Duration
+	enableV1         bool
 	slots            chan struct{}
 	mux              *http.ServeMux
 	handler          http.Handler
@@ -135,11 +139,17 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 		maxBatchCommands: cfg.MaxBatchCommands,
 		maxTextBytes:     cfg.MaxTextBytes,
 		commandTimeout:   cfg.CommandTimeout,
+		enableV1:         cfg.EnableV1,
 		slots:            make(chan struct{}, cfg.MaxConcurrentRequests),
 	}
 	s.mux = http.NewServeMux()
-	s.mux.Handle("/v1/rb", s.commandPipeline(http.HandlerFunc(s.commandHandler)))
-	s.mux.Handle("/v1/rb/batch", s.commandPipeline(http.HandlerFunc(s.batchHandler)))
+	if cfg.EnableV1 {
+		s.mux.Handle("/v1/rb", s.commandPipeline(http.HandlerFunc(s.commandHandler)))
+		s.mux.Handle("/v1/rb/batch", s.commandPipeline(http.HandlerFunc(s.batchHandler)))
+	}
+	s.mux.Handle("/v2/commands", s.commandPipeline(http.HandlerFunc(s.v2CommandHandler)))
+	s.mux.Handle("/v2/commands/batch", s.commandPipeline(http.HandlerFunc(s.v2BatchHandler)))
+	s.mux.Handle("/v2/geometry", s.commandPipeline(http.HandlerFunc(s.geometryHandler)))
 	s.mux.Handle("/v2/sessions", s.commandPipeline(http.HandlerFunc(s.createSessionHandler)))
 	s.mux.Handle("/v2/sessions/{lease_id}", s.commandPipeline(http.HandlerFunc(s.sessionHandler)))
 	s.mux.Handle("/v2/sessions/{lease_id}/lease", s.commandPipeline(http.HandlerFunc(s.renewSessionHandler)))
@@ -359,6 +369,14 @@ func isJSONContentType(value string) bool {
 }
 
 func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
+	s.handleCommand(w, r, false)
+}
+
+func (s *Server) v2CommandHandler(w http.ResponseWriter, r *http.Request) {
+	s.handleCommand(w, r, true)
+}
+
+func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) {
 	if !s.beginCommandRequest(w, r) {
 		return
 	}
@@ -374,6 +392,13 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 		s.logger.Debug("invalid command body", "error_class", "invalid_json")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
+	}
+	if !v2 {
+		cmd.ClearTarget()
+		if cmd.Action == api.ActionClick || cmd.Action == api.ActionRightClick {
+			cmd.X = 0
+			cmd.Y = 0
+		}
 	}
 	if err := cmd.ValidateWithLimits(api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true}); err != nil {
 		if errors.Is(err, api.ErrUnknownAction) {
@@ -402,7 +427,11 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	meta, ok := s.requestMeta(w, r, api.RequestKindSingle)
+	kind := api.RequestKindSingle
+	if v2 {
+		kind = api.RequestKindV2Single
+	}
+	meta, ok := s.requestMeta(w, r, kind)
 	if !ok {
 		return
 	}
@@ -462,6 +491,14 @@ func (s *Server) writeSubmitError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
+	s.handleBatch(w, r, false)
+}
+
+func (s *Server) v2BatchHandler(w http.ResponseWriter, r *http.Request) {
+	s.handleBatch(w, r, true)
+}
+
+func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	if !s.beginCommandRequest(w, r) {
 		return
 	}
@@ -486,6 +523,15 @@ func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
 		s.logger.Debug("batch too large", "commands", len(batch.Commands), "limit", s.maxBatchCommands)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "batch too large")
 		return
+	}
+	if !v2 {
+		for i := range batch.Commands {
+			batch.Commands[i].ClearTarget()
+			if batch.Commands[i].Action == api.ActionClick || batch.Commands[i].Action == api.ActionRightClick {
+				batch.Commands[i].X = 0
+				batch.Commands[i].Y = 0
+			}
+		}
 	}
 	if err := batch.ValidateWithLimits(api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true}); err != nil {
 		if errors.Is(err, api.ErrUnknownAction) {
@@ -517,7 +563,11 @@ func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	meta, ok := s.requestMeta(w, r, api.RequestKindBatch)
+	kind := api.RequestKindBatch
+	if v2 {
+		kind = api.RequestKindV2Batch
+	}
+	meta, ok := s.requestMeta(w, r, kind)
 	if !ok {
 		return
 	}
@@ -706,14 +756,20 @@ func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
+	versions := []string{"v2"}
+	if s.enableV1 {
+		versions = append(versions, "v1")
+	}
 	s.writeJSON(w, http.StatusOK, api.Capabilities{
 		InstanceID:      s.exec.InstanceID(),
 		DesktopID:       s.exec.DesktopID(),
-		APIVersions:     []string{"v1", "v2"},
+		APIVersions:     versions,
 		Actions:         []string{"moveMouse", "click", "right_click", "type", "keyTap"},
 		PrintableASCII:  true,
 		LeaseManagement: true,
 		Idempotency:     true,
+		TargetedClick:   true,
+		LiveGeometry:    true,
 	})
 }
 
@@ -769,6 +825,51 @@ func (s *Server) requestOutcomeHandler(w http.ResponseWriter, r *http.Request) {
 		Total:       record.Outcome.Total,
 		FailedIndex: record.Outcome.FailedIndex,
 	})
+}
+
+func (s *Server) geometryHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return
+	}
+	if err := s.authorizer.Authorize(principal, security.ScopeDesktopRead); err != nil {
+		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
+		return
+	}
+	info, err := s.exec.Geometry(r.Context())
+	if err != nil {
+		s.writeGeometryError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, api.DesktopGeometry{
+		DesktopID:  s.exec.DesktopID(),
+		InstanceID: s.exec.InstanceID(),
+		DisplayBounds: api.Rect{
+			X:      info.DisplayBounds.X,
+			Y:      info.DisplayBounds.Y,
+			Width:  info.DisplayBounds.Width,
+			Height: info.DisplayBounds.Height,
+		},
+		GeometryGeneration: info.GeometryGeneration,
+	})
+}
+
+func (s *Server) writeGeometryError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, executor.ErrQueueFull):
+		w.Header().Set("Retry-After", "1")
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	case errors.Is(err, executor.ErrExecutionTimeout), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
+	case errors.Is(err, executor.ErrUnavailable), errors.Is(err, executor.ErrShuttingDown):
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	default:
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	}
 }
 
 func (s *Server) requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {

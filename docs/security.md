@@ -14,8 +14,8 @@ regular files, or, for credential files, accessible by group or other users.
 
 `local_token` is never accepted on a non-loopback listener. `tls_token` and
 `mtls` require TLS. In this revision, remote listeners are refused at startup
-until the remaining API v2 and read-endpoint work is complete; mTLS is accepted
-on loopback with verified client certificates.
+until the remaining client and hardening work is complete; mTLS is accepted on
+loopback with verified client certificates.
 
 ## Listener checks
 
@@ -288,11 +288,30 @@ belonging to another principal is indistinguishable from an unknown identifier.
 The registry is process-local and is not replicated or persisted. A restart
 forgets all identifiers and outcomes.
 
+## V2 command surface
+
+API v2 command routes are always registered and require the same lease,
+authentication, scopes, rate limits and request limits as v1. V1 is registered
+only when `api.enable_v1=true`; with the default `false`, `/v1/rb` and
+`/v1/rb/batch` return 404. Disabling v1 reduces the exposed route set without
+changing the v2 authorization policy.
+
+A v2 `click` or `right_click` with both coordinates is one command that moves
+the pointer and clicks under the same serial executor slot. A partial target is
+rejected before native input, and a move failure prevents the click. The
+command is not reported complete until both native calls return successfully.
+V1 keeps its historical contract and ignores click coordinates.
+
+`GET /v2/geometry` requires `desktop.read` and a desktop grant. It queries the
+live display on the serial worker, so it cannot overlap a command, probe or
+cleanup. A display-unavailable result faults the executor and makes readiness
+return 503. Geometry reads do not require or consume a lease.
+
 ## Current limitations
 
-- The command and batch routes enforce desktop grants, input scopes and lease
-  ownership. The capability and outcome routes enforce `desktop.read`; lease
-  routes enforce `lease.manage`.
+- The v2 command and batch routes, and the opt-in v1 routes, enforce desktop
+  grants, input scopes and lease ownership. The capability, geometry and
+  outcome routes enforce `desktop.read`; lease routes enforce `lease.manage`.
 - Batch execution is sequential and stops at the first execution failure;
   earlier commands are not rolled back and remaining commands are skipped.
 - Remote access is refused at startup; mTLS is currently loopback-only.
@@ -322,4 +341,4 @@ forgets all identifiers and outcomes.
   overridden without mutating the caller's value. A supplied transport remains a
   trusted infrastructure boundary.
 - The service must remain loopback-only and is not a production security
-  boundary until the remaining API v2 and read-endpoint work is complete.
+  boundary until the remaining client and hardening work is complete.

@@ -46,6 +46,7 @@ func testServerConfig() Config {
 		MaxTextBytes:          8192,
 		CommandTimeout:        2 * time.Second,
 		AuthScheme:            "Bearer",
+		EnableV1:              true,
 	}
 }
 

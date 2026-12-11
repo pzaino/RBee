@@ -50,6 +50,11 @@ func leaseAuthenticator(r *http.Request) (security.Principal, error) {
 
 func newLeaseTestServer(t *testing.T, backend *desktopfake.Backend, auth security.Authenticator) *Server {
 	t.Helper()
+	return newLeaseTestServerWithConfig(t, backend, auth, testServerConfig())
+}
+
+func newLeaseTestServerWithConfig(t *testing.T, backend *desktopfake.Backend, auth security.Authenticator, cfg Config) *Server {
+	t.Helper()
 
 	backend.SetInfo(desktop.Info{
 		DisplayBounds:      desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600},
@@ -80,7 +85,7 @@ func newLeaseTestServer(t *testing.T, backend *desktopfake.Backend, auth securit
 		_ = exec.Cleanup(cleanupCtx)
 	})
 
-	s, err := New(exec, permissiveAdmission(), testLogger(), auth, testServerConfig())
+	s, err := New(exec, permissiveAdmission(), testLogger(), auth, cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

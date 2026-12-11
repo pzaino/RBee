@@ -121,6 +121,7 @@ func main() {
 		MaxTextBytes:          cfg.Execution.MaxTextBytes,
 		CommandTimeout:        cfg.Execution.CommandTimeout.Std(),
 		AuthScheme:            authScheme,
+		EnableV1:              cfg.API.EnableV1,
 	})
 	if err != nil {
 		shutdownExecutor(exec, cfg, logger)

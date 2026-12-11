@@ -115,6 +115,7 @@ type job struct {
 	leaseGeneration uint64
 	request         *requestRecord
 	probe           bool
+	geometry        bool
 	result          chan Outcome
 	once            sync.Once
 	cancelled       bool
@@ -248,6 +249,71 @@ func (e *Executor) Probe(ctx context.Context) error {
 		return ErrUnavailable
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// Geometry reads the live display geometry through the serial worker. It does
+// not require a desktop lease and cannot overlap a command or probe.
+func (e *Executor) Geometry(ctx context.Context) (desktop.Info, error) {
+	if ctx == nil {
+		return desktop.Info{}, fmt.Errorf("geometry: nil context")
+	}
+	jobCtx, cancel := context.WithTimeout(ctx, e.commandTimeout)
+	j := &job{ctx: jobCtx, geometry: true, result: make(chan Outcome, 1)}
+
+	e.mu.Lock()
+	state := e.state
+	if state != StateReady {
+		e.mu.Unlock()
+		cancel()
+		if state == StateDraining {
+			return desktop.Info{}, ErrShuttingDown
+		}
+		return desktop.Info{}, ErrUnavailable
+	}
+	if len(e.queue) >= e.queueCapacity {
+		e.mu.Unlock()
+		cancel()
+		return desktop.Info{}, ErrQueueFull
+	}
+	e.queue = append(e.queue, j)
+	e.cond.Signal()
+	e.mu.Unlock()
+
+	select {
+	case outcome := <-j.result:
+		cancel()
+		if outcome.Status == StatusCompleted {
+			return outcome.Info, nil
+		}
+		return desktop.Info{}, geometryError(outcome, jobCtx)
+	case <-jobCtx.Done():
+		e.cancelQueuedOrActive(j)
+		outcome := <-j.result
+		cancel()
+		if outcome.Status == StatusCompleted {
+			return outcome.Info, nil
+		}
+		return desktop.Info{}, geometryError(outcome, jobCtx)
+	}
+}
+
+func geometryError(outcome Outcome, ctx context.Context) error {
+	switch outcome.Status {
+	case StatusUnavailable:
+		return ErrUnavailable
+	case StatusTimeout:
+		return ErrExecutionTimeout
+	case StatusCancelled:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	default:
+		if outcome.Err != nil {
+			return outcome.Err
+		}
+		return ErrUnavailable
 	}
 }
 
@@ -476,7 +542,7 @@ func (e *Executor) worker() {
 			j.finish(outcome)
 			continue
 		}
-		if !j.probe && !e.leaseValidForJobLocked(j) {
+		if !j.probe && !j.geometry && !e.leaseValidForJobLocked(j) {
 			outcome := Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: ErrLeaseExpired}
 			e.completeRequestLocked(j, outcome)
 			e.mu.Unlock()
@@ -507,6 +573,35 @@ func (e *Executor) runJob(j *job) Outcome {
 			e.fenceJob(j, StatusTimeout, EffectUnknown, ErrExecutionTimeout)
 		})
 		defer timer.Stop()
+	}
+
+	if j.geometry {
+		info, err := e.backend.Info(j.ctx)
+		if err != nil {
+			if errors.Is(err, desktop.ErrUnavailable) {
+				e.fault()
+				return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+			}
+			status := StatusFailed
+			if errors.Is(err, context.DeadlineExceeded) {
+				status = StatusTimeout
+			} else if errors.Is(err, context.Canceled) {
+				status = StatusCancelled
+			}
+			return Outcome{Status: status, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+		}
+		if err := j.ctx.Err(); err != nil {
+			status := StatusCancelled
+			if errors.Is(err, context.DeadlineExceeded) {
+				status = StatusTimeout
+			}
+			return Outcome{Status: status, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+		}
+		e.mu.Lock()
+		e.geometry = info
+		e.geometrySet = true
+		e.mu.Unlock()
+		return Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Info: info}
 	}
 
 	if j.probe {
@@ -573,39 +668,38 @@ func (e *Executor) runJob(j *job) Outcome {
 			return outcome
 		}
 
-		if err := executeCommand(j.ctx, command, e.backend); err != nil {
+		dispatched, err := executeCommand(j.ctx, command, e.backend)
+		if err != nil {
 			outcome.Completed = i
 			outcome.FailedIndex = i
 			outcome.Err = err
+			unknownEffect := dispatched
 			switch {
 			case errors.Is(err, desktop.ErrUnavailable):
 				e.fault()
 				outcome.Status = StatusUnavailable
-				if i == 0 {
-					outcome.Effect = EffectNotStarted
-				} else {
-					outcome.Effect = EffectPartial
-				}
 			case errors.Is(err, desktop.ErrInvalidInput), errors.Is(err, desktop.ErrUnsupported):
 				outcome.Status = StatusFailed
-				if i == 0 {
-					outcome.Effect = EffectNotStarted
-				} else {
-					outcome.Effect = EffectPartial
-				}
 			case errors.Is(err, desktop.ErrUncertain):
 				e.fault()
 				outcome.Status = StatusFailed
-				outcome.Effect = EffectUnknown
+				unknownEffect = true
 			case errors.Is(err, context.Canceled):
 				outcome.Status = StatusCancelled
-				outcome.Effect = EffectUnknown
+				unknownEffect = true
 			case errors.Is(err, context.DeadlineExceeded):
 				outcome.Status = StatusTimeout
-				outcome.Effect = EffectUnknown
+				unknownEffect = true
 			default:
 				outcome.Status = StatusFailed
+				unknownEffect = true
+			}
+			if unknownEffect {
 				outcome.Effect = EffectUnknown
+			} else if i == 0 {
+				outcome.Effect = EffectNotStarted
+			} else {
+				outcome.Effect = EffectPartial
 			}
 			e.recordProgress(j, i)
 			return outcome
@@ -675,19 +769,37 @@ func (e *Executor) drainQueueLocked(status Status, effect Effect, err error) {
 	e.queue = nil
 }
 
-func executeCommand(ctx context.Context, command api.Command, backend desktop.Backend) error {
+// executeCommand runs one logical command. The boolean reports whether a
+// native call in the command already returned successfully, which is possible
+// for a targeted click that moved but then failed to click.
+func executeCommand(ctx context.Context, command api.Command, backend desktop.Backend) (bool, error) {
+	if command.HasPartialTarget() {
+		return false, fmt.Errorf("%w: target requires both x and y", desktop.ErrInvalidInput)
+	}
 	switch command.Action {
 	case api.ActionMoveMouse:
-		return backend.Move(ctx, desktop.Point{X: command.X, Y: command.Y})
+		return false, backend.Move(ctx, desktop.Point{X: command.X, Y: command.Y})
 	case api.ActionClick:
-		return backend.Click(ctx, desktop.ButtonLeft)
+		if command.HasTarget() {
+			if err := backend.Move(ctx, desktop.Point{X: command.X, Y: command.Y}); err != nil {
+				return false, err
+			}
+			return true, backend.Click(ctx, desktop.ButtonLeft)
+		}
+		return false, backend.Click(ctx, desktop.ButtonLeft)
 	case api.ActionRightClick:
-		return backend.Click(ctx, desktop.ButtonRight)
+		if command.HasTarget() {
+			if err := backend.Move(ctx, desktop.Point{X: command.X, Y: command.Y}); err != nil {
+				return false, err
+			}
+			return true, backend.Click(ctx, desktop.ButtonRight)
+		}
+		return false, backend.Click(ctx, desktop.ButtonRight)
 	case api.ActionType:
-		return backend.Type(ctx, command.Value)
+		return false, backend.Type(ctx, command.Value)
 	case api.ActionKeyTap:
-		return backend.KeyTap(ctx, command.Value)
+		return false, backend.KeyTap(ctx, command.Value)
 	default:
-		return api.ErrUnknownAction
+		return false, api.ErrUnknownAction
 	}
 }

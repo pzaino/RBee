@@ -28,9 +28,21 @@ screen size changes.
 position. Legacy jitter, random circular detours and unchecked sleeps have been
 removed. A final-position mismatch is reported as an uncertain outcome.
 
-`click` and `right_click` keep the v1 contract: they act at the current pointer
-position and ignore supplied coordinates. Use a `moveMouse` followed by `click`
-in one batch when an atomic move-and-click sequence is required.
+V2 `click` and `right_click` with both coordinates move the pointer and then
+click at that point as one command; the move and click execute contiguously on
+the serial worker. A partial target is rejected before native input and a move
+failure prevents the click. V2 clicks without coordinates act at the current
+pointer.
+
+V1 keeps its historical contract: `click` and `right_click` ignore supplied
+coordinates and act at the current pointer.
+
+## Live geometry
+
+`GET /v2/geometry` enqueues a geometry read on the same serial worker as every
+native call. It does not require a lease, cannot overlap a command, probe or
+cleanup, and updates the cached geometry and generation. A display-unavailable
+result faults the executor and changes readiness to 503.
 
 ## Text and keys
 

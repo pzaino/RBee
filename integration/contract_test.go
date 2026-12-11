@@ -167,6 +167,85 @@ func TestContractBatchRequestIdempotency(t *testing.T) {
 	}
 }
 
+func TestContractV2Surface(t *testing.T) {
+	fixture := newTokenFixture(t)
+	cfg := tokenServerConfig()
+	cfg.EnableV1 = false
+	srv, backend := newContractServer(t, fixture.auth, cfg, nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	rr, body := leaseRequest(t, http.MethodPost, httpServer.URL+"/v2/commands", `{"action":"click","x":14,"y":15}`, fixture.full, leaseID, nil)
+	if rr.StatusCode != http.StatusOK {
+		t.Fatalf("v2 command status = %d, body = %s", rr.StatusCode, body)
+	}
+	want := []desktopfake.Operation{
+		{Name: desktopfake.OpMove, Point: desktop.Point{X: 14, Y: 15}},
+		{Name: desktopfake.OpClick, Button: desktop.ButtonLeft},
+	}
+	if ops := inputOperations(backend); !slices.Equal(ops, want) {
+		t.Fatalf("operations = %#v, want %#v", ops, want)
+	}
+
+	rr, body = leaseRequest(t, http.MethodGet, httpServer.URL+"/v2/geometry", "", fixture.full, "", nil)
+	if rr.StatusCode != http.StatusOK {
+		t.Fatalf("geometry status = %d, body = %s", rr.StatusCode, body)
+	}
+	var geometry api.DesktopGeometry
+	if err := json.Unmarshal(body, &geometry); err != nil {
+		t.Fatalf("decode geometry: %v", err)
+	}
+	if geometry.DisplayBounds.Width != 800 || geometry.DisplayBounds.Height != 600 || geometry.GeometryGeneration == 0 {
+		t.Fatalf("geometry = %#v", geometry)
+	}
+
+	rr, body = leaseRequest(t, http.MethodPost, httpServer.URL+"/v1/rb", `{"action":"click"}`, fixture.full, leaseID, nil)
+	if rr.StatusCode != http.StatusNotFound {
+		t.Fatalf("disabled v1 status = %d, body = %s", rr.StatusCode, body)
+	}
+}
+
+func TestContractV2BatchAndRequestID(t *testing.T) {
+	fixture := newTokenFixture(t)
+	cfg := tokenServerConfig()
+	cfg.EnableV1 = false
+	srv, backend := newContractServer(t, fixture.auth, cfg, nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	leaseID := acquireLease(t, httpServer.URL, fixture.full, nil)
+	requestID := "v2-contract-request"
+	body := `{"commands":[{"action":"moveMouse","x":3,"y":4},{"action":"click","x":5,"y":6}]}`
+	for i := 0; i < 2; i++ {
+		req, err := http.NewRequest(http.MethodPost, httpServer.URL+"/v2/commands/batch", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+fixture.full)
+		req.Header.Set(api.LeaseHeader, leaseID)
+		req.Header.Set(api.RequestIDHeader, requestID)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("v2 batch: %v", err)
+		}
+		payload, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("v2 batch attempt %d status = %d, body = %s", i, resp.StatusCode, payload)
+		}
+	}
+	want := []desktopfake.Operation{
+		{Name: desktopfake.OpMove, Point: desktop.Point{X: 3, Y: 4}},
+		{Name: desktopfake.OpMove, Point: desktop.Point{X: 5, Y: 6}},
+		{Name: desktopfake.OpClick, Button: desktop.ButtonLeft},
+	}
+	if ops := inputOperations(backend); !slices.Equal(ops, want) {
+		t.Fatalf("operations = %#v, want %#v", ops, want)
+	}
+}
+
 func TestContractCommandOverHTTP(t *testing.T) {
 	fixture := newTokenFixture(t)
 	srv, backend := newContractServer(t, fixture.auth, tokenServerConfig(), nil)
@@ -589,6 +668,7 @@ func tokenServerConfig() serverpkg.Config {
 		MaxTextBytes:          8192,
 		CommandTimeout:        2 * time.Second,
 		AuthScheme:            "Bearer",
+		EnableV1:              true,
 	}
 }
 

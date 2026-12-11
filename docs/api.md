@@ -1,9 +1,10 @@
 # RBee command API
 
-The management surface exposes desktop lease management, idempotent command and
-batch submission, authoritative outcome lookup, a capability document and two
-public health probes. The management routes are protected by the configured
-security profile.
+The management surface exposes desktop lease management, live geometry,
+idempotent command and batch submission, authoritative outcome lookup, a
+capability document and two public health probes. API v2 is the primary command
+surface. The legacy v1 routes are registered only when `api.enable_v1=true`.
+The management routes are protected by the configured security profile.
 
 ## Desktop leases
 
@@ -39,7 +40,8 @@ A successful acquisition returns `201 Created`:
 | `GET` | `/v2/sessions/{lease_id}` | `lease.manage` | Read an active or recently released lease |
 | `PUT` | `/v2/sessions/{lease_id}/lease` | `lease.manage` | Extend the expiry by `execution.lease_duration` |
 | `DELETE` | `/v2/sessions/{lease_id}` | `lease.manage` | Release after native quiescence and cleanup |
-| `GET` | `/v2/capabilities` | `desktop.read` | Read the instance, desktop, API versions and supported features |
+| `GET` | `/v2/capabilities` | `desktop.read` | Read the instance, desktop, enabled API versions and supported features |
+| `GET` | `/v2/geometry` | `desktop.read` | Read the live display geometry and generation |
 
 Lease management request bodies must be `{}` with the same JSON media-type rules
 as commands. Only the owning principal can read, renew or release a lease;
@@ -104,7 +106,88 @@ with `status` `in_progress` and `Retry-After: 1`. A terminal result returns:
 The counts preserve a known completed prefix. Unknown or expired identifiers
 return `404 not_found`.
 
-## Command request
+## API versions
+
+| Version | Command routes | Availability |
+|---|---|---|
+| v2 | `POST /v2/commands`, `POST /v2/commands/batch` | always registered |
+| v1 | `POST /v1/rb`, `POST /v1/rb/batch` | only when `api.enable_v1=true` |
+
+Both versions require a lease and accept an optional `X-RBee-Request-ID`. Both
+enforce the same authentication, rate, body-size, concurrency and authorization
+policy. When v1 is disabled, `/v1/rb` and `/v1/rb/batch` return `404 not_found`.
+`GET /v2/capabilities` reports the registered versions in `api_versions`.
+
+## v2 commands
+
+```http
+POST /v2/commands
+Authorization: Bearer <token>
+X-RBee-Lease-ID: <lease_id>
+X-RBee-Request-ID: <optional idempotency key>
+Content-Type: application/json
+
+{"action":"click","x":640,"y":480}
+```
+
+The v2 command schema is the v1 schema plus targeted clicks:
+
+| Action | Target behaviour |
+|---|---|
+| `moveMouse` | Requires `x` and `y`; moves the pointer |
+| `click` | Both `x` and `y` move the pointer and then click at that point; neither clicks at the current pointer |
+| `right_click` | Same target rules as `click`, using the right button |
+| `type` | Sends `value` to the current focus; coordinates are ignored |
+| `keyTap` | Presses the allow-listed key in `value`; coordinates are ignored |
+
+A targeted click is one command: the move and click execute contiguously on the
+serial worker and the command is not reported complete until both succeed. One
+coordinate without the other receives `400 invalid_request` before native input.
+Coordinates are validated against the current display by the native backend.
+
+The v2 batch route is:
+
+```http
+POST /v2/commands/batch
+Authorization: Bearer <token>
+X-RBee-Lease-ID: <lease_id>
+X-RBee-Request-ID: <optional idempotency key>
+Content-Type: application/json
+
+{"commands":[
+  {"action":"moveMouse","x":640,"y":480},
+  {"action":"click"}
+]}
+```
+
+Batch length, whole-batch authorization, sequential execution, stop-on-failure
+and result ordering follow the v1 batch contract.
+
+## Live geometry
+
+```http
+GET /v2/geometry
+Authorization: Bearer <token>
+```
+
+`GET /v2/geometry` requires `desktop.read` and a grant for the configured
+desktop. It reads the live display through the serial executor rather than
+returning a cached startup value:
+
+```json
+{
+  "desktop_id": "vdi-1",
+  "instance_id": "9a3e...",
+  "display_bounds": {"x":0,"y":0,"width":800,"height":600},
+  "geometry_generation": 2
+}
+```
+
+The generation increases when the detected screen size changes. A geometry
+read never requires a lease and cannot overlap a command, probe or cleanup. A
+display-unavailable result faults the executor and makes `/readyz` return 503.
+
+## v1 command request (opt-in)
 
 ```http
 POST /v1/rb
@@ -119,6 +202,11 @@ profile uses the verified client certificate instead. The lease header is
 required for every command and batch; the authenticated principal must own the
 lease. The request must carry `Content-Type: application/json` with no charset
 or a UTF-8 charset; anything else receives 415 `unsupported_media_type`.
+
+`/v1/rb` and `/v1/rb/batch` are only registered when `api.enable_v1=true`. V1
+retains its original click contract: `x` and `y` are ignored by `click` and
+`right_click`, so the pointer does not move. Use the v2 targeted click when the
+coordinates must be applied.
 
 ```json
 {
@@ -214,7 +302,7 @@ change.
 Authentication failures also include `WWW-Authenticate: Bearer` on the token
 profiles.
 
-## Batch request
+## v1 batch request (opt-in)
 
 ```http
 POST /v1/rb/batch
@@ -271,7 +359,11 @@ that already ran. Clients must treat the per-command results as authoritative.
 
 ## Go client
 
-`pkg/client` implements this contract:
+`pkg/client` currently targets the v1 command routes, so it requires
+`api.enable_v1=true`. The v2 client surface is added by the next client
+increment; v2 requests can be issued directly over HTTP in the meantime.
+
+`pkg/client` implements the v1 contract:
 
 ```go
 leaseID := acquireLease(...) // POST /v2/sessions, see Desktop leases
@@ -335,7 +427,8 @@ The original CROWler client sends upper-case `Action`, `X`, `Y` and `Value`
 fields and treats any 2xx response as success. That field casing remains
 accepted, but the unmodified client does not acquire or send a lease or a
 request identifier. Its commands now receive `409 lease_required` and remain
-eligible for the existing Selenium fallback. CROWler must acquire a lease and
-send `X-RBee-Lease-ID` before RBee compatibility can be claimed; it still has no
-replay protection until it also sends `X-RBee-Request-ID`. Actions not
-implemented by RBee, such as `scroll`, still receive `invalid_action`.
+eligible for the existing Selenium fallback. CROWler must acquire a lease, send
+`X-RBee-Lease-ID` and use a deployment with `api.enable_v1=true` before RBee
+compatibility can be claimed; it still has no replay protection until it also
+sends `X-RBee-Request-ID`. Actions not implemented by RBee, such as `scroll`,
+still receive `invalid_action`.

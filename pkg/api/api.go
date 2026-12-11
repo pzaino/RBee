@@ -66,6 +66,56 @@ type Command struct {
 	Value  string `json:"value,omitempty"`
 	X      int    `json:"x,omitempty"`
 	Y      int    `json:"y,omitempty"`
+
+	hasX bool
+	hasY bool
+}
+
+// MarshalJSON preserves explicit zero target coordinates, which plain
+// omitempty tags cannot distinguish from an omitted field.
+func (c Command) MarshalJSON() ([]byte, error) {
+	type wireCommand struct {
+		Action Action `json:"action"`
+		Value  string `json:"value,omitempty"`
+		X      *int   `json:"x,omitempty"`
+		Y      *int   `json:"y,omitempty"`
+	}
+	wire := wireCommand{Action: c.Action, Value: c.Value}
+	if c.hasX || c.X != 0 {
+		x := c.X
+		wire.X = &x
+	}
+	if c.hasY || c.Y != 0 {
+		y := c.Y
+		wire.Y = &y
+	}
+	return json.Marshal(wire)
+}
+
+// HasTarget reports whether both target coordinates were explicitly supplied.
+// It distinguishes a targeted click at 0,0 from a click at the current pointer.
+func (c Command) HasTarget() bool {
+	return c.hasX && c.hasY
+}
+
+// HasPartialTarget reports whether only one target coordinate was supplied.
+func (c Command) HasPartialTarget() bool {
+	return c.hasX != c.hasY
+}
+
+// SetTarget marks the command as carrying an explicit target coordinate.
+func (c *Command) SetTarget(x, y int) {
+	c.X = x
+	c.Y = y
+	c.hasX = true
+	c.hasY = true
+}
+
+// ClearTarget removes target-coordinate metadata while preserving the raw
+// fields. It is used by the v1 adapter, where click coordinates are ignored.
+func (c *Command) ClearTarget() {
+	c.hasX = false
+	c.hasY = false
 }
 
 const (
@@ -90,6 +140,13 @@ func (c Command) ValidateWithLimits(limits Limits) error {
 	switch c.Action {
 	case ActionMoveMouse:
 		if c.X < minInt32 || c.X > maxInt32 || c.Y < minInt32 || c.Y > maxInt32 {
+			return fmt.Errorf("%w: coordinates exceed native range", ErrInvalidParameter)
+		}
+	case ActionClick, ActionRightClick:
+		if c.HasPartialTarget() {
+			return fmt.Errorf("%w: target requires both x and y", ErrInvalidParameter)
+		}
+		if c.HasTarget() && (c.X < minInt32 || c.X > maxInt32 || c.Y < minInt32 || c.Y > maxInt32) {
 			return fmt.Errorf("%w: coordinates exceed native range", ErrInvalidParameter)
 		}
 	case ActionType:
@@ -222,10 +279,12 @@ func DecodeCommand(r io.Reader) (Command, error) {
 			if err := json.Unmarshal(raw, &command.X); err != nil {
 				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
 			}
+			command.hasX = true
 		case "y":
 			if err := json.Unmarshal(raw, &command.Y); err != nil {
 				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
 			}
+			command.hasY = true
 		default:
 			return Command{}, fmt.Errorf("decode command: unknown field %q", key)
 		}
@@ -240,6 +299,11 @@ func DecodeCommand(r io.Reader) (Command, error) {
 			return Command{}, fmt.Errorf("decode command: more than one JSON value")
 		}
 		return Command{}, fmt.Errorf("decode command trailing data: %w", err)
+	}
+	switch command.Action {
+	case ActionClick, ActionRightClick:
+	default:
+		command.ClearTarget()
 	}
 	return command, nil
 }

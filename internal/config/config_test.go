@@ -83,6 +83,9 @@ func TestDefaults(t *testing.T) {
 	if cfg.Desktop.ID != "" {
 		t.Fatalf("desktop id = %q, want empty", cfg.Desktop.ID)
 	}
+	if cfg.API.EnableV1 {
+		t.Fatal("api.enable_v1 default = true, want false")
+	}
 	if cfg.Execution.CommandTimeout.Std() != 10*time.Second ||
 		cfg.Execution.MaxCommandTimeout.Std() != 30*time.Second ||
 		cfg.Execution.LeaseDuration.Std() != 60*time.Second {

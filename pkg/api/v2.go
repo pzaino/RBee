@@ -29,8 +29,12 @@ const (
 	RequestIDHeader = "X-RBee-Request-ID"
 	// RequestKindSingle identifies a single-command request fingerprint.
 	RequestKindSingle = "single"
-	// RequestKindBatch identifies a batch-request fingerprint.
+	// RequestKindBatch identifies a v1 batch-request fingerprint.
 	RequestKindBatch = "batch"
+	// RequestKindV2Single identifies a v2 single-command request fingerprint.
+	RequestKindV2Single = "v2-single"
+	// RequestKindV2Batch identifies a v2 batch-request fingerprint.
+	RequestKindV2Batch = "v2-batch"
 	// StatusInProgress reports an accepted request whose outcome is not yet
 	// terminal.
 	StatusInProgress = "in_progress"
@@ -84,6 +88,14 @@ func RequestFingerprint(kind string, commands []Command) [32]byte {
 		_, _ = hash.Write(buffer[:])
 		binary.BigEndian.PutUint64(buffer[:], uint64(int64(command.Y)))
 		_, _ = hash.Write(buffer[:])
+		targetState := byte(0)
+		switch {
+		case command.HasTarget():
+			targetState = 1
+		case command.HasPartialTarget():
+			targetState = 2
+		}
+		_, _ = hash.Write([]byte{targetState})
 	}
 
 	var result [32]byte
@@ -121,6 +133,24 @@ type Capabilities struct {
 	PrintableASCII  bool     `json:"printable_ascii"`
 	LeaseManagement bool     `json:"lease_management"`
 	Idempotency     bool     `json:"idempotency"`
+	TargetedClick   bool     `json:"targeted_click"`
+	LiveGeometry    bool     `json:"live_geometry"`
+}
+
+// Rect is a screen-space rectangle.
+type Rect struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// DesktopGeometry is the live display geometry for one desktop.
+type DesktopGeometry struct {
+	DesktopID          string `json:"desktop_id"`
+	InstanceID         string `json:"instance_id"`
+	DisplayBounds      Rect   `json:"display_bounds"`
+	GeometryGeneration uint64 `json:"geometry_generation"`
 }
 
 // RequestOutcome is the authoritative recorded outcome of one accepted

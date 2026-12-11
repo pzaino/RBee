@@ -80,7 +80,9 @@ func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Comman
 		if err := api.ValidateRequestID(meta.ID); err != nil {
 			return Outcome{}, err
 		}
-		if meta.Kind != api.RequestKindSingle && meta.Kind != api.RequestKindBatch {
+		switch meta.Kind {
+		case api.RequestKindSingle, api.RequestKindBatch, api.RequestKindV2Single, api.RequestKindV2Batch:
+		default:
 			return Outcome{}, fmt.Errorf("invalid request kind")
 		}
 		fingerprint = api.RequestFingerprint(meta.Kind, commands)

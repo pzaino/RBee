@@ -100,9 +100,10 @@ The configuration file is a single JSON object.
 `desktop.id` and the credential paths required by the selected security mode
 have no safe defaults. A configuration that omits them fails validation.
 
-`api.enable_v1` is reserved for a future legacy-compatibility route split and
-currently has no effect. The command route is always registered and follows
-`docs/api.md`.
+API v2 command routes (`/v2/commands`, `/v2/commands/batch`) and
+`GET /v2/geometry` are always registered. `api.enable_v1=true` additionally
+registers the legacy `/v1/rb` and `/v1/rb/batch` routes. With the default
+`false`, v1 requests return 404. Both versions follow `docs/api.md`.
 
 ## Environment overrides
 
@@ -180,8 +181,8 @@ no direct native path.
   retained for replay and lookup.
 - `execution.outcome_capacity` bounds the number of retained request-outcome
   records, including requests still in flight.
-- `execution.max_scroll_magnitude` and `api.enable_v1` remain reserved and are
-  not enforced in this revision.
+- `execution.max_scroll_magnitude` remains reserved and is not enforced in
+  this revision.
 
 Command and batch requests must carry a valid `X-RBee-Lease-ID` owned by the
 authenticated principal. Lease acquisition requires `lease.manage`; commands
@@ -218,8 +219,8 @@ command or restart, not continuously.
 
 ## Rate limiting
 
-The command, batch, session, capability and outcome-lookup routes are admitted
-in three stages:
+The v2 and opt-in v1 command routes, batch routes, sessions, capabilities,
+geometry and outcome lookup are admitted in three stages:
 
 1. `rate_limit.pre_auth_per_second` and `rate_limit.pre_auth_burst` bound each
    connection source before authentication. The source is the TCP peer address;
