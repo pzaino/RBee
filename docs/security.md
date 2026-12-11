@@ -205,9 +205,9 @@ online-revocation mechanism yet.
 - No lease binding exists yet.
 - Token and certificate mapping rotation/revocation are restart-based; there is
   no hot reload or token-expiry field.
-- Client certificate chain verification and expiry are enforced by TLS; server
-  certificate verification settings for production clients remain in the client
-  SDK work.
+- Client certificate chain and expiry are enforced by TLS. `pkg/client` verifies
+  the server against system roots or a configured CA and can present a client
+  certificate for mTLS.
 - The service must remain loopback-only and is not a production security
   boundary until the remaining admission, lease and read-endpoint work is
   complete.

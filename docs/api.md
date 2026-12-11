@@ -134,6 +134,42 @@ processed:
 Batch execution is not transactional; a later failure does not undo commands
 that already ran. Clients must treat the per-command results as authoritative.
 
+## Go client
+
+`pkg/client` implements this contract:
+
+```go
+c, err := client.New(client.Config{
+	BaseURL:     "http://127.0.0.1:3000",
+	BearerToken: token,
+})
+result, err := c.Execute(ctx, api.Command{Action: api.ActionClick})
+```
+
+For TLS or mTLS, build a transport configuration and pass it to the client:
+
+```go
+tlsConfig, err := client.NewTLSConfig("ca.pem", "client.crt", "client.key")
+c, err := client.New(client.Config{
+	BaseURL:   "https://rbee.example:3000",
+	TLSConfig: tlsConfig,
+})
+```
+
+Client properties:
+
+- Bearer tokens are refused over plaintext non-loopback HTTP.
+- The built-in HTTP client does not follow redirects.
+- `*client.APIError` exposes the HTTP status, stable error code, message and
+  `Retry-After` delay when present.
+- `client.ErrProtocol` marks a response that violates this contract.
+- `ExecuteBatch` returns the per-command outcomes with a nil error for an
+  accepted batch, including a batch whose overall status is `failed`.
+- Responses are capped at 1 MiB.
+- `NewTLSConfig` sets TLS 1.2 as the minimum, uses system roots when no CA file
+  is given, and loads a client certificate/key pair for mTLS when both are
+  provided.
+
 ## Health probes
 
 `GET` and `HEAD` are accepted on `/healthz` and `/readyz`. Successful probes

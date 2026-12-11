@@ -1,0 +1,397 @@
+// Copyright 2023 Paolo Fabio Zaino
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package client implements a typed HTTP client for the RBee command and
+// batch APIs. It validates requests locally, decodes stable API errors and
+// provides bearer-token and TLS/mTLS transport support.
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pzaino/RBee/pkg/api"
+)
+
+const (
+	commandPath      = "/v1/rb"
+	batchPath        = "/v1/rb/batch"
+	maxResponseBytes = 1 << 20
+	defaultTimeout   = 10 * time.Second
+	userAgent        = "rbee-client"
+)
+
+// ErrProtocol is returned when a response does not match the documented API
+// contract. Transport and API errors are reported separately.
+var ErrProtocol = errors.New("unexpected rbee response")
+
+// Config configures a Client.
+type Config struct {
+	// BaseURL is the RBee origin, optionally including a path prefix.
+	BaseURL string
+	// BearerToken is sent as Authorization: Bearer. It is refused over
+	// plaintext non-loopback HTTP.
+	BearerToken string
+	// HTTPClient, when set, is used as-is and owns transport and TLS policy.
+	// It cannot be combined with TLSConfig or Timeout.
+	HTTPClient *http.Client
+	// TLSConfig is cloned into a dedicated transport. It can carry a custom
+	// CA pool and client certificate for mTLS.
+	TLSConfig *tls.Config
+	// Timeout bounds requests made with the internal HTTP client. Zero uses
+	// ten seconds.
+	Timeout time.Duration
+}
+
+// Client is a typed RBee API client. It is safe for concurrent use.
+type Client struct {
+	baseURL     string
+	httpClient  *http.Client
+	bearerToken string
+}
+
+// APIError is a structured error returned by RBee. StatusCode is the HTTP
+// status; Code is the stable error code from the response body when present.
+type APIError struct {
+	StatusCode int
+	Code       api.ErrorCode
+	Message    string
+	RetryAfter time.Duration
+}
+
+// Error implements error.
+func (e *APIError) Error() string {
+	if e == nil {
+		return "rbee api: <nil>"
+	}
+	switch {
+	case e.Code != "" && e.Message != "":
+		return fmt.Sprintf("rbee api: status %d %s: %s", e.StatusCode, e.Code, e.Message)
+	case e.Code != "":
+		return fmt.Sprintf("rbee api: status %d %s", e.StatusCode, e.Code)
+	case e.Message != "":
+		return fmt.Sprintf("rbee api: status %d: %s", e.StatusCode, e.Message)
+	default:
+		return fmt.Sprintf("rbee api: status %d", e.StatusCode)
+	}
+}
+
+// New validates the configuration and builds a client.
+func New(cfg Config) (*Client, error) {
+	baseURL, parsed, err := parseBaseURL(cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	token := strings.TrimSpace(cfg.BearerToken)
+	if token != "" {
+		if strings.IndexFunc(token, func(r rune) bool { return r < 0x20 || r == 0x7f || r == ' ' }) >= 0 {
+			return nil, fmt.Errorf("bearer token contains invalid characters")
+		}
+		if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
+			return nil, fmt.Errorf("bearer token requires HTTPS or a loopback address")
+		}
+	}
+
+	if cfg.HTTPClient != nil && cfg.TLSConfig != nil {
+		return nil, fmt.Errorf("HTTPClient and TLSConfig cannot be combined")
+	}
+	if cfg.HTTPClient != nil && cfg.Timeout != 0 {
+		return nil, fmt.Errorf("Timeout applies only to the internal HTTP client")
+	}
+	if cfg.Timeout < 0 {
+		return nil, fmt.Errorf("timeout must not be negative")
+	}
+
+	var httpClient *http.Client
+	switch {
+	case cfg.HTTPClient != nil:
+		httpClient = cfg.HTTPClient
+	case cfg.TLSConfig != nil:
+		tlsConfig := cfg.TLSConfig.Clone()
+		if tlsConfig.MinVersion < tls.VersionTLS12 {
+			tlsConfig.MinVersion = tls.VersionTLS12
+		}
+		transport := cloneDefaultTransport()
+		transport.TLSClientConfig = tlsConfig
+		httpClient = &http.Client{
+			Transport:     transport,
+			Timeout:       requestTimeout(cfg.Timeout),
+			CheckRedirect: noRedirect,
+		}
+	default:
+		httpClient = &http.Client{
+			Timeout:       requestTimeout(cfg.Timeout),
+			CheckRedirect: noRedirect,
+		}
+	}
+
+	return &Client{
+		baseURL:     baseURL,
+		httpClient:  httpClient,
+		bearerToken: token,
+	}, nil
+}
+
+// Execute sends one command and returns the success result. Commands are
+// validated locally before any request is made.
+func (c *Client) Execute(ctx context.Context, command api.Command) (api.Result, error) {
+	if err := command.Validate(); err != nil {
+		return api.Result{}, err
+	}
+
+	var result api.Result
+	if err := c.post(ctx, commandPath, command, &result); err != nil {
+		return api.Result{}, err
+	}
+	if result.Status != api.StatusOK {
+		return api.Result{}, fmt.Errorf("%w: unexpected command status %q", ErrProtocol, result.Status)
+	}
+	return result, nil
+}
+
+// ExecuteBatch sends an ordered batch. Whole-batch rejections return an
+// *APIError; accepted batches return their per-command outcomes even when the
+// overall status is failed. The result is validated against the documented
+// batch contract before it is returned.
+func (c *Client) ExecuteBatch(ctx context.Context, commands []api.Command) (api.BatchResult, error) {
+	request := api.BatchRequest{Commands: commands}
+	if err := request.Validate(); err != nil {
+		return api.BatchResult{}, err
+	}
+
+	var result api.BatchResult
+	if err := c.post(ctx, batchPath, request, &result); err != nil {
+		return api.BatchResult{}, err
+	}
+	if err := validateBatchResult(result, len(commands)); err != nil {
+		return api.BatchResult{}, err
+	}
+	return result, nil
+}
+
+// CloseIdleConnections closes idle connections held by the client transport.
+func (c *Client) CloseIdleConnections() {
+	c.httpClient.CloseIdleConnections()
+}
+
+func (c *Client) post(ctx context.Context, path string, payload, result any) error {
+	if ctx == nil {
+		return fmt.Errorf("rbee request: nil context")
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode rbee request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("build rbee request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	if c.bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("rbee request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("read rbee response: %w", err)
+	}
+	if len(data) > maxResponseBytes {
+		return fmt.Errorf("%w: response exceeds %d bytes", ErrProtocol, maxResponseBytes)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return newAPIError(resp, data)
+	}
+	if err := json.Unmarshal(data, result); err != nil {
+		return fmt.Errorf("%w: decode response: %v", ErrProtocol, err)
+	}
+	return nil
+}
+
+func newAPIError(resp *http.Response, data []byte) error {
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+
+	var envelope api.ErrorResponse
+	if err := json.Unmarshal(data, &envelope); err == nil && envelope.Error.Code != "" {
+		return &APIError{
+			StatusCode: resp.StatusCode,
+			Code:       envelope.Error.Code,
+			Message:    envelope.Error.Message,
+			RetryAfter: retryAfter,
+		}
+	}
+	return &APIError{
+		StatusCode: resp.StatusCode,
+		Message:    http.StatusText(resp.StatusCode),
+		RetryAfter: retryAfter,
+	}
+}
+
+func validateBatchResult(result api.BatchResult, want int) error {
+	if result.Status != api.StatusOK && result.Status != api.StatusFailed {
+		return fmt.Errorf("%w: unexpected batch status %q", ErrProtocol, result.Status)
+	}
+	if len(result.Results) != want {
+		return fmt.Errorf("%w: batch returned %d results for %d commands", ErrProtocol, len(result.Results), want)
+	}
+
+	allOK := true
+	for i, item := range result.Results {
+		if item.Index != i {
+			return fmt.Errorf("%w: batch result %d has index %d", ErrProtocol, i, item.Index)
+		}
+		switch item.Status {
+		case api.StatusOK:
+			if item.Error != nil {
+				return fmt.Errorf("%w: successful result %d carries an error", ErrProtocol, i)
+			}
+		case api.StatusFailed:
+			allOK = false
+			if item.Error == nil {
+				return fmt.Errorf("%w: failed result %d has no error", ErrProtocol, i)
+			}
+		case api.StatusSkipped:
+			allOK = false
+			if item.Error != nil {
+				return fmt.Errorf("%w: skipped result %d carries an error", ErrProtocol, i)
+			}
+		default:
+			return fmt.Errorf("%w: batch result %d has status %q", ErrProtocol, i, item.Status)
+		}
+	}
+	if result.Status == api.StatusOK && !allOK {
+		return fmt.Errorf("%w: batch status is ok but a command did not succeed", ErrProtocol)
+	}
+	if result.Status == api.StatusFailed && allOK {
+		return fmt.Errorf("%w: batch status is failed but every command succeeded", ErrProtocol)
+	}
+	return nil
+}
+
+// NewTLSConfig builds a TLS 1.2-or-newer client configuration. caFile is
+// optional; when set it replaces the system root pool. certFile and keyFile
+// must be provided together and enable client-certificate authentication.
+func NewTLSConfig(caFile, certFile, keyFile string) (*tls.Config, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+
+	if caFile != "" {
+		pemData, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read CA file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemData) {
+			return nil, fmt.Errorf("CA file contains no certificates")
+		}
+		cfg.RootCAs = pool
+	}
+
+	switch {
+	case certFile != "" && keyFile != "":
+		certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load client key pair: %w", err)
+		}
+		cfg.Certificates = []tls.Certificate{certificate}
+	case certFile != "" || keyFile != "":
+		return nil, fmt.Errorf("client certificate and key must be provided together")
+	}
+	return cfg, nil
+}
+
+func parseBaseURL(raw string) (string, *url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil, fmt.Errorf("base URL is required")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", nil, fmt.Errorf("parse base URL: %w", err)
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", nil, fmt.Errorf("base URL scheme must be http or https")
+	}
+	if parsed.Host == "" || parsed.Hostname() == "" {
+		return "", nil, fmt.Errorf("base URL must include a host")
+	}
+	if parsed.User != nil {
+		return "", nil, fmt.Errorf("base URL must not include credentials")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" {
+		return "", nil, fmt.Errorf("base URL must not include a query, fragment or opaque part")
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	return strings.TrimRight(parsed.String(), "/"), parsed, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if zone := strings.IndexByte(host, '%'); zone >= 0 {
+		host = host[:zone]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func requestTimeout(timeout time.Duration) time.Duration {
+	if timeout == 0 {
+		return defaultTimeout
+	}
+	return timeout
+}
+
+func cloneDefaultTransport() *http.Transport {
+	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+		return transport.Clone()
+	}
+	return &http.Transport{}
+}
+
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func parseRetryAfter(value string) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || seconds < 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
