@@ -41,8 +41,7 @@ import (
 // connection source; the other stages apply only to authenticated requests.
 type Admission interface {
 	AllowPreAuth(source string) bool
-	AllowPrincipal(principalID string) bool
-	AllowGlobal() bool
+	AllowWork(principalID string, work int) (bool, string)
 }
 
 // Execution is the serial native execution boundary.
@@ -189,7 +188,7 @@ func (s *Server) Cleanup(ctx context.Context) error {
 }
 
 func (s *Server) commandPipeline(next http.Handler) http.Handler {
-	return s.preAuthLimitMiddleware(s.authMiddleware(s.authenticatedLimitMiddleware(s.concurrencyLimitMiddleware(next))))
+	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(next)))
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -227,6 +226,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, err := s.auth.Authenticate(r)
 		if err != nil {
+			s.logger.Warn("authentication failed",
+				"source", requestSource(r),
+				"scheme", s.authScheme,
+				"error_class", "unauthenticated")
 			if s.authScheme != "" {
 				w.Header().Set("WWW-Authenticate", s.authScheme)
 			}
@@ -242,34 +245,33 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 // authentication work is performed.
 func (s *Server) preAuthLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.admission.AllowPreAuth(requestSource(r)) {
-			s.rejectRateLimit(w, "pre_auth")
+		source := requestSource(r)
+		if !s.admission.AllowPreAuth(source) {
+			s.rejectRateLimit(w, "pre_auth", "source", source)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// authenticatedLimitMiddleware applies the independent per-principal budget
-// before the shared global budget, so one exhausted identity does not consume
-// global capacity.
-func (s *Server) authenticatedLimitMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, ok := security.PrincipalFromContext(r.Context())
-		if !ok {
-			s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
-			return
-		}
-		if !s.admission.AllowPrincipal(principal.ID) {
-			s.rejectRateLimit(w, "principal", "principal", principal.ID)
-			return
-		}
-		if !s.admission.AllowGlobal() {
-			s.rejectRateLimit(w, "global")
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+// admitWork charges the authenticated principal and global budgets only for
+// work that has passed request validation and authorization. The executor
+// charges a single command as one unit and a batch as its command count.
+func (s *Server) admitWork(w http.ResponseWriter, r *http.Request, work int) bool {
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return false
+	}
+	if work < 1 {
+		work = 1
+	}
+	allowed, stage := s.admission.AllowWork(principal.ID, work)
+	if !allowed {
+		s.rejectRateLimit(w, stage, "principal", principal.ID, "work", work)
+		return false
+	}
+	return true
 }
 
 // concurrencyLimitMiddleware bounds command handlers that are in flight. A
@@ -304,7 +306,11 @@ func (s *Server) rejectRateLimit(w http.ResponseWriter, scope string, attrs ...a
 	args := make([]any, 0, 2+len(attrs))
 	args = append(args, "scope", scope)
 	args = append(args, attrs...)
-	s.logger.Debug("rate limit exceeded", args...)
+	if scope == "pre_auth" {
+		s.logger.Debug("rate limit exceeded", args...)
+	} else {
+		s.logger.Warn("rate limit exceeded", args...)
+	}
 	s.writeError(w, http.StatusTooManyRequests, api.ErrorRateLimited, "too many requests")
 }
 
@@ -435,37 +441,46 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 	if !ok {
 		return
 	}
-	outcome, err := s.exec.SubmitLeaseRequest(ctx, []api.Command{cmd}, principal.ID, leaseID, meta)
-	if err != nil {
-		s.writeSubmitError(w, err)
+	if !s.admitWork(w, r, 1) {
 		return
 	}
-	s.writeSingleOutcome(w, principal.ID, string(cmd.Action), outcome)
+	outcome, err := s.exec.SubmitLeaseRequest(ctx, []api.Command{cmd}, principal.ID, leaseID, meta)
+	if err != nil {
+		s.writeSubmitError(w, principal.ID, meta.ID, err)
+		return
+	}
+	s.writeSingleOutcome(w, principal.ID, string(cmd.Action), meta.ID, outcome)
 }
 
-func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action string, outcome executor.Outcome) {
+func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action, requestID string, outcome executor.Outcome) {
 	switch outcome.Status {
 	case executor.StatusCompleted:
+		s.logger.Debug("command completed", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "replayed", outcome.Replayed)
 		s.writeJSON(w, http.StatusOK, api.Result{Status: api.StatusOK})
 	case executor.StatusFailed:
-		s.logger.Error("command execution failed", "principal", principalID, "action", action, "error_class", "execution_failed")
+		s.logger.Error("command execution failed", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed, "error_class", "execution_failed")
 		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
 	case executor.StatusTimeout:
-		s.logger.Warn("command execution timeout", "principal", principalID, "action", action, "effect", string(outcome.Effect))
+		s.logger.Warn("command execution timeout", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
 	case executor.StatusCancelled:
-		s.logger.Warn("command execution cancelled", "principal", principalID, "action", action, "effect", string(outcome.Effect))
+		s.logger.Warn("command execution cancelled", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "command cancelled")
 	case executor.StatusUnavailable:
-		s.logger.Warn("command execution unavailable", "principal", principalID, "action", action)
+		s.logger.Warn("command execution unavailable", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 	default:
-		s.logger.Error("command execution failed", "principal", principalID, "action", action, "error_class", "unknown_outcome")
+		s.logger.Error("command execution failed", "principal", principalID, "action", action, "request_id", requestID, "replayed", outcome.Replayed, "error_class", "unknown_outcome")
 		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
 	}
 }
 
-func (s *Server) writeSubmitError(w http.ResponseWriter, err error) {
+func (s *Server) writeSubmitError(w http.ResponseWriter, principalID, requestID string, err error) {
+	if errors.Is(err, executor.ErrRequestConflict) {
+		s.logger.Warn("request id conflict", "principal", principalID, "request_id", requestID, "error_class", "request_id_conflict")
+	} else {
+		s.logger.Debug("command submission rejected", "principal", principalID, "request_id", requestID, "error_class", submissionErrorClass(err))
+	}
 	switch {
 	case errors.Is(err, executor.ErrQueueFull):
 		w.Header().Set("Retry-After", "1")
@@ -487,6 +502,29 @@ func (s *Server) writeSubmitError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
 	default:
 		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+	}
+}
+
+func submissionErrorClass(err error) string {
+	switch {
+	case errors.Is(err, executor.ErrQueueFull):
+		return "queue_full"
+	case errors.Is(err, executor.ErrShuttingDown):
+		return "shutting_down"
+	case errors.Is(err, executor.ErrUnavailable):
+		return "unavailable"
+	case errors.Is(err, executor.ErrLeaseRequired), errors.Is(err, executor.ErrLeaseNotFound):
+		return "lease_required"
+	case errors.Is(err, executor.ErrLeaseExpired):
+		return "lease_expired"
+	case errors.Is(err, executor.ErrOutcomeCapacity):
+		return "outcome_capacity"
+	case errors.Is(err, api.ErrInvalidRequestID):
+		return "invalid_request_id"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timeout"
+	default:
+		return "internal"
 	}
 }
 
@@ -571,17 +609,21 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	if !ok {
 		return
 	}
-	outcome, err := s.exec.SubmitLeaseRequest(ctx, batch.Commands, principal.ID, leaseID, meta)
-	if err != nil {
-		s.writeSubmitError(w, err)
+	if !s.admitWork(w, r, len(batch.Commands)) {
 		return
 	}
-	s.writeBatchOutcome(w, principal.ID, batch.Commands, outcome)
+	outcome, err := s.exec.SubmitLeaseRequest(ctx, batch.Commands, principal.ID, leaseID, meta)
+	if err != nil {
+		s.writeSubmitError(w, principal.ID, meta.ID, err)
+		return
+	}
+	s.writeBatchOutcome(w, principal.ID, batch.Commands, meta.ID, outcome)
 }
 
-func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, commands []api.Command, outcome executor.Outcome) {
+func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, commands []api.Command, requestID string, outcome executor.Outcome) {
 	switch outcome.Status {
 	case executor.StatusCompleted:
+		s.logger.Debug("batch completed", "principal", principalID, "commands", len(commands), "request_id", requestID, "effect", string(outcome.Effect), "replayed", outcome.Replayed)
 		results := make([]api.BatchCommandResult, len(commands))
 		for i := range commands {
 			results[i] = api.BatchCommandResult{Index: i, Status: api.StatusOK}
@@ -594,7 +636,7 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 			s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
 			return
 		}
-		s.logger.Error("batch command failed", "principal", principalID, "index", failedIndex, "action", string(commands[failedIndex].Action), "error_class", "execution_failed")
+		s.logger.Error("batch command failed", "principal", principalID, "index", failedIndex, "action", string(commands[failedIndex].Action), "request_id", requestID, "completed", outcome.Completed, "total", outcome.Total, "effect", string(outcome.Effect), "replayed", outcome.Replayed, "error_class", "execution_failed")
 		results := make([]api.BatchCommandResult, 0, len(commands))
 		for i := range commands {
 			switch {
@@ -612,16 +654,16 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 		}
 		s.writeJSON(w, http.StatusOK, api.BatchResult{Status: api.StatusFailed, Results: results})
 	case executor.StatusTimeout:
-		s.logger.Warn("batch execution timeout", "principal", principalID, "effect", string(outcome.Effect))
+		s.logger.Warn("batch execution timeout", "principal", principalID, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
 	case executor.StatusCancelled:
-		s.logger.Warn("batch execution cancelled", "principal", principalID, "effect", string(outcome.Effect))
+		s.logger.Warn("batch execution cancelled", "principal", principalID, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "command cancelled")
 	case executor.StatusUnavailable:
-		s.logger.Warn("batch execution unavailable", "principal", principalID)
+		s.logger.Warn("batch execution unavailable", "principal", principalID, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 	default:
-		s.logger.Error("batch execution failed", "principal", principalID, "error_class", "unknown_outcome")
+		s.logger.Error("batch execution failed", "principal", principalID, "request_id", requestID, "replayed", outcome.Replayed, "error_class", "unknown_outcome")
 		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
 	}
 }
@@ -669,12 +711,17 @@ func (s *Server) createSessionHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.requireEmptyJSON(w, r) {
 		return
 	}
+	if !s.admitWork(w, r, 1) {
+		return
+	}
 
 	lease, err := s.exec.AcquireLease(principal.ID)
 	if err != nil {
+		s.logger.Warn("lease acquisition failed", "principal", principal.ID, "error_class", leaseErrorClass(err))
 		s.writeLeaseError(w, err)
 		return
 	}
+	s.logger.Info("lease acquired", "principal", principal.ID, "desktop", lease.DesktopID, "generation", lease.Generation)
 	s.writeLease(w, http.StatusCreated, lease)
 }
 
@@ -689,11 +736,16 @@ func (s *Server) renewSessionHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.requireEmptyJSON(w, r) {
 		return
 	}
+	if !s.admitWork(w, r, 1) {
+		return
+	}
 	lease, err := s.exec.RenewLease(principal.ID, r.PathValue("lease_id"))
 	if err != nil {
+		s.logger.Warn("lease renewal failed", "principal", principal.ID, "error_class", leaseErrorClass(err))
 		s.writeLeaseError(w, err)
 		return
 	}
+	s.logger.Info("lease renewed", "principal", principal.ID, "desktop", lease.DesktopID, "generation", lease.Generation)
 	s.writeLease(w, http.StatusOK, lease)
 }
 
@@ -708,13 +760,18 @@ func (s *Server) releaseSessionHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.requireEmptyJSON(w, r) {
 		return
 	}
+	if !s.admitWork(w, r, 1) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.commandTimeout)
 	defer cancel()
 	lease, err := s.exec.ReleaseLease(ctx, principal.ID, r.PathValue("lease_id"))
 	if err != nil {
+		s.logger.Warn("lease release failed", "principal", principal.ID, "error_class", leaseErrorClass(err))
 		s.writeLeaseError(w, err)
 		return
 	}
+	s.logger.Info("lease released", "principal", principal.ID, "desktop", lease.DesktopID, "generation", lease.Generation, "state", string(lease.State))
 	s.writeLease(w, http.StatusOK, lease)
 }
 
@@ -735,8 +792,12 @@ func (s *Server) sessionStatusHandler(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.admitWork(w, r, 1) {
+		return
+	}
 	lease, err := s.exec.LeaseStatus(principal.ID, r.PathValue("lease_id"))
 	if err != nil {
+		s.logger.Debug("lease status denied", "principal", principal.ID, "error_class", leaseErrorClass(err))
 		s.writeLeaseError(w, err)
 		return
 	}
@@ -756,10 +817,14 @@ func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
+	if !s.admitWork(w, r, 1) {
+		return
+	}
 	versions := []string{"v2"}
 	if s.enableV1 {
 		versions = append(versions, "v1")
 	}
+	s.logger.Debug("capabilities read", "principal", principal.ID, "versions", len(versions))
 	s.writeJSON(w, http.StatusOK, api.Capabilities{
 		InstanceID:      s.exec.InstanceID(),
 		DesktopID:       s.exec.DesktopID(),
@@ -803,11 +868,16 @@ func (s *Server) requestOutcomeHandler(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequestID, "invalid request id")
 		return
 	}
+	if !s.admitWork(w, r, 1) {
+		return
+	}
 	record, found := s.exec.RequestOutcome(principal.ID, requestID)
 	if !found {
+		s.logger.Debug("request outcome not found", "principal", principal.ID, "request_id", requestID)
 		s.writeError(w, http.StatusNotFound, api.ErrorNotFound, "not found")
 		return
 	}
+	s.logger.Debug("request outcome read", "principal", principal.ID, "request_id", requestID, "terminal", record.Terminal, "status", string(record.Outcome.Status))
 	if !record.Terminal {
 		w.Header().Set("Retry-After", "1")
 		s.writeJSON(w, http.StatusAccepted, api.RequestOutcome{
@@ -840,11 +910,15 @@ func (s *Server) geometryHandler(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
-	info, err := s.exec.Geometry(r.Context())
-	if err != nil {
-		s.writeGeometryError(w, err)
+	if !s.admitWork(w, r, 1) {
 		return
 	}
+	info, err := s.exec.Geometry(r.Context())
+	if err != nil {
+		s.writeGeometryError(w, principal.ID, err)
+		return
+	}
+	s.logger.Debug("geometry read", "principal", principal.ID, "width", info.DisplayBounds.Width, "height", info.DisplayBounds.Height, "generation", info.GeometryGeneration)
 	s.writeJSON(w, http.StatusOK, api.DesktopGeometry{
 		DesktopID:  s.exec.DesktopID(),
 		InstanceID: s.exec.InstanceID(),
@@ -858,7 +932,8 @@ func (s *Server) geometryHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) writeGeometryError(w http.ResponseWriter, err error) {
+func (s *Server) writeGeometryError(w http.ResponseWriter, principalID string, err error) {
+	s.logger.Warn("geometry read failed", "principal", principalID, "error_class", geometryErrorClass(err))
 	switch {
 	case errors.Is(err, executor.ErrQueueFull):
 		w.Header().Set("Retry-After", "1")
@@ -922,6 +997,38 @@ func (s *Server) writeLease(w http.ResponseWriter, status int, lease executor.Le
 		State:      string(lease.State),
 		ExpiresAt:  lease.ExpiresAt.UTC().Format(time.RFC3339),
 	})
+}
+
+func leaseErrorClass(err error) string {
+	switch {
+	case errors.Is(err, executor.ErrLeaseRequired):
+		return "lease_required"
+	case errors.Is(err, executor.ErrLeaseConflict):
+		return "lease_conflict"
+	case errors.Is(err, executor.ErrLeaseExpired):
+		return "lease_expired"
+	case errors.Is(err, executor.ErrLeaseNotFound):
+		return "not_found"
+	case errors.Is(err, executor.ErrLeaseReleaseUnconfirmed):
+		return "release_unconfirmed"
+	case errors.Is(err, executor.ErrUnavailable), errors.Is(err, executor.ErrShuttingDown):
+		return "unavailable"
+	default:
+		return "internal"
+	}
+}
+
+func geometryErrorClass(err error) string {
+	switch {
+	case errors.Is(err, executor.ErrQueueFull):
+		return "queue_full"
+	case errors.Is(err, executor.ErrExecutionTimeout), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "timeout"
+	case errors.Is(err, executor.ErrUnavailable), errors.Is(err, executor.ErrShuttingDown):
+		return "unavailable"
+	default:
+		return "internal"
+	}
 }
 
 func (s *Server) writeLeaseError(w http.ResponseWriter, err error) {

@@ -458,3 +458,16 @@ func TestPrincipalContext(t *testing.T) {
 		t.Fatal("empty context unexpectedly contained a principal")
 	}
 }
+
+func TestCredentialsRejectDuplicateKeys(t *testing.T) {
+	tests := []string{
+		`{"version":1,"version":1,"principals":[]}`,
+		`{"version":1,"principals":[{"id":"engine-1","id":"engine-2","token_sha256":"` + hashToken(testToken) + `","desktops":["vdi-1"],"scopes":["input.mouse"]}]}`,
+	}
+	for _, content := range tests {
+		path := writeFile(t, content, 0o600)
+		if _, err := LoadTokenAuthenticator(path); err == nil || !strings.Contains(err.Error(), "duplicate object key") {
+			t.Fatalf("LoadTokenAuthenticator error = %v, want duplicate-key rejection", err)
+		}
+	}
+}

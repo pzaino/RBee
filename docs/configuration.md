@@ -49,6 +49,8 @@ and is not a production security boundary. See `docs/security.md`.
 The configuration file is a single JSON object.
 
 - Unknown fields are rejected at every nesting level.
+- Duplicate object keys are rejected at every nesting level.
+- JSON nesting deeper than 64 levels is rejected.
 - A second JSON document or trailing data is rejected.
 - Empty files are rejected.
 - Files larger than 1 MiB are rejected.
@@ -88,7 +90,7 @@ The configuration file is a single JSON object.
 | `execution.shutdown_timeout` | `30s` |
 | `execution.cleanup_timeout` | `5s` |
 | `rate_limit.per_client` | `10` |
-| `rate_limit.burst` | `10` |
+| `rate_limit.burst` | `32` |
 | `rate_limit.global_per_second` | `100` |
 | `rate_limit.global_burst` | `100` |
 | `rate_limit.pre_auth_per_second` | `20` |
@@ -228,23 +230,34 @@ geometry and outcome lookup are admitted in three stages:
 2. `rate_limit.per_client` and `rate_limit.burst` bound each authenticated
    principal independently.
 3. `rate_limit.global_per_second` and `rate_limit.global_burst` cap all
-   authenticated command requests on the server.
+   authenticated work on the server.
 
-A rejected request receives 429 before decoding or executing a command. This
-also applies to lease renewal and release, so the lease duration must cover any
-period in which the owning principal has exhausted its own or the global
-budget. Health probes are exempt. Keyed limiter state is held in memory and
-bounded to 4096 keys per stage; entries idle for ten minutes are reclaimed when
-the table reaches capacity.
+The authenticated stages charge work units after the request has passed syntax,
+authorization, lease and request-ID checks. A single command costs one unit, a
+batch costs its command count, and each lease, capability, geometry or outcome
+request costs one unit. Malformed, unauthorized or rejected requests do not
+consume an authenticated budget. A principal and global reservation is taken
+together; if the global budget denies the work, the principal reservation is
+cancelled instead of charging for work that did not run.
+
+`rate_limit.burst` must be at least the largest batch an operator intends to
+admit; the default `32` covers the default `execution.max_batch_commands` of
+32. A batch larger than the available burst receives 429 rather than being split
+or partially executed. Admission applies to lease renewal and release too, so
+the lease duration must cover any period in which the owning principal has
+exhausted its own or the global budget. Health probes are exempt. Keyed limiter
+state is held in memory and bounded to 4096 keys per stage; entries idle for ten
+minutes are reclaimed when the table reaches capacity.
 
 `-ratelimit RATE,BURST` overrides the per-principal budget only; the
 pre-authentication and global budgets are configured through the file or
 environment.
 
 The management routes also enforce `server.max_body_bytes` over the complete
-request body and `server.max_concurrent_requests` for handlers in flight. An oversized body receives 413 before authorization or execution.
-Excess concurrency receives 503 with `Retry-After: 1` instead of queueing.
-Health probes are exempt from command concurrency admission.
+request body and `server.max_concurrent_requests` for handlers in flight. An
+oversized body receives 413 before authorization or execution. Excess
+concurrency receives 503 with `Retry-After: 1` instead of queueing. Health
+probes are exempt from command concurrency admission.
 
 Batch requests are additionally bounded by `execution.max_batch_commands`. An
 empty or oversized batch receives 400 before authorization or execution.

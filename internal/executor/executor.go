@@ -71,6 +71,7 @@ type Outcome struct {
 	FailedIndex int
 	Err         error
 	Info        desktop.Info
+	Replayed    bool
 }
 
 var (

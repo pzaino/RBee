@@ -261,17 +261,69 @@ func TestRequestSourceUsesConnectionAddress(t *testing.T) {
 	}
 }
 
-func TestAuthenticatedLimitRequiresPrincipalInContext(t *testing.T) {
+func TestAdmitWorkRequiresPrincipalInContext(t *testing.T) {
 	admission := permissiveAdmission()
 	s := newTestServer(t, desktopfake.New(), admission)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
 	rr := httptest.NewRecorder()
-	s.authenticatedLimitMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Fatal("next handler was called without a principal")
-	})).ServeHTTP(rr, req)
-
+	if s.admitWork(rr, req, 1) {
+		t.Fatal("admitWork succeeded without a principal")
+	}
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
+	}
+}
+
+func TestBatchAdmissionChargesCommandCount(t *testing.T) {
+	backend := desktopfake.New()
+	admission := permissiveAdmission()
+	s := newTestServer(t, backend, admission)
+	rr := serveBatch(t, s, `{"commands":[{"action":"moveMouse","x":1,"y":2},{"action":"click"}]}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	if got := admission.work(); !slices.Equal(got, []int{2}) {
+		t.Fatalf("work charges = %v, want [2]", got)
+	}
+}
+
+func TestRejectedRequestDoesNotConsumeWork(t *testing.T) {
+	backend := desktopfake.New()
+	admission := permissiveAdmission()
+	s := newTestServer(t, backend, admission)
+
+	if rr := serveServer(t, s, http.MethodPost, `{"action":`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("malformed request status = %d, want 400", rr.Code)
+	}
+	if rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusOK {
+		t.Fatalf("valid request status = %d, want 200", rr.Code)
+	}
+	if got := admission.work(); !slices.Equal(got, []int{1}) {
+		t.Fatalf("work charges = %v, want only the valid request", got)
+	}
+}
+
+func TestWeightedBatchRateLimitConsumesWork(t *testing.T) {
+	limits, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rate.Limit(1_000_000),
+		PreAuthBurst:          1000,
+		PerPrincipalPerSecond: rate.Limit(0.000001),
+		PerPrincipalBurst:     2,
+		GlobalPerSecond:       rate.Limit(1_000_000),
+		GlobalBurst:           1000,
+	})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+	backend := desktopfake.New()
+	s := newTestServerWithExecutor(t, newTestExecutor(t, backend), limits, testLogger(), testServerConfig())
+
+	batch := `{"commands":[{"action":"moveMouse","x":1,"y":2},{"action":"click"}]}`
+	if rr := serveBatch(t, s, batch); rr.Code != http.StatusOK {
+		t.Fatalf("full batch status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	if rr := serveBatch(t, s, `{"commands":[{"action":"click"}]}`); rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("follow-up batch status = %d, want 429", rr.Code)
 	}
 }

@@ -91,7 +91,7 @@ func TestDefaults(t *testing.T) {
 		cfg.Execution.LeaseDuration.Std() != 60*time.Second {
 		t.Fatal("execution timeout defaults do not match")
 	}
-	if cfg.RateLimit.PerClient != 10 || cfg.RateLimit.Burst != 10 {
+	if cfg.RateLimit.PerClient != 10 || cfg.RateLimit.Burst != 32 {
 		t.Fatal("rate-limit defaults do not match")
 	}
 	if cfg.Logging.Level != "info" || cfg.Logging.Format != "json" {
@@ -264,6 +264,8 @@ func TestStrictFileErrors(t *testing.T) {
 	}{
 		{name: "unknown top-level field", content: `{"unknown": true}`, want: "unknown field"},
 		{name: "unknown nested field", content: `{"server": {"unknown": 1}}`, want: "unknown field"},
+		{name: "duplicate top-level field", content: `{"server": {"host": "127.0.0.1"}, "server": {"host": "127.0.0.1"}}`, want: "duplicate object key"},
+		{name: "duplicate nested field", content: `{"server": {"host": "127.0.0.1", "host": "0.0.0.0"}}`, want: "duplicate object key"},
 		{name: "extra document", content: base + `{}`, want: "more than one"},
 		{name: "trailing data", content: base + `nonsense`, want: "trailing data"},
 		{name: "empty", content: `   `, want: "is empty"},

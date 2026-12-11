@@ -52,7 +52,9 @@ The credentials file is a single strict JSON object:
 
 Rules:
 
-- unknown fields, extra documents and trailing data are rejected;
+- unknown fields, duplicate object keys at any nesting level, extra documents
+  and trailing data are rejected;
+- JSON nesting deeper than 64 levels is rejected;
 - version must be `1`;
 - at least one principal is required;
 - principal IDs must be unique within each section and match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`;
@@ -116,10 +118,18 @@ material is never logged.
 
 ## Rate limiting
 
-The command route is admitted in three stages. A source-keyed limiter is applied
-before authentication, an independent per-principal budget follows
-authentication, and a shared global budget caps authenticated commands. A
-rejected request receives 429 and never reaches the desktop backend.
+The command and management routes are admitted in three stages. A source-keyed
+limiter is applied before authentication; independent per-principal and shared
+global budgets are charged after syntax, authorization, lease and request-ID
+checks. Malformed, unauthorized or rejected work therefore does not consume an
+authenticated budget. A rejected request receives 429 and never reaches the
+desktop backend.
+
+A single command costs one work unit and a batch costs its command count, so a
+batch cannot bypass the per-principal or global budget. The principal and global
+reservations are taken together: if the global budget denies the work, the
+principal reservation is cancelled. The configured burst must cover the largest
+batch an operator intends to admit.
 
 The source key is the TCP peer address. `X-Forwarded-For`, `X-Real-IP` and
 similar forwarding headers are not trusted, because the listener is not placed
@@ -127,6 +137,22 @@ behind a trusted proxy. Keyed limiter state is held in memory and bounded to
 4096 keys per stage; entries idle for ten minutes are reclaimed when the table
 reaches capacity, so source churn cannot grow it without limit. Health probes
 are exempt from all three stages.
+
+## Audit events
+
+Security-relevant events are emitted as structured records with fixed field
+names and bounded values: authentication failures, rate-limit denials,
+authorization denials, lease acquisition/renewal/release results, request-ID
+conflicts and replays, geometry failures, and command or batch terminal
+outcomes. Records include the principal, action or request identifier where
+available, effect and completed counts, and an error classification. Request
+bodies, type text, key values, credentials, tokens, raw backend errors and
+unknown action names are never logged. Lease identifiers are not logged; lease
+desktop and generation are recorded instead.
+
+High-volume successful command and read events are emitted at debug level.
+Authentication and rate-limit denials are warnings but remain bounded by the
+pre-authentication admission stage and the fixed event fields.
 
 ## Request limits
 
@@ -323,6 +349,11 @@ return 503. Geometry reads do not require or consume a lease.
 - The outcome registry is global rather than per-principal; one principal can
   evict another principal's terminal outcomes by consuming capacity. Per-client
   quotas remain future hardening.
+- Audit records go to the configured process logger only; there is no separate
+  tamper-evident audit sink or remote collector.
+- Rate-limit logs are fixed-field warnings but are not sampled; the
+  pre-authentication stage bounds how fast an unauthenticated source can
+  generate them.
 - Without `X-RBee-Request-ID`, a lost response has no replay protection.
 - The native backend supports one Linux X11 screen. Wayland, multi-monitor
   topology and non-ASCII text input are not supported.

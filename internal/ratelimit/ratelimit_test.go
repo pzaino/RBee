@@ -229,3 +229,49 @@ func TestConcurrentPrincipalLimitAllowsOneBurst(t *testing.T) {
 		t.Fatalf("allowed requests = %d, want 1", got)
 	}
 }
+
+func TestAllowWorkChargesBatchWork(t *testing.T) {
+	cfg := validConfig()
+	cfg.PerPrincipalPerSecond = rate.Limit(0.000001)
+	cfg.PerPrincipalBurst = 2
+	cfg.GlobalPerSecond = rate.Limit(0.000001)
+	cfg.GlobalBurst = 10
+	set, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if allowed, stage := set.AllowWork("engine-1", 2); !allowed || stage != "" {
+		t.Fatalf("first batch = %v %q", allowed, stage)
+	}
+	if allowed, stage := set.AllowWork("engine-1", 1); allowed || stage != "principal" {
+		t.Fatalf("second batch = %v %q, want principal denial", allowed, stage)
+	}
+	if allowed, stage := set.AllowWork("engine-2", 2); !allowed || stage != "" {
+		t.Fatalf("independent principal batch = %v %q", allowed, stage)
+	}
+	if allowed, stage := set.AllowWork("engine-2", 3); allowed || stage != "principal" {
+		t.Fatalf("oversized work = %v %q, want principal denial", allowed, stage)
+	}
+}
+
+func TestAllowWorkRollsBackPrincipalOnGlobalDenial(t *testing.T) {
+	cfg := validConfig()
+	cfg.PerPrincipalPerSecond = rate.Limit(0.000001)
+	cfg.PerPrincipalBurst = 1
+	cfg.GlobalPerSecond = rate.Limit(10)
+	cfg.GlobalBurst = 1
+	set, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if allowed, stage := set.AllowWork("engine-1", 1); !allowed || stage != "" {
+		t.Fatalf("first work = %v %q", allowed, stage)
+	}
+	if allowed, stage := set.AllowWork("engine-2", 1); allowed || stage != "global" {
+		t.Fatalf("second work = %v %q, want global denial", allowed, stage)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if allowed, stage := set.AllowWork("engine-2", 1); !allowed || stage != "" {
+		t.Fatalf("work after global refill = %v %q; principal budget was not rolled back", allowed, stage)
+	}
+}

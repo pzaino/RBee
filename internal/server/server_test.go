@@ -72,6 +72,7 @@ type fakeAdmission struct {
 	preAuthCalls     int
 	principalCalls   int
 	globalCalls      int
+	workCalls        []int
 }
 
 func permissiveAdmission() *fakeAdmission {
@@ -86,19 +87,20 @@ func (f *fakeAdmission) AllowPreAuth(source string) bool {
 	return f.preAuthAllowed
 }
 
-func (f *fakeAdmission) AllowPrincipal(principalID string) bool {
+func (f *fakeAdmission) AllowWork(principalID string, work int) (bool, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.principalCalls++
 	f.principalKeys = append(f.principalKeys, principalID)
-	return f.principalAllowed
-}
-
-func (f *fakeAdmission) AllowGlobal() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	if !f.principalAllowed {
+		return false, "principal"
+	}
 	f.globalCalls++
-	return f.globalAllowed
+	f.workCalls = append(f.workCalls, work)
+	if !f.globalAllowed {
+		return false, "global"
+	}
+	return true, ""
 }
 
 func (f *fakeAdmission) counts() (preAuth, principal, global int) {
@@ -111,6 +113,12 @@ func (f *fakeAdmission) keys() (preAuth []string, principal []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.preAuthKeys...), append([]string(nil), f.principalKeys...)
+}
+
+func (f *fakeAdmission) work() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int(nil), f.workCalls...)
 }
 
 func newTestExecutor(t *testing.T, backend *desktopfake.Backend) *executor.Executor {
@@ -552,8 +560,8 @@ func TestServerAdmissionIsPerInstance(t *testing.T) {
 	}
 
 	logged := logBuf.String()
-	if !strings.Contains(logged, `"level":"DEBUG"`) || !strings.Contains(logged, `"msg":"rate limit exceeded"`) {
-		t.Fatalf("rate-limit log = %q, want a structured debug event", logged)
+	if !strings.Contains(logged, `"level":"WARN"`) || !strings.Contains(logged, `"msg":"rate limit exceeded"`) {
+		t.Fatalf("rate-limit log = %q, want a structured warning event", logged)
 	}
 	if strings.Contains(logged, "click") {
 		t.Fatalf("rate-limit log contains request data: %q", logged)

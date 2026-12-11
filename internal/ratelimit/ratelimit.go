@@ -93,6 +93,36 @@ func (s *Set) AllowGlobal() bool {
 	return s.global.Allow()
 }
 
+// AllowWork admits one authenticated request weighted by the number of command
+// steps it will execute. It reserves the principal and global budgets together:
+// if the global budget denies the work, the principal reservation is cancelled
+// so a global shortage cannot consume a principal's budget.
+func (s *Set) AllowWork(principalID string, work int) (bool, string) {
+	if s == nil || s.principals == nil || s.global == nil {
+		return false, "principal"
+	}
+	if work < 1 {
+		work = 1
+	}
+	now := time.Now()
+	principalReservation := s.principals.reserveN(principalID, work, now)
+	if !principalReservation.OK() || principalReservation.Delay() > 0 {
+		if principalReservation.OK() {
+			principalReservation.CancelAt(now)
+		}
+		return false, "principal"
+	}
+	globalReservation := s.global.ReserveN(now, work)
+	if !globalReservation.OK() || globalReservation.Delay() > 0 {
+		principalReservation.CancelAt(now)
+		if globalReservation.OK() {
+			globalReservation.CancelAt(now)
+		}
+		return false, "global"
+	}
+	return true, ""
+}
+
 func validLimit(limit rate.Limit) bool {
 	return limit > 0 && !math.IsNaN(float64(limit))
 }
@@ -124,6 +154,14 @@ func newKeyedLimiter(limit rate.Limit, burst int, ttl time.Duration, maxKeys int
 }
 
 func (k *keyedLimiter) allow(key string) bool {
+	return k.entry(key).Allow()
+}
+
+func (k *keyedLimiter) reserveN(key string, n int, now time.Time) *rate.Reservation {
+	return k.entry(key).ReserveN(now, n)
+}
+
+func (k *keyedLimiter) entry(key string) *rate.Limiter {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
@@ -140,7 +178,7 @@ func (k *keyedLimiter) allow(key string) bool {
 		k.entries[key] = entry
 	}
 	entry.lastSeen = now
-	return entry.limiter.Allow()
+	return entry.limiter
 }
 
 // removeExpiredLocked drops entries idle for at least the configured TTL. A

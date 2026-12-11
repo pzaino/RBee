@@ -47,6 +47,9 @@ func TestRequestReplayAvoidsSecondExecution(t *testing.T) {
 		second.Effect != first.Effect || second.Completed != first.Completed {
 		t.Fatalf("outcomes = %#v, %#v", first, second)
 	}
+	if first.Replayed || !second.Replayed {
+		t.Fatalf("replay flags = %v, %v", first.Replayed, second.Replayed)
+	}
 	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
 		t.Fatalf("operations = %#v, want one click", ops)
 	}
@@ -118,6 +121,9 @@ func TestInFlightRequestCoalesces(t *testing.T) {
 	}
 	if first.outcome.Status != StatusCompleted || second.outcome.Status != StatusCompleted {
 		t.Fatalf("outcomes = %#v, %#v", first.outcome, second.outcome)
+	}
+	if first.outcome.Replayed || !second.outcome.Replayed {
+		t.Fatalf("replay flags = %v, %v", first.outcome.Replayed, second.outcome.Replayed)
 	}
 	if ops := inputOperations(backend); len(ops) != 1 {
 		t.Fatalf("operations = %#v, want one click", ops)

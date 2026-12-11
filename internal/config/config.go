@@ -19,11 +19,12 @@ package config
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"time"
+
+	"github.com/pzaino/RBee/internal/strictjson"
 )
 
 const maxConfigFileBytes = 1 << 20
@@ -171,7 +172,7 @@ func Default() Config {
 		},
 		RateLimit: RateLimitConfig{
 			PerClient:        10,
-			Burst:            10,
+			Burst:            32,
 			GlobalPerSecond:  100,
 			GlobalBurst:      100,
 			PreAuthPerSecond: 20,
@@ -248,22 +249,8 @@ func decodeFile(path string, cfg *Config) error {
 		return fmt.Errorf("config %q is empty", path)
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(cfg); err != nil {
-		if errors.Is(err, io.EOF) {
-			return fmt.Errorf("config %q is empty", path)
-		}
+	if err := strictjson.Decode(data, cfg); err != nil {
 		return fmt.Errorf("decode config %q: %w", path, err)
-	}
-
-	var extra json.RawMessage
-	err = dec.Decode(&extra)
-	if err == nil {
-		return fmt.Errorf("config %q contains more than one JSON document", path)
-	}
-	if !errors.Is(err, io.EOF) {
-		return fmt.Errorf("config %q contains trailing data: %w", path, err)
 	}
 	return nil
 }

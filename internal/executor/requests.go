@@ -125,6 +125,7 @@ func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Comman
 			}
 			if record.terminal {
 				outcome := record.outcome
+				outcome.Replayed = true
 				e.mu.Unlock()
 				cancel()
 				return outcome, nil
@@ -136,6 +137,7 @@ func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Comman
 			case <-done:
 				e.mu.Lock()
 				outcome := record.outcome
+				outcome.Replayed = true
 				e.mu.Unlock()
 				return outcome, nil
 			case <-ctx.Done():

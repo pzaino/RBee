@@ -161,7 +161,9 @@ Content-Type: application/json
 ```
 
 Batch length, whole-batch authorization, sequential execution, stop-on-failure
-and result ordering follow the v1 batch contract.
+and result ordering follow the v1 batch contract. The batch is charged against
+the per-principal and global rate budgets as its command count, so it cannot
+bypass work admission.
 
 ## Live geometry
 

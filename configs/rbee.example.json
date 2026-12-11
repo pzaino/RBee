@@ -36,7 +36,7 @@
   },
   "rate_limit": {
     "per_client": 10,
-    "burst": 10,
+    "burst": 32,
     "global_per_second": 100,
     "global_burst": 100,
     "pre_auth_per_second": 20,

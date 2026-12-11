@@ -20,7 +20,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +27,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"github.com/pzaino/RBee/internal/strictjson"
 )
 
 const (
@@ -318,19 +319,8 @@ func readCredentialsFile(path string) ([]byte, error) {
 
 func decodeCredentials(data []byte) (credentialsDocument, error) {
 	var document credentialsDocument
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&document); err != nil {
+	if err := strictjson.Decode(data, &document); err != nil {
 		return credentialsDocument{}, fmt.Errorf("decode credentials: %w", err)
-	}
-
-	var extra json.RawMessage
-	err := decoder.Decode(&extra)
-	if err == nil {
-		return credentialsDocument{}, fmt.Errorf("credentials contain more than one JSON document")
-	}
-	if !errors.Is(err, io.EOF) {
-		return credentialsDocument{}, fmt.Errorf("credentials contain trailing data: %w", err)
 	}
 	return document, nil
 }
