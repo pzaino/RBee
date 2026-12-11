@@ -4,6 +4,7 @@ go 1.26.11
 
 require (
 	github.com/go-vgo/robotgo v0.110.8
+	github.com/robotn/xgb v0.10.0
 	golang.org/x/time v0.12.0
 )
 
@@ -18,7 +19,6 @@ require (
 	github.com/otiai10/gosseract v2.2.1+incompatible // indirect
 	github.com/otiai10/mint v1.6.3 // indirect
 	github.com/power-devops/perfstat v0.0.0-20240221224432-82ca36839d55 // indirect
-	github.com/robotn/xgb v0.10.0 // indirect
 	github.com/robotn/xgbutil v0.10.0 // indirect
 	github.com/shirou/gopsutil/v4 v4.25.7 // indirect
 	github.com/tailscale/win v0.0.0-20250627215312-f4da2b8ee071 // indirect

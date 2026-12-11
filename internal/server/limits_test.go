@@ -26,7 +26,6 @@ import (
 	"time"
 
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
-	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/pkg/api"
 )
 
@@ -87,7 +86,7 @@ func TestCommandRejectsDeclaredOversizedBody(t *testing.T) {
 	rr := serveServer(t, s, http.MethodPost, clickCommandBody)
 	assertErrorResponse(t, rr, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge)
 	assertSecurityHeaders(t, rr)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an oversized body: %v", ops)
 	}
 }
@@ -97,12 +96,13 @@ func TestCommandRejectsStreamedOversizedBody(t *testing.T) {
 	s := newBodyLimitServer(t, backend, int64(len(clickCommandBody)-1))
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", hiddenLengthReader{strings.NewReader(clickCommandBody)})
+	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
 	assertErrorResponse(t, rr, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an oversized stream: %v", ops)
 	}
 }
@@ -113,12 +113,13 @@ func TestCommandRejectsOversizedTrailingBody(t *testing.T) {
 	s := newBodyLimitServer(t, backend, int64(len(clickCommandBody)+7))
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", hiddenLengthReader{strings.NewReader(body)})
+	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
 	assertErrorResponse(t, rr, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called despite oversized trailing data: %v", ops)
 	}
 }
@@ -128,12 +129,13 @@ func TestCommandRejectsBodyDrainFailure(t *testing.T) {
 	s := newBodyLimitServer(t, backend, 1024)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", &failingAfterReader{remaining: []byte(clickCommandBody)})
+	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called after a body read failure: %v", ops)
 	}
 }
@@ -143,19 +145,17 @@ func TestCommandWriteFailureIsLogged(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	backend := desktopfake.New()
 
-	s, err := New(backend, permissiveAdmission(), logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	s := newTestServerWithLoggerAndConfig(t, backend, permissiveAdmission(), logger, testServerConfig())
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(clickCommandBody))
+	req.Header.Set("Content-Type", "application/json")
 	writer := &failingResponseWriter{}
 	s.Handler().ServeHTTP(writer, req)
 
 	if writer.status != http.StatusOK {
 		t.Fatalf("status = %d, want %d", writer.status, http.StatusOK)
 	}
-	if ops := backend.Operations(); len(ops) != 1 {
+	if ops := inputOperations(backend); len(ops) != 1 {
 		t.Fatalf("backend operations = %d, want 1", len(ops))
 	}
 	if !strings.Contains(logBuf.String(), "error writing response") {
@@ -169,7 +169,7 @@ func TestCommandAcceptsBodyAtLimit(t *testing.T) {
 
 	rr := serveServer(t, s, http.MethodPost, clickCommandBody)
 	assertSuccessResponse(t, rr)
-	if ops := backend.Operations(); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
+	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
 		t.Fatalf("backend operations = %v, want one click", ops)
 	}
 }
@@ -184,6 +184,7 @@ func TestConcurrencyLimitShedsExcessCommands(t *testing.T) {
 	defer block.Release()
 
 	firstReq := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(clickCommandBody))
+	firstReq.Header.Set("Content-Type", "application/json")
 	firstRR := httptest.NewRecorder()
 	firstDone := make(chan struct{})
 	go func() {
@@ -207,7 +208,7 @@ func TestConcurrencyLimitShedsExcessCommands(t *testing.T) {
 		t.Fatalf("Retry-After = %q, want %q", got, "1")
 	}
 	assertSecurityHeaders(t, second)
-	if ops := backend.Operations(); len(ops) != 1 {
+	if ops := inputOperations(backend); len(ops) != 1 {
 		t.Fatalf("backend operations while first is blocked = %d, want 1", len(ops))
 	}
 
@@ -225,7 +226,7 @@ func TestConcurrencyLimitShedsExcessCommands(t *testing.T) {
 	if third.Code != http.StatusOK {
 		t.Fatalf("third command status = %d, want %d", third.Code, http.StatusOK)
 	}
-	if ops := backend.Operations(); len(ops) != 2 {
+	if ops := inputOperations(backend); len(ops) != 2 {
 		t.Fatalf("backend operations after release = %d, want 2", len(ops))
 	}
 }
@@ -240,6 +241,7 @@ func TestConcurrencyLimitIsPerServer(t *testing.T) {
 	defer block.Release()
 
 	firstReq := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(clickCommandBody))
+	firstReq.Header.Set("Content-Type", "application/json")
 	firstRR := httptest.NewRecorder()
 	firstDone := make(chan struct{})
 	go func() {

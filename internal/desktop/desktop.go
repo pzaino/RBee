@@ -22,8 +22,16 @@ import (
 	"errors"
 )
 
-// ErrUnsupported reports that a backend does not implement an operation.
-var ErrUnsupported = errors.New("desktop operation unsupported")
+var (
+	// ErrUnsupported reports that a backend does not implement an operation.
+	ErrUnsupported = errors.New("desktop operation unsupported")
+	// ErrUnavailable reports that the native desktop cannot be used.
+	ErrUnavailable = errors.New("desktop unavailable")
+	// ErrInvalidInput reports an input rejected before dispatch.
+	ErrInvalidInput = errors.New("desktop input rejected")
+	// ErrUncertain reports that a native call failed with an unknown effect.
+	ErrUncertain = errors.New("desktop input outcome uncertain")
+)
 
 // Point is a native screen-space coordinate.
 type Point struct {

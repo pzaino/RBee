@@ -16,7 +16,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -43,7 +42,7 @@ func TestCommandRequiresDesktopGrant(t *testing.T) {
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
 	assertErrorResponse(t, rr, http.StatusForbidden, api.ErrorForbidden)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called without a desktop grant: %v", ops)
 	}
 }
@@ -67,9 +66,13 @@ func TestCommandRequiresActionScope(t *testing.T) {
 			auth := principalAuthenticator("engine-1", []string{testDesktopID}, tt.scopes)
 			s := newTestServerWithAuth(t, backend, permissiveAdmission(), auth)
 
-			rr := serveServer(t, s, http.MethodPost, `{"action":"`+tt.action+`"}`)
+			body := `{"action":"` + tt.action + `"}`
+			if tt.action == "keyTap" {
+				body = `{"action":"keyTap","value":"Return"}`
+			}
+			rr := serveServer(t, s, http.MethodPost, body)
 			assertErrorResponse(t, rr, http.StatusForbidden, api.ErrorForbidden)
-			if ops := backend.Operations(); len(ops) != 0 {
+			if ops := inputOperations(backend); len(ops) != 0 {
 				t.Fatalf("desktop backend was called without the %s scope: %v", tt.action, ops)
 			}
 		})
@@ -83,7 +86,7 @@ func TestCommandWithGrantedScopeReachesBackend(t *testing.T) {
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`)
 	assertSuccessResponse(t, rr)
-	ops := backend.Operations()
+	ops := inputOperations(backend)
 	if len(ops) != 1 || ops[0].Name != desktopfake.OpClick || ops[0].Button != desktop.ButtonLeft {
 		t.Fatalf("backend operations = %v, want one left click", ops)
 	}
@@ -96,18 +99,7 @@ func TestUnknownActionIsRejectedWithoutExecution(t *testing.T) {
 
 	rr := serveServer(t, s, http.MethodPost, `{"action":"not_an_action"}`)
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidAction)
-	if ops := backend.Operations(); len(ops) != 0 {
-		t.Fatalf("desktop backend was called for an unknown action: %v", ops)
-	}
-}
-
-func TestExecuteCommandRejectsUnknownAction(t *testing.T) {
-	backend := desktopfake.New()
-	err := executeCommand(context.Background(), api.Command{Action: "not_an_action"}, backend)
-	if err == nil || err.Error() != "unknown action" {
-		t.Fatalf("error = %v, want unknown action", err)
-	}
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an unknown action: %v", ops)
 	}
 }
@@ -117,13 +109,14 @@ func TestCommandRequiresAuthenticatedPrincipalInContext(t *testing.T) {
 	s := newTestServer(t, backend, permissiveAdmission())
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	s.commandHandler(rr, req)
 
 	if rr.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
 	}
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called without a principal: %v", ops)
 	}
 }
@@ -134,7 +127,8 @@ func TestForbiddenCommandIsLoggedWithoutCredentialData(t *testing.T) {
 	backend := desktopfake.New()
 	auth := principalAuthenticator("engine-denied", []string{"other-desktop"}, []string{security.ScopeInputMouse})
 
-	s, err := New(backend, permissiveAdmission(), logger, testCleanup, auth, testServerConfig())
+	exec := newTestExecutor(t, backend)
+	s, err := New(exec, permissiveAdmission(), logger, auth, testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

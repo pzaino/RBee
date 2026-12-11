@@ -363,6 +363,14 @@ func TestExecuteBatchRejectsInvalidResults(t *testing.T) {
 			body: `{"status":"failed","results":[{"index":0,"status":"failed"}]}`,
 		},
 		{
+			name: "failed without code",
+			body: `{"status":"failed","results":[{"index":0,"status":"failed","error":{}}]}`,
+		},
+		{
+			name: "skipped without failure",
+			body: `{"status":"failed","results":[{"index":0,"status":"skipped"}]}`,
+		},
+		{
 			name: "ok batch with failed command",
 			body: `{"status":"ok","results":[{"index":0,"status":"failed","error":{"code":"internal_error"}}]}`,
 		},
@@ -438,7 +446,9 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 		{name: "credentials in URL", cfg: Config{BaseURL: "http://user:pass@example.com"}},
 		{name: "query in URL", cfg: Config{BaseURL: "http://example.com?x=1"}},
 		{name: "fragment in URL", cfg: Config{BaseURL: "http://example.com#fragment"}},
+		{name: "remote HTTP without token", cfg: Config{BaseURL: "http://example.com"}},
 		{name: "bearer over remote HTTP", cfg: Config{BaseURL: "http://example.com", BearerToken: "token"}},
+		{name: "insecure TLS verification", cfg: Config{BaseURL: "https://example.com", TLSConfig: &tls.Config{InsecureSkipVerify: true}}},
 		{name: "bearer with space", cfg: Config{BaseURL: "http://127.0.0.1:3000", BearerToken: "two words"}},
 		{name: "bearer with newline", cfg: Config{BaseURL: "http://127.0.0.1:3000", BearerToken: "token\nvalue"}},
 		{name: "negative timeout", cfg: Config{BaseURL: "http://127.0.0.1:3000", Timeout: -time.Second}},
@@ -499,6 +509,92 @@ func TestNewTimeoutAndCloseIdleConnections(t *testing.T) {
 		t.Fatalf("timeout = %v, want 3s", c.httpClient.Timeout)
 	}
 	c.CloseIdleConnections()
+}
+
+func TestInternalTransportDisablesProxy(t *testing.T) {
+	for _, cfg := range []Config{
+		{BaseURL: "http://127.0.0.1:3000"},
+		{BaseURL: "https://example.com", TLSConfig: &tls.Config{}},
+	} {
+		c, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New(%+v): %v", cfg, err)
+		}
+		transport, ok := c.httpClient.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("transport = %T", c.httpClient.Transport)
+		}
+		if transport.Proxy != nil {
+			t.Fatal("transport proxy is configured, want nil")
+		}
+	}
+}
+
+func TestProvidedHTTPClientRedirectsAreDisabled(t *testing.T) {
+	var targetHits atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		targetHits.Add(1)
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer source.Close()
+
+	provided := &http.Client{}
+	c, err := New(Config{BaseURL: source.URL, HTTPClient: provided})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = c.Execute(context.Background(), api.Command{Action: api.ActionClick})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusFound {
+		t.Fatalf("error = %v, want APIError 302", err)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatal("provided client followed a redirect")
+	}
+	if provided.CheckRedirect != nil {
+		t.Fatal("New mutated the caller's HTTP client")
+	}
+}
+
+func TestExecuteBatchRejectsFailureOrdering(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "success after failure",
+			body: `{"status":"failed","results":[{"index":0,"status":"failed","error":{"code":"internal_error"}},{"index":1,"status":"ok"}]}`,
+		},
+		{
+			name: "skipped before failure",
+			body: `{"status":"failed","results":[{"index":0,"status":"skipped"},{"index":1,"status":"failed","error":{"code":"internal_error"}}]}`,
+		},
+		{
+			name: "multiple failures",
+			body: `{"status":"failed","results":[{"index":0,"status":"failed","error":{"code":"internal_error"}},{"index":1,"status":"failed","error":{"code":"internal_error"}}]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+
+			c, err := New(Config{BaseURL: server.URL})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if _, err := c.ExecuteBatch(context.Background(), []api.Command{{Action: api.ActionClick}, {Action: api.ActionClick}}); !errors.Is(err, ErrProtocol) {
+				t.Fatalf("error = %v, want ErrProtocol", err)
+			}
+		})
+	}
 }
 
 func TestExecuteWithTLSConfig(t *testing.T) {

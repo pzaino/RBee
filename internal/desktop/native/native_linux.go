@@ -21,196 +21,201 @@ package native
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
-	"math"
-	"math/big"
-	"time"
+	"sync"
+	"unicode/utf8"
 
 	"github.com/pzaino/RBee/internal/desktop"
+	"github.com/pzaino/RBee/pkg/api"
 
 	"github.com/go-vgo/robotgo"
+	"github.com/robotn/xgb"
+	"github.com/robotn/xgb/xproto"
+	"github.com/robotn/xgb/xtest"
 )
 
 // Backend is the Linux X11 native desktop adapter.
-type Backend struct{}
-
-var _ desktop.Backend = Backend{}
-
-// New returns the Linux X11 backend.
-func New() (desktop.Backend, error) {
-	return Backend{}, nil
+type Backend struct {
+	mu         sync.Mutex
+	geometry   desktop.Rect
+	generation uint64
+	loaded     bool
 }
 
-func (Backend) Info(ctx context.Context) (desktop.Info, error) {
-	if err := ctx.Err(); err != nil {
+var _ desktop.Backend = (*Backend)(nil)
+
+// New returns the Linux X11 backend. The display is probed separately before
+// readiness is claimed.
+func New() (desktop.Backend, error) {
+	return &Backend{}, nil
+}
+
+func (b *Backend) Info(ctx context.Context) (desktop.Info, error) {
+	geometry, err := b.refresh(ctx)
+	if err != nil {
 		return desktop.Info{}, err
 	}
-	return desktop.Info{}, desktop.ErrUnsupported
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return desktop.Info{DisplayBounds: geometry, GeometryGeneration: b.generation}, nil
 }
 
-func (Backend) Position(ctx context.Context) (desktop.Point, error) {
+func (b *Backend) Position(ctx context.Context) (desktop.Point, error) {
+	geometry, err := b.refresh(ctx)
+	if err != nil {
+		return desktop.Point{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return desktop.Point{}, err
 	}
 	x, y := robotgo.Location()
-	return desktop.Point{X: x, Y: y}, nil
+	point := desktop.Point{X: x, Y: y}
+	if err := validatePoint(geometry, point); err != nil {
+		return desktop.Point{}, err
+	}
+	return point, nil
 }
 
-func (Backend) Move(ctx context.Context, target desktop.Point) error {
+func (b *Backend) Move(ctx context.Context, target desktop.Point) error {
+	geometry, err := b.refresh(ctx)
+	if err != nil {
+		return err
+	}
+	if err := validatePoint(geometry, target); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return mouseMove(target.X, target.Y)
+
+	robotgo.Move(target.X, target.Y)
+	x, y := robotgo.Location()
+	if x != target.X || y != target.Y {
+		return fmt.Errorf("%w: final pointer position %d,%d", desktop.ErrUncertain, x, y)
+	}
+	return nil
 }
 
-func (Backend) Click(ctx context.Context, button desktop.Button) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (b *Backend) Click(ctx context.Context, button desktop.Button) error {
 	switch button {
-	case desktop.ButtonLeft:
-		robotgo.Click()
-	case desktop.ButtonRight:
-		robotgo.Click("right")
+	case desktop.ButtonLeft, desktop.ButtonRight:
 	default:
-		return fmt.Errorf("unsupported mouse button %q", button)
+		return fmt.Errorf("%w: unsupported mouse button %q", desktop.ErrInvalidInput, button)
+	}
+	if _, err := b.refresh(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if button == desktop.ButtonRight {
+		robotgo.Click("right")
+	} else {
+		robotgo.Click()
 	}
 	return nil
 }
 
-func (Backend) Scroll(ctx context.Context, dx, dy int) error {
+func (b *Backend) Scroll(ctx context.Context, _, _ int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return desktop.ErrUnsupported
 }
 
-func (Backend) Type(ctx context.Context, text string) error {
-	if err := ctx.Err(); err != nil {
+func (b *Backend) Type(ctx context.Context, text string) error {
+	if !utf8.ValidString(text) {
+		return fmt.Errorf("%w: text is not valid UTF-8", desktop.ErrInvalidInput)
+	}
+	for _, r := range text {
+		if r < 0x20 || r > 0x7e {
+			return fmt.Errorf("%w: unsupported text character", desktop.ErrInvalidInput)
+		}
+	}
+	if _, err := b.refresh(ctx); err != nil {
 		return err
 	}
-	return typeString(text)
-}
-
-func (Backend) KeyTap(ctx context.Context, key string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return robotgo.KeyTap(key)
-}
-
-func (Backend) Cleanup(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return desktop.ErrUnsupported
-}
-
-func smoothMove(x, y int, speed, velocity float64) error {
-	if !robotgo.MoveSmooth(x, y, speed, velocity) {
-		return fmt.Errorf("smooth mouse move failed")
+	for _, r := range text {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		robotgo.TypeStr(string(r))
 	}
 	return nil
 }
 
-func pseudoCircularMovement(x, y, steps int, s, v float64) error {
-	r := float64(getRandInt(16, 50))   // radius between 16 and 66
-	p := getRandInt(5, 50)             // micro-pauses between steps
-	pi := math.Pi                      // Pi constant for calculation
-	clockwise := getRandInt(0, 1) == 0 // Direction of the circle
-
-	startX, startY := robotgo.Location()
-
-	if err := smoothMove(x, y, s, v); err != nil {
+func (b *Backend) KeyTap(ctx context.Context, key string) error {
+	normalized, ok := api.NormalizeKey(key)
+	if !ok {
+		return fmt.Errorf("%w: unsupported key", desktop.ErrInvalidInput)
+	}
+	if _, err := b.refresh(ctx); err != nil {
 		return err
 	}
-	time.Sleep(time.Duration(p) * time.Millisecond)
-
-	centerX, centerY := x-int(r*math.Cos(pi/2)), y-int(r*math.Sin(pi/2))
-
-	for i := 0; i <= steps; i++ {
-		angle := 2 * pi * float64(i) / float64(steps)
-
-		if !clockwise {
-			angle = -angle
-		}
-
-		newX := centerX + int(r*math.Cos(angle))
-		newY := centerY + int(r*math.Sin(angle))
-
-		if err := smoothMove(newX, newY, s, v); err != nil {
-			return err
-		}
-		time.Sleep(time.Duration(p) * time.Millisecond)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	return smoothMove(startX, startY, s, v)
-}
-
-// mouseMove introduces small jittery movements during pointer movement.
-func mouseMove(x, y int) error {
-	currentX, currentY := robotgo.Location()
-	s := getRandFloat(0.5, 1.5) // speed
-	v := getRandFloat(0.5, 1.5) // end velocity
-	fmt.Printf("Moving mouse to %d, %d with speed %f and end velocity %f\n", x, y, s, v)
-
-	return moveToWithJitter(currentX, currentY, x, y, s, v)
-}
-
-func moveToWithJitter(startX, startY, endX, endY int, speed, velocity float64) error {
-	steps := 10
-	for i := 0; i < steps; i++ {
-		t := float64(i) / float64(steps)
-		curX := int(float64(startX) + t*float64(endX-startX))
-		curY := int(float64(startY) + t*float64(endY-startY))
-		curX += getRandInt(-2, 2)
-		curY += getRandInt(-2, 2)
-		if err := smoothMove(curX, curY, speed, velocity); err != nil {
-			return err
-		}
-		time.Sleep(time.Duration(getRandInt(10, 50)) * time.Millisecond)
-	}
-	if getRandInt(0, 1) > 0 {
-		if err := pseudoCircularMovement(endX, endY, 10, speed, velocity); err != nil {
-			return err
-		}
-	}
-	return smoothMove(endX, endY, speed, velocity)
-}
-
-// typeString provides the legacy typing routine with simulated corrections.
-func typeString(str string) error {
-	for _, c := range str {
-		if getRandInt(0, 100) < 5 {
-			typo := getRandInt(0, len(str)-1)
-			robotgo.TypeStr(string(str[typo]))
-			time.Sleep(time.Duration(getRandInt(100, 300)) * time.Millisecond)
-			if err := robotgo.KeyTap("Backspace"); err != nil {
-				return err
-			}
-		}
-
-		robotgo.TypeStr(string(c))
-		time.Sleep(time.Duration(getRandInt(50, 300)) * time.Millisecond)
+	if err := robotgo.KeyTap(normalized); err != nil {
+		return fmt.Errorf("key tap: %w", err)
 	}
 	return nil
 }
 
-func getRandInt(min, max int) int {
-	rangeInt := big.NewInt(int64(max - min + 1))
-	n, err := rand.Int(rand.Reader, rangeInt)
-	if err != nil {
-		return 0
+func (b *Backend) Cleanup(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return min + int(n.Int64())
+	return nil
 }
 
-func getRandFloat(min, max float64) float64 {
-	rangeInt := big.NewInt(int64((max * 100) - (min * 100) + 1))
-	n, err := rand.Int(rand.Reader, rangeInt)
-	if err != nil {
-		return 0
+func (b *Backend) refresh(ctx context.Context) (desktop.Rect, error) {
+	if err := ctx.Err(); err != nil {
+		return desktop.Rect{}, err
 	}
-	return min + float64(n.Int64())/100
+	geometry, err := probeDisplay()
+	if err != nil {
+		return desktop.Rect{}, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.loaded || b.geometry != geometry {
+		b.geometry = geometry
+		b.generation++
+		b.loaded = true
+	}
+	return b.geometry, nil
+}
+
+func probeDisplay() (desktop.Rect, error) {
+	conn, err := xgb.NewConn()
+	if err != nil {
+		return desktop.Rect{}, fmt.Errorf("%w: %v", desktop.ErrUnavailable, err)
+	}
+	defer conn.Close()
+
+	if err := xtest.Init(conn); err != nil {
+		return desktop.Rect{}, fmt.Errorf("%w: XTEST: %v", desktop.ErrUnavailable, err)
+	}
+	setup := xproto.Setup(conn)
+	if setup == nil || len(setup.Roots) == 0 {
+		return desktop.Rect{}, fmt.Errorf("%w: no X11 root window", desktop.ErrUnavailable)
+	}
+	root := setup.Roots[0]
+	width := int(root.WidthInPixels)
+	height := int(root.HeightInPixels)
+	if width <= 0 || height <= 0 {
+		return desktop.Rect{}, fmt.Errorf("%w: invalid display geometry", desktop.ErrUnavailable)
+	}
+	return desktop.Rect{X: 0, Y: 0, Width: width, Height: height}, nil
+}
+
+func validatePoint(geometry desktop.Rect, point desktop.Point) error {
+	if point.X < geometry.X || point.Y < geometry.Y ||
+		point.X >= geometry.X+geometry.Width || point.Y >= geometry.Y+geometry.Height {
+		return fmt.Errorf("%w: point %d,%d outside display %d,%d %dx%d",
+			desktop.ErrInvalidInput, point.X, point.Y,
+			geometry.X, geometry.Y, geometry.Width, geometry.Height)
+	}
+	return nil
 }

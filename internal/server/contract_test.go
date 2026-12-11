@@ -35,7 +35,7 @@ func TestClickUsesCurrentPointerUntilTargetedClickIsImplemented(t *testing.T) {
 		Name:   desktopfake.OpClick,
 		Button: desktop.ButtonLeft,
 	}}
-	if got := backend.Operations(); !slices.Equal(got, want) {
+	if got := inputOperations(backend); !slices.Equal(got, want) {
 		t.Fatalf("backend operations = %#v, want %#v", got, want)
 	}
 }
@@ -45,7 +45,7 @@ func TestCommandRejectsDuplicateKeys(t *testing.T) {
 	rr := serveLegacy(t, backend, http.MethodPost, `{"action":"type","value":"first","value":"second"}`)
 
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for duplicate fields: %v", ops)
 	}
 }
@@ -55,7 +55,7 @@ func TestCommandRejectsTrailingJSON(t *testing.T) {
 	rr := serveLegacy(t, backend, http.MethodPost, `{"action":"click"} {"action":"click"}`)
 
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for trailing data: %v", ops)
 	}
 }
@@ -65,7 +65,7 @@ func TestCommandRejectsUnknownFields(t *testing.T) {
 	rr := serveLegacy(t, backend, http.MethodPost, `{"action":"click","button":"left"}`)
 
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an unknown field: %v", ops)
 	}
 }

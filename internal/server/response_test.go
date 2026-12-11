@@ -94,7 +94,7 @@ func TestResponseHeadersApplyToEveryRoute(t *testing.T) {
 		{name: "command", method: http.MethodPost, path: "/v1/rb", body: `{"action":"click"}`, want: http.StatusOK},
 		{name: "command method", method: http.MethodGet, path: "/v1/rb", want: http.StatusMethodNotAllowed},
 		{name: "health", method: http.MethodGet, path: "/healthz", want: http.StatusOK},
-		{name: "readiness", method: http.MethodGet, path: "/readyz", want: http.StatusServiceUnavailable},
+		{name: "readiness", method: http.MethodGet, path: "/readyz", want: http.StatusOK},
 		{name: "not found", method: http.MethodGet, path: "/not-rbee", want: http.StatusNotFound},
 	}
 
@@ -122,7 +122,8 @@ func TestResponseHeadersApplyToAdmissionFailures(t *testing.T) {
 	t.Run("unauthorized without bearer challenge", func(t *testing.T) {
 		cfg := testServerConfig()
 		cfg.AuthScheme = ""
-		s, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, security.AuthenticatorFunc(denyAuthenticator), cfg)
+		exec := newTestExecutor(t, desktopfake.New())
+		s, err := New(exec, permissiveAdmission(), testLogger(), security.AuthenticatorFunc(denyAuthenticator), cfg)
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -170,7 +171,8 @@ func TestBackendExecutionErrorIsLoggedAndRedacted(t *testing.T) {
 	backend := desktopfake.New()
 	backend.FailNext(desktopfake.OpClick, errors.New("native backend detail"))
 
-	s, err := New(backend, permissiveAdmission(), logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
+	exec := newTestExecutor(t, backend)
+	s, err := New(exec, permissiveAdmission(), logger, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -182,10 +184,13 @@ func TestBackendExecutionErrorIsLoggedAndRedacted(t *testing.T) {
 	}
 
 	logged := logBuf.String()
-	for _, want := range []string{`"msg":"command execution failed"`, `"principal":"test-principal"`, `"action":"click"`, "native backend detail"} {
+	for _, want := range []string{`"msg":"command execution failed"`, `"principal":"test-principal"`, `"action":"click"`, `"error_class":"execution_failed"`} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("log %q does not contain %q", logged, want)
 		}
+	}
+	if strings.Contains(logged, "native backend detail") {
+		t.Fatalf("log contains raw backend detail: %q", logged)
 	}
 }
 
@@ -193,7 +198,8 @@ func TestMalformedBodyErrorIsLoggedAndRedacted(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	s, err := New(desktopfake.New(), permissiveAdmission(), logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
+	exec := newTestExecutor(t, desktopfake.New())
+	s, err := New(exec, permissiveAdmission(), logger, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

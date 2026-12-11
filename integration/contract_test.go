@@ -44,6 +44,7 @@ import (
 
 	"github.com/pzaino/RBee/internal/desktop"
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
+	"github.com/pzaino/RBee/internal/executor"
 	"github.com/pzaino/RBee/internal/ratelimit"
 	"github.com/pzaino/RBee/internal/security"
 	serverpkg "github.com/pzaino/RBee/internal/server"
@@ -109,7 +110,7 @@ func TestContractCommandOverHTTP(t *testing.T) {
 		t.Fatalf("status = %q, want %q", result.Status, api.StatusOK)
 	}
 	want := []desktopfake.Operation{{Name: desktopfake.OpMove, Point: desktop.Point{X: 12, Y: 34}}}
-	if ops := backend.Operations(); !slices.Equal(ops, want) {
+	if ops := inputOperations(backend); !slices.Equal(ops, want) {
 		t.Fatalf("backend operations = %#v, want %#v", ops, want)
 	}
 }
@@ -135,7 +136,7 @@ func TestContractBatchOverHTTP(t *testing.T) {
 		{Name: desktopfake.OpMove, Point: desktop.Point{X: 5, Y: 6}},
 		{Name: desktopfake.OpType, Text: "hello"},
 	}
-	if ops := backend.Operations(); !slices.Equal(ops, want) {
+	if ops := inputOperations(backend); !slices.Equal(ops, want) {
 		t.Fatalf("backend operations = %#v, want %#v", ops, want)
 	}
 }
@@ -165,9 +166,130 @@ func TestContractBatchStopsOnFailure(t *testing.T) {
 		result.Results[2].Status != api.StatusSkipped {
 		t.Fatalf("batch results = %#v", result.Results)
 	}
-	if ops := backend.Operations(); len(ops) != 1 || ops[0].Name != desktopfake.OpMove {
+	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpMove {
 		t.Fatalf("backend operations = %#v, want only the failed move", ops)
 	}
+}
+
+func TestContractCrossRequestBatchIsAtomic(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend, exec := newContractServerWithExecution(t, fixture.auth, tokenServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	block := backend.BlockNext(desktopfake.OpMove)
+	defer block.Release()
+
+	type batchResponse struct {
+		result api.BatchResult
+		err    error
+	}
+	batchDone := make(chan batchResponse, 1)
+	go func() {
+		result, err := c.ExecuteBatch(context.Background(), []api.Command{
+			{Action: api.ActionMoveMouse, X: 1, Y: 1},
+			{Action: api.ActionType, Value: "hello"},
+		})
+		batchDone <- batchResponse{result: result, err: err}
+	}()
+	select {
+	case <-block.Started():
+	case <-time.After(2 * time.Second):
+		t.Fatal("batch move did not start")
+	}
+
+	type singleResponse struct {
+		result api.Result
+		err    error
+	}
+	singleDone := make(chan singleResponse, 1)
+	go func() {
+		result, err := c.Execute(context.Background(), api.Command{Action: api.ActionClick})
+		singleDone <- singleResponse{result: result, err: err}
+	}()
+	waitForContractQueue(t, exec, 1)
+
+	block.Release()
+	batch := <-batchDone
+	if batch.err != nil || batch.result.Status != api.StatusOK {
+		t.Fatalf("batch = %#v, %v", batch.result, batch.err)
+	}
+	single := <-singleDone
+	if single.err != nil || single.result.Status != api.StatusOK {
+		t.Fatalf("single = %#v, %v", single.result, single.err)
+	}
+
+	want := []desktopfake.Operation{
+		{Name: desktopfake.OpMove, Point: desktop.Point{X: 1, Y: 1}},
+		{Name: desktopfake.OpType, Text: "hello"},
+		{Name: desktopfake.OpClick, Button: desktop.ButtonLeft},
+	}
+	if ops := inputOperations(backend); !slices.Equal(ops, want) {
+		t.Fatalf("operations = %#v, want %#v", ops, want)
+	}
+}
+
+func TestContractUnreadyExecutorRejectsClient(t *testing.T) {
+	fixture := newTokenFixture(t)
+	backend := desktopfake.New()
+	backend.SetInfo(desktop.Info{
+		DisplayBounds:      desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600},
+		GeometryGeneration: 1,
+	})
+	exec, err := executor.New(backend, executor.Config{QueueCapacity: 2, CommandTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("executor.New: %v", err)
+	}
+	t.Cleanup(func() {
+		exec.BeginShutdown()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = exec.Wait(ctx)
+		_ = exec.Cleanup(ctx)
+	})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv, err := serverpkg.New(exec, mustAdmission(t), logger, fixture.auth, tokenServerConfig())
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	c := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	_, err = c.Execute(context.Background(), api.Command{Action: api.ActionClick})
+	requireAPIError(t, err, http.StatusServiceUnavailable, api.ErrorUnavailable)
+	if ops := inputOperations(backend); len(ops) != 0 {
+		t.Fatalf("unready executor received input: %#v", ops)
+	}
+}
+
+func mustAdmission(t *testing.T) serverpkg.Admission {
+	t.Helper()
+	limits, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rateLimitHuge,
+		PreAuthBurst:          1000,
+		PerPrincipalPerSecond: rateLimitHuge,
+		PerPrincipalBurst:     1000,
+		GlobalPerSecond:       rateLimitHuge,
+		GlobalBurst:           1000,
+	})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+	return limits
+}
+
+func waitForContractQueue(t *testing.T, exec *executor.Executor, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if exec.Snapshot().QueueLen == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("queue length = %d, want %d", exec.Snapshot().QueueLen, want)
 }
 
 func TestContractAuthenticationAndAuthorizationErrors(t *testing.T) {
@@ -190,7 +312,7 @@ func TestContractAuthenticationAndAuthorizationErrors(t *testing.T) {
 	})
 	requireAPIError(t, err, http.StatusForbidden, api.ErrorForbidden)
 
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for rejected commands: %v", ops)
 	}
 }
@@ -211,7 +333,7 @@ func TestContractTLSBearer(t *testing.T) {
 	if _, err := c.Execute(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if ops := backend.Operations(); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
+	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
 		t.Fatalf("backend operations = %#v, want one click", ops)
 	}
 }
@@ -232,7 +354,7 @@ func TestContractMTLS(t *testing.T) {
 	if _, err := c.Execute(context.Background(), api.Command{Action: api.ActionClick}); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if ops := backend.Operations(); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
+	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpClick {
 		t.Fatalf("backend operations = %#v, want one click", ops)
 	}
 
@@ -245,7 +367,7 @@ func TestContractMTLS(t *testing.T) {
 	})
 	_, err := unmapped.Execute(context.Background(), api.Command{Action: api.ActionClick})
 	requireAPIError(t, err, http.StatusUnauthorized, api.ErrorUnauthorized)
-	if ops := backend.Operations(); len(ops) != 1 {
+	if ops := inputOperations(backend); len(ops) != 1 {
 		t.Fatalf("unmapped certificate reached the backend: %v", ops)
 	}
 }
@@ -293,7 +415,7 @@ func TestContractRateLimit(t *testing.T) {
 	}
 	_, err = c.Execute(context.Background(), api.Command{Action: api.ActionClick})
 	requireAPIError(t, err, http.StatusTooManyRequests, api.ErrorRateLimited)
-	if ops := backend.Operations(); len(ops) != 1 {
+	if ops := inputOperations(backend); len(ops) != 1 {
 		t.Fatalf("backend operations = %d, want 1", len(ops))
 	}
 }
@@ -303,10 +425,52 @@ const (
 	rateLimitTiny = 0.000001
 )
 
+func inputOperations(backend *desktopfake.Backend) []desktopfake.Operation {
+	operations := backend.Operations()
+	filtered := make([]desktopfake.Operation, 0, len(operations))
+	for _, operation := range operations {
+		if operation.Name != desktopfake.OpInfo && operation.Name != desktopfake.OpCleanup {
+			filtered = append(filtered, operation)
+		}
+	}
+	return filtered
+}
+
 func newContractServer(t *testing.T, auth security.Authenticator, cfg serverpkg.Config, admission serverpkg.Admission) (*serverpkg.Server, *desktopfake.Backend) {
+	t.Helper()
+	srv, backend, _ := newContractServerWithExecution(t, auth, cfg, admission)
+	return srv, backend
+}
+
+func newContractServerWithExecution(t *testing.T, auth security.Authenticator, cfg serverpkg.Config, admission serverpkg.Admission) (*serverpkg.Server, *desktopfake.Backend, *executor.Executor) {
 	t.Helper()
 
 	backend := desktopfake.New()
+	backend.SetInfo(desktop.Info{
+		DisplayBounds:      desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600},
+		GeometryGeneration: 1,
+	})
+	exec, err := executor.New(backend, executor.Config{
+		QueueCapacity:  16,
+		CommandTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("executor.New: %v", err)
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := exec.Probe(probeCtx); err != nil {
+		probeCancel()
+		t.Fatalf("executor.Probe: %v", err)
+	}
+	probeCancel()
+	t.Cleanup(func() {
+		exec.BeginShutdown()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cleanupCancel()
+		_ = exec.Wait(cleanupCtx)
+		_ = exec.Cleanup(cleanupCtx)
+	})
+
 	if admission == nil {
 		limits, err := ratelimit.New(ratelimit.Config{
 			PreAuthPerSecond:      rateLimitHuge,
@@ -322,11 +486,11 @@ func newContractServer(t *testing.T, auth security.Authenticator, cfg serverpkg.
 		admission = limits
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv, err := serverpkg.New(backend, admission, logger, func(context.Context) error { return nil }, auth, cfg)
+	srv, err := serverpkg.New(exec, admission, logger, auth, cfg)
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
-	return srv, backend
+	return srv, backend, exec
 }
 
 func tokenServerConfig() serverpkg.Config {
@@ -335,6 +499,8 @@ func tokenServerConfig() serverpkg.Config {
 		MaxBodyBytes:          64 << 10,
 		MaxConcurrentRequests: 64,
 		MaxBatchCommands:      32,
+		MaxTextBytes:          8192,
+		CommandTimeout:        2 * time.Second,
 		AuthScheme:            "Bearer",
 	}
 }

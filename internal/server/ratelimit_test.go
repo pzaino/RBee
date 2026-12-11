@@ -44,6 +44,7 @@ func serveCommandWithToken(t *testing.T, s *Server, token, body string) *httptes
 	t.Helper()
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -67,6 +68,7 @@ func TestPreAuthLimitRejectsBeforeAuthentication(t *testing.T) {
 	s := newTestServerWithAuth(t, backend, admission, auth)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "203.0.113.7:4567"
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
@@ -77,7 +79,7 @@ func TestPreAuthLimitRejectsBeforeAuthentication(t *testing.T) {
 	if got := authCalls.Load(); got != 0 {
 		t.Fatalf("authenticator calls = %d, want 0 before pre-auth admission", got)
 	}
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called after pre-auth rejection: %v", ops)
 	}
 	preAuthKeys, _ := admission.keys()
@@ -109,6 +111,7 @@ func TestForwardedHeadersDoNotSelectPreAuthKey(t *testing.T) {
 	s := newTestServer(t, desktopfake.New(), admission)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "203.0.113.7:4567"
 	req.Header.Set("X-Forwarded-For", "198.51.100.9")
 	req.Header.Set("X-Real-IP", "198.51.100.10")
@@ -160,7 +163,7 @@ func TestPrincipalBudgetsAreIndependentOverHTTP(t *testing.T) {
 	if rr := serveCommandWithToken(t, s, "engine-beta", `{"action":"click"}`); rr.Code != http.StatusOK {
 		t.Fatalf("beta first status = %d, want %d", rr.Code, http.StatusOK)
 	}
-	if ops := backend.Operations(); len(ops) != 2 {
+	if ops := inputOperations(backend); len(ops) != 2 {
 		t.Fatalf("backend operations = %d, want 2 successful commands", len(ops))
 	}
 }
@@ -198,7 +201,7 @@ func TestGlobalBudgetIsSharedOverHTTP(t *testing.T) {
 	if rr := serveCommandWithToken(t, s, "engine-beta", `{"action":"click"}`); rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("beta status = %d, want %d", rr.Code, http.StatusTooManyRequests)
 	}
-	if ops := backend.Operations(); len(ops) != 1 {
+	if ops := inputOperations(backend); len(ops) != 1 {
 		t.Fatalf("backend operations = %d, want 1", len(ops))
 	}
 }
@@ -208,7 +211,9 @@ func TestPrincipalRateLimitLogIsStructured(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	admission := &fakeAdmission{preAuthAllowed: true, principalAllowed: false, globalAllowed: true}
 
-	s, err := New(desktopfake.New(), admission, logger, testCleanup, security.AuthenticatorFunc(bearerIdentityAuthenticator), testServerConfig())
+	backend := desktopfake.New()
+	exec := newTestExecutor(t, backend)
+	s, err := New(exec, admission, logger, security.AuthenticatorFunc(bearerIdentityAuthenticator), testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

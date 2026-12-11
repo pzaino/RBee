@@ -123,6 +123,9 @@ func (c Config) Validate() error {
 	if c.Server.WriteTimeout.Std() <= c.Execution.MaxCommandTimeout.Std() {
 		return fmt.Errorf("server.write_timeout must exceed execution.max_command_timeout")
 	}
+	if c.Server.WriteTimeout.Std() < c.Server.ReadTimeout.Std()+c.Execution.MaxCommandTimeout.Std() {
+		return fmt.Errorf("server.write_timeout must cover server.read_timeout plus execution.max_command_timeout")
+	}
 	if c.Execution.LeaseDuration.Std() <= c.Execution.MaxCommandTimeout.Std() {
 		return fmt.Errorf("execution.lease_duration must exceed execution.max_command_timeout")
 	}

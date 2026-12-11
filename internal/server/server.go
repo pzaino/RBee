@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package server implements the legacy v1 HTTP surface and minimal health
-// endpoints. It depends on the desktop interface, not on a native backend, so
-// it can be tested without CGO or a graphical display.
+// Package server implements the v1 HTTP surface, minimal health endpoints and
+// request admission. Native work is submitted to a serial executor, so the
+// package remains independent of CGO and the graphical display.
 package server
 
 import (
@@ -23,12 +23,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
-	"sync/atomic"
+	"strings"
+	"time"
 
 	"github.com/pzaino/RBee/internal/authz"
-	"github.com/pzaino/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/executor"
 	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/pkg/api"
 )
@@ -41,48 +43,55 @@ type Admission interface {
 	AllowGlobal() bool
 }
 
+// Execution is the serial native execution boundary.
+type Execution interface {
+	Ready() bool
+	Submit(context.Context, []api.Command, string) (executor.Outcome, error)
+	BeginShutdown()
+	Wait(context.Context) error
+	Cleanup(context.Context) error
+}
+
 // Config carries the fixed request-admission settings for one server.
 type Config struct {
 	DesktopID             string
 	MaxBodyBytes          int64
 	MaxConcurrentRequests int
 	MaxBatchCommands      int
+	MaxTextBytes          int
+	CommandTimeout        time.Duration
 	AuthScheme            string
 }
 
 // Server owns the legacy HTTP routes, the injected desktop backend, the
 // admission stages and the structured logger.
 type Server struct {
-	backend          desktop.Backend
+	exec             Execution
 	admission        Admission
 	logger           *slog.Logger
-	cleanup          func(context.Context) error
 	auth             security.Authenticator
 	authScheme       string
 	authorizer       *authz.Authorizer
 	maxBodyBytes     int64
 	maxBatchCommands int
+	maxTextBytes     int
+	commandTimeout   time.Duration
 	slots            chan struct{}
 	mux              *http.ServeMux
 	handler          http.Handler
-	ready            atomic.Bool
-	accepting        atomic.Bool
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
 // DesktopID is the configured desktop identity principals must be granted.
-func New(backend desktop.Backend, admission Admission, logger *slog.Logger, cleanup func(context.Context) error, auth security.Authenticator, cfg Config) (*Server, error) {
-	if backend == nil {
-		return nil, fmt.Errorf("nil desktop backend")
+func New(exec Execution, admission Admission, logger *slog.Logger, auth security.Authenticator, cfg Config) (*Server, error) {
+	if exec == nil {
+		return nil, fmt.Errorf("nil execution backend")
 	}
 	if admission == nil {
 		return nil, fmt.Errorf("nil admission controller")
 	}
 	if logger == nil {
 		return nil, fmt.Errorf("nil logger")
-	}
-	if cleanup == nil {
-		return nil, fmt.Errorf("nil cleanup hook")
 	}
 	if auth == nil {
 		return nil, fmt.Errorf("nil authenticator")
@@ -96,24 +105,30 @@ func New(backend desktop.Backend, admission Admission, logger *slog.Logger, clea
 	if cfg.MaxBatchCommands < 1 {
 		return nil, fmt.Errorf("max batch commands must be positive")
 	}
+	if cfg.MaxTextBytes < 1 {
+		return nil, fmt.Errorf("max text bytes must be positive")
+	}
+	if cfg.CommandTimeout <= 0 {
+		return nil, fmt.Errorf("command timeout must be positive")
+	}
 	authorizer, err := authz.New(cfg.DesktopID)
 	if err != nil {
 		return nil, fmt.Errorf("invalid desktop id: %w", err)
 	}
 
 	s := &Server{
-		backend:          backend,
+		exec:             exec,
 		admission:        admission,
 		logger:           logger,
-		cleanup:          cleanup,
 		auth:             auth,
 		authScheme:       cfg.AuthScheme,
 		authorizer:       authorizer,
 		maxBodyBytes:     cfg.MaxBodyBytes,
 		maxBatchCommands: cfg.MaxBatchCommands,
+		maxTextBytes:     cfg.MaxTextBytes,
+		commandTimeout:   cfg.CommandTimeout,
 		slots:            make(chan struct{}, cfg.MaxConcurrentRequests),
 	}
-	s.accepting.Store(true)
 	s.mux = http.NewServeMux()
 	s.mux.Handle("/v1/rb", s.commandPipeline(http.HandlerFunc(s.commandHandler)))
 	s.mux.Handle("/v1/rb/batch", s.commandPipeline(http.HandlerFunc(s.batchHandler)))
@@ -130,28 +145,24 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// SetReady changes the readiness state. It does not imply that a lease exists
-// or that the desktop is currently healthy beyond the last startup check.
-func (s *Server) SetReady(ready bool) {
-	s.ready.Store(ready)
-}
-
-// Ready reports the current readiness state.
+// Ready reports the executor's readiness state.
 func (s *Server) Ready() bool {
-	return s.ready.Load()
+	return s.exec.Ready()
 }
 
-// BeginShutdown makes the service unready and rejects new commands. In-flight
-// work is drained by the HTTP server before Cleanup is called.
+// BeginShutdown stops executor admission and cancels waiting jobs.
 func (s *Server) BeginShutdown() {
-	s.ready.Store(false)
-	s.accepting.Store(false)
+	s.exec.BeginShutdown()
 }
 
-// Cleanup invokes the injected cleanup hook. A nil hook is rejected at
-// construction, so every shutdown has an explicit cleanup outcome.
+// Wait waits for native execution to quiesce.
+func (s *Server) Wait(ctx context.Context) error {
+	return s.exec.Wait(ctx)
+}
+
+// Cleanup delegates to the executor after native quiescence.
 func (s *Server) Cleanup(ctx context.Context) error {
-	return s.cleanup(ctx)
+	return s.exec.Cleanup(ctx)
 }
 
 func (s *Server) commandPipeline(next http.Handler) http.Handler {
@@ -302,12 +313,17 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) beginCommandRequest(w http.ResponseWriter, r *http.Request) bool {
-	if !s.accepting.Load() {
+	if !s.exec.Ready() {
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 		return false
 	}
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
+		return false
+	}
+	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		s.writeError(w, http.StatusUnsupportedMediaType, api.ErrorUnsupportedMediaType, "unsupported media type")
 		return false
 	}
 	if r.ContentLength > s.maxBodyBytes {
@@ -318,10 +334,23 @@ func (s *Server) beginCommandRequest(w http.ResponseWriter, r *http.Request) boo
 	return true
 }
 
+func isJSONContentType(value string) bool {
+	mediaType, params, err := mime.ParseMediaType(value)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		return false
+	}
+	if charset, ok := params["charset"]; ok && !strings.EqualFold(charset, "utf-8") {
+		return false
+	}
+	return true
+}
+
 func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.beginCommandRequest(w, r) {
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), s.commandTimeout)
+	defer cancel()
 
 	cmd, err := api.DecodeCommand(r.Body)
 	if err != nil {
@@ -329,13 +358,18 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 			return
 		}
-		s.logger.Debug("invalid command body", "error", err)
+		s.logger.Debug("invalid command body", "error_class", "invalid_json")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
-	if err := cmd.Validate(); err != nil {
-		s.logger.Debug("invalid command action", "action", string(cmd.Action))
-		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidAction, "unknown action")
+	if err := cmd.ValidateWithLimits(api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true}); err != nil {
+		if errors.Is(err, api.ErrUnknownAction) {
+			s.logger.Debug("invalid command action", "error_class", "invalid_action")
+			s.writeError(w, http.StatusBadRequest, api.ErrorInvalidAction, "unknown action")
+			return
+		}
+		s.logger.Debug("invalid command parameter", "error_class", "invalid_parameter")
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
 
@@ -346,24 +380,58 @@ func (s *Server) commandHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	authorizationErr := s.authorizer.AuthorizeActions(principal, cmd.Action)
 	if authorizationErr != nil {
-		s.logger.Warn("command forbidden", "principal", principal.ID, "action", string(cmd.Action), "error", authorizationErr)
+		s.logger.Warn("command forbidden", "principal", principal.ID, "action", string(cmd.Action), "error_class", "forbidden")
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
 
-	if err := executeCommand(r.Context(), cmd, s.backend); err != nil {
-		s.logger.Error("command execution failed", "principal", principal.ID, "action", string(cmd.Action), "error", err)
-		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+	outcome, err := s.exec.Submit(ctx, []api.Command{cmd}, principal.ID)
+	if err != nil {
+		s.writeSubmitError(w, err)
 		return
 	}
+	s.writeSingleOutcome(w, principal.ID, string(cmd.Action), outcome)
+}
 
-	s.writeJSON(w, http.StatusOK, api.Result{Status: api.StatusOK})
+func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action string, outcome executor.Outcome) {
+	switch outcome.Status {
+	case executor.StatusCompleted:
+		s.writeJSON(w, http.StatusOK, api.Result{Status: api.StatusOK})
+	case executor.StatusFailed:
+		s.logger.Error("command execution failed", "principal", principalID, "action", action, "error_class", "execution_failed")
+		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+	case executor.StatusTimeout:
+		s.logger.Warn("command execution timeout", "principal", principalID, "action", action, "effect", string(outcome.Effect))
+		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
+	case executor.StatusUnavailable:
+		s.logger.Warn("command execution unavailable", "principal", principalID, "action", action)
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	default:
+		s.logger.Error("command execution failed", "principal", principalID, "action", action, "error_class", "unknown_outcome")
+		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+	}
+}
+
+func (s *Server) writeSubmitError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, executor.ErrQueueFull):
+		w.Header().Set("Retry-After", "1")
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	case errors.Is(err, executor.ErrShuttingDown), errors.Is(err, executor.ErrUnavailable):
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
+	default:
+		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+	}
 }
 
 func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.beginCommandRequest(w, r) {
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), s.commandTimeout)
+	defer cancel()
 
 	batch, err := api.DecodeBatch(r.Body)
 	if err != nil {
@@ -371,7 +439,7 @@ func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 			return
 		}
-		s.logger.Debug("invalid batch body", "error", err)
+		s.logger.Debug("invalid batch body", "error_class", "invalid_json")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
@@ -384,9 +452,14 @@ func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "batch too large")
 		return
 	}
-	if err := batch.Validate(); err != nil {
-		s.logger.Debug("invalid batch action", "error", err)
-		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidAction, "unknown action")
+	if err := batch.ValidateWithLimits(api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true}); err != nil {
+		if errors.Is(err, api.ErrUnknownAction) {
+			s.logger.Debug("invalid batch action", "error_class", "invalid_action")
+			s.writeError(w, http.StatusBadRequest, api.ErrorInvalidAction, "unknown action")
+			return
+		}
+		s.logger.Debug("invalid batch parameter", "error_class", "invalid_parameter")
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
 
@@ -400,51 +473,64 @@ func (s *Server) batchHandler(w http.ResponseWriter, r *http.Request) {
 		actions[i] = batch.Commands[i].Action
 	}
 	if err := s.authorizer.AuthorizeActions(principal, actions...); err != nil {
-		s.logger.Warn("batch forbidden", "principal", principal.ID, "commands", len(batch.Commands), "error", err)
+		s.logger.Warn("batch forbidden", "principal", principal.ID, "commands", len(batch.Commands), "error_class", "forbidden")
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
 
-	results := make([]api.BatchCommandResult, 0, len(batch.Commands))
-	status := api.StatusOK
-	for i, cmd := range batch.Commands {
-		if err := executeCommand(r.Context(), cmd, s.backend); err != nil {
-			s.logger.Error("batch command failed", "principal", principal.ID, "index", i, "action", string(cmd.Action), "error", err)
-			results = append(results, api.BatchCommandResult{
-				Index:  i,
-				Status: api.StatusFailed,
-				Error:  &api.ErrorDetail{Code: api.ErrorInternal, Message: "internal error"},
-			})
-			for skipped := i + 1; skipped < len(batch.Commands); skipped++ {
-				results = append(results, api.BatchCommandResult{Index: skipped, Status: api.StatusSkipped})
-			}
-			status = api.StatusFailed
-			break
-		}
-		results = append(results, api.BatchCommandResult{Index: i, Status: api.StatusOK})
+	outcome, err := s.exec.Submit(ctx, batch.Commands, principal.ID)
+	if err != nil {
+		s.writeSubmitError(w, err)
+		return
 	}
+	s.writeBatchOutcome(w, principal.ID, batch.Commands, outcome)
+}
 
-	s.writeJSON(w, http.StatusOK, api.BatchResult{Status: status, Results: results})
+func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, commands []api.Command, outcome executor.Outcome) {
+	switch outcome.Status {
+	case executor.StatusCompleted:
+		results := make([]api.BatchCommandResult, len(commands))
+		for i := range commands {
+			results[i] = api.BatchCommandResult{Index: i, Status: api.StatusOK}
+		}
+		s.writeJSON(w, http.StatusOK, api.BatchResult{Status: api.StatusOK, Results: results})
+	case executor.StatusFailed:
+		failedIndex := outcome.FailedIndex
+		if failedIndex < 0 || failedIndex >= len(commands) {
+			s.logger.Error("batch execution failed", "principal", principalID, "error_class", "invalid_outcome")
+			s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+			return
+		}
+		s.logger.Error("batch command failed", "principal", principalID, "index", failedIndex, "action", string(commands[failedIndex].Action), "error_class", "execution_failed")
+		results := make([]api.BatchCommandResult, 0, len(commands))
+		for i := range commands {
+			switch {
+			case i < failedIndex:
+				results = append(results, api.BatchCommandResult{Index: i, Status: api.StatusOK})
+			case i == failedIndex:
+				results = append(results, api.BatchCommandResult{
+					Index:  i,
+					Status: api.StatusFailed,
+					Error:  &api.ErrorDetail{Code: api.ErrorInternal, Message: "internal error"},
+				})
+			default:
+				results = append(results, api.BatchCommandResult{Index: i, Status: api.StatusSkipped})
+			}
+		}
+		s.writeJSON(w, http.StatusOK, api.BatchResult{Status: api.StatusFailed, Results: results})
+	case executor.StatusTimeout:
+		s.logger.Warn("batch execution timeout", "principal", principalID, "effect", string(outcome.Effect))
+		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
+	case executor.StatusUnavailable:
+		s.logger.Warn("batch execution unavailable", "principal", principalID)
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	default:
+		s.logger.Error("batch execution failed", "principal", principalID, "error_class", "unknown_outcome")
+		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+	}
 }
 
 func isBodyTooLarge(err error) bool {
 	var maxBytesErr *http.MaxBytesError
 	return errors.As(err, &maxBytesErr)
-}
-
-func executeCommand(ctx context.Context, cmd api.Command, backend desktop.Backend) error {
-	switch cmd.Action {
-	case api.ActionMoveMouse:
-		return backend.Move(ctx, desktop.Point{X: cmd.X, Y: cmd.Y})
-	case api.ActionClick:
-		return backend.Click(ctx, desktop.ButtonLeft)
-	case api.ActionRightClick:
-		return backend.Click(ctx, desktop.ButtonRight)
-	case api.ActionType:
-		return backend.Type(ctx, cmd.Value)
-	case api.ActionKeyTap:
-		return backend.KeyTap(ctx, cmd.Value)
-	default:
-		return fmt.Errorf("unknown action")
-	}
 }

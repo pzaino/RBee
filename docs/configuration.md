@@ -152,15 +152,34 @@ The configured read-header, read, write and idle timeouts and
 key loading and listener binding are completed before the startup message is
 emitted.
 
-`SIGINT` and `SIGTERM` request shutdown. Readiness is cleared, new commands are
-rejected with 503, in-flight HTTP handlers are drained up to
-`execution.shutdown_timeout`, and the cleanup hook runs with
-`execution.cleanup_timeout`. Successful drain and cleanup exit with status 0;
-a shutdown or cleanup failure exits with an error. The current legacy command
-surface holds no inputs, so its cleanup hook confirms no tracked state after
-the HTTP drain. Executor and native held-input cleanup will replace that hook.
-Body-size and concurrent-request limits are applied on the command route as
-described below.
+`SIGINT` and `SIGTERM` request shutdown. Readiness is cleared and executor
+admission stops, queued jobs are cancelled, and in-flight HTTP handlers are
+drained up to `execution.shutdown_timeout`. The serial native worker must then
+terminate before cleanup runs with the independent `execution.cleanup_timeout`.
+Cleanup is skipped when native quiescence cannot be confirmed. Successful drain
+and cleanup exit with status 0; a shutdown, native-drain or cleanup failure
+exits non-zero. An ambiguous stuck native call requires supervisor recovery or
+display reset before reuse.
+
+## Execution boundary
+
+One serial executor owns every native call for the desktop, including the
+startup probe and cleanup. The server submits immutable validated jobs and has
+no direct native path.
+
+- `execution.queue_capacity` bounds waiting jobs, excluding the active job.
+- `execution.command_timeout` is the absolute whole-job budget, including queue
+  wait, validation and every step of a batch.
+- `execution.max_command_timeout` is the configured upper bound; there is no
+  client-selected timeout.
+- `execution.max_text_bytes` bounds decoded type text.
+- `execution.max_batch_commands` bounds batch length.
+- `execution.lease_duration`, `execution.outcome_retention`,
+  `execution.outcome_capacity`, `execution.max_scroll_magnitude` and
+  `api.enable_v1` remain reserved and are not enforced in this revision.
+
+Body-size and concurrent-request limits are separate from the executor queue
+and are applied on the command routes as described below.
 
 ## Health endpoints
 
@@ -169,11 +188,16 @@ described below.
   while the service is unready.
 - `HEAD` is accepted for both endpoints; other methods return 405.
 
-Readiness starts false. It is set true only after the desktop backend, server,
-TLS configuration and listener have been initialised successfully. Health probes
-do not call the native desktop backend, and readiness is independent of whether
-a lease currently exists. Current readiness reflects startup initialisation, not
-a continuing display probe.
+Readiness starts false. Startup fails closed unless the serial executor's
+desktop probe succeeds; readiness is set only after that probe, server, TLS
+configuration and listener initialisation. Health probes never call the native
+desktop backend and remain available while native work is blocked.
+
+Readiness reflects the executor's cached state. A display-unavailable result or
+an ambiguous stuck native call faults the executor and makes `/readyz` return
+503; there is no automatic unfencing. There is no periodic idle display probe in
+this revision, so a display that disappears while idle is detected on the next
+command or restart, not continuously.
 
 ## Rate limiting
 
@@ -226,6 +250,8 @@ The loader rejects:
 - a missing `desktop.id`;
 - `execution.max_command_timeout` smaller than `execution.command_timeout`;
 - `server.write_timeout` not greater than `execution.max_command_timeout`;
+- `server.write_timeout` smaller than `server.read_timeout` plus
+  `execution.max_command_timeout` (insufficient response headroom);
 - `execution.lease_duration` not greater than `execution.max_command_timeout`;
 - `execution.shutdown_timeout` not greater than `execution.cleanup_timeout`;
 - a non-loopback bind without `server.allow_remote`;

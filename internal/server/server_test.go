@@ -26,9 +26,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pzaino/RBee/internal/desktop"
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
+	"github.com/pzaino/RBee/internal/executor"
 	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/pkg/api"
 )
@@ -41,6 +43,8 @@ func testServerConfig() Config {
 		MaxBodyBytes:          64 << 10,
 		MaxConcurrentRequests: 64,
 		MaxBatchCommands:      32,
+		MaxTextBytes:          8192,
+		CommandTimeout:        2 * time.Second,
 		AuthScheme:            "Bearer",
 	}
 }
@@ -55,10 +59,6 @@ func denyAuthenticator(*http.Request) (security.Principal, error) {
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
-
-func testCleanup(context.Context) error {
-	return nil
 }
 
 type fakeAdmission struct {
@@ -112,45 +112,110 @@ func (f *fakeAdmission) keys() (preAuth []string, principal []string) {
 	return append([]string(nil), f.preAuthKeys...), append([]string(nil), f.principalKeys...)
 }
 
-func newTestServer(t *testing.T, backend desktop.Backend, admission Admission) *Server {
+func newTestExecutor(t *testing.T, backend *desktopfake.Backend) *executor.Executor {
 	t.Helper()
-	return newTestServerWithLogger(t, backend, admission, testLogger())
+	return newTestExecutorWithConfig(t, backend, 16, 2*time.Second)
 }
 
-func newTestServerWithLogger(t *testing.T, backend desktop.Backend, admission Admission, logger *slog.Logger) *Server {
+func newTestExecutorWithConfig(t *testing.T, backend *desktopfake.Backend, queueCapacity int, commandTimeout time.Duration) *executor.Executor {
 	t.Helper()
 
-	s, err := New(backend, admission, logger, testCleanup, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
+	backend.SetInfo(desktop.Info{
+		DisplayBounds:      desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600},
+		GeometryGeneration: 1,
+	})
+	exec, err := executor.New(backend, executor.Config{
+		QueueCapacity:  queueCapacity,
+		CommandTimeout: commandTimeout,
+	})
+	if err != nil {
+		t.Fatalf("executor.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := exec.Probe(ctx); err != nil {
+		t.Fatalf("executor.Probe: %v", err)
+	}
+	t.Cleanup(func() {
+		exec.BeginShutdown()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cleanupCancel()
+		_ = exec.Wait(cleanupCtx)
+		_ = exec.Cleanup(cleanupCtx)
+	})
+	return exec
+}
+
+func newUnprobedExecutor(t *testing.T, backend *desktopfake.Backend) *executor.Executor {
+	t.Helper()
+
+	backend.SetInfo(desktop.Info{
+		DisplayBounds:      desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600},
+		GeometryGeneration: 1,
+	})
+	exec, err := executor.New(backend, executor.Config{
+		QueueCapacity:  16,
+		CommandTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("executor.New: %v", err)
+	}
+	t.Cleanup(func() {
+		exec.BeginShutdown()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cleanupCancel()
+		_ = exec.Wait(cleanupCtx)
+		_ = exec.Cleanup(cleanupCtx)
+	})
+	return exec
+}
+
+func inputOperations(backend *desktopfake.Backend) []desktopfake.Operation {
+	operations := backend.Operations()
+	filtered := make([]desktopfake.Operation, 0, len(operations))
+	for _, operation := range operations {
+		if operation.Name != desktopfake.OpInfo && operation.Name != desktopfake.OpCleanup {
+			filtered = append(filtered, operation)
+		}
+	}
+	return filtered
+}
+
+func newTestServer(t *testing.T, backend *desktopfake.Backend, admission Admission) *Server {
+	t.Helper()
+	return newTestServerWithLoggerAndConfig(t, backend, admission, testLogger(), testServerConfig())
+}
+
+func newTestServerWithLogger(t *testing.T, backend *desktopfake.Backend, admission Admission, logger *slog.Logger) *Server {
+	t.Helper()
+	return newTestServerWithLoggerAndConfig(t, backend, admission, logger, testServerConfig())
+}
+
+func newTestServerWithAuth(t *testing.T, backend *desktopfake.Backend, admission Admission, auth security.Authenticator) *Server {
+	t.Helper()
+
+	exec := newTestExecutor(t, backend)
+	s, err := New(exec, admission, testLogger(), auth, testServerConfig())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	return s
 }
 
-func newTestServerWithCleanup(t *testing.T, backend desktop.Backend, admission Admission, cleanup func(context.Context) error) *Server {
+func newTestServerWithConfig(t *testing.T, backend *desktopfake.Backend, admission Admission, cfg Config) *Server {
 	t.Helper()
-
-	s, err := New(backend, admission, testLogger(), cleanup, security.AuthenticatorFunc(allowAuthenticator), testServerConfig())
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	return s
+	return newTestServerWithLoggerAndConfig(t, backend, admission, testLogger(), cfg)
 }
 
-func newTestServerWithAuth(t *testing.T, backend desktop.Backend, admission Admission, auth security.Authenticator) *Server {
+func newTestServerWithLoggerAndConfig(t *testing.T, backend *desktopfake.Backend, admission Admission, logger *slog.Logger, cfg Config) *Server {
 	t.Helper()
-
-	s, err := New(backend, admission, testLogger(), testCleanup, auth, testServerConfig())
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	return s
+	return newTestServerWithExecutor(t, newTestExecutor(t, backend), admission, logger, cfg)
 }
 
-func newTestServerWithConfig(t *testing.T, backend desktop.Backend, admission Admission, cfg Config) *Server {
+func newTestServerWithExecutor(t *testing.T, exec Execution, admission Admission, logger *slog.Logger, cfg Config) *Server {
 	t.Helper()
 
-	s, err := New(backend, admission, testLogger(), testCleanup, security.AuthenticatorFunc(allowAuthenticator), cfg)
+	s, err := New(exec, admission, logger, security.AuthenticatorFunc(allowAuthenticator), cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -172,47 +237,48 @@ func serveServer(t *testing.T, s *Server, method, body string) *httptest.Respons
 	return serveRequest(t, s, method, "/v1/rb", body)
 }
 
-func serveLegacy(t *testing.T, backend desktop.Backend, method, body string) *httptest.ResponseRecorder {
+func serveLegacy(t *testing.T, backend *desktopfake.Backend, method, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	return serveServer(t, newTestServer(t, backend, permissiveAdmission()), method, body)
 }
 
 func TestNewRejectsNilDependencies(t *testing.T) {
+	backend := desktopfake.New()
+	exec := newTestExecutor(t, backend)
 	auth := security.AuthenticatorFunc(allowAuthenticator)
-	if _, err := New(nil, permissiveAdmission(), testLogger(), testCleanup, auth, testServerConfig()); err == nil {
-		t.Fatal("New accepted a nil desktop backend")
+
+	if _, err := New(nil, permissiveAdmission(), testLogger(), auth, testServerConfig()); err == nil {
+		t.Fatal("New accepted a nil execution backend")
 	}
-	if _, err := New(desktopfake.New(), nil, testLogger(), testCleanup, auth, testServerConfig()); err == nil {
+	if _, err := New(exec, nil, testLogger(), auth, testServerConfig()); err == nil {
 		t.Fatal("New accepted a nil admission controller")
 	}
-	if _, err := New(desktopfake.New(), permissiveAdmission(), nil, testCleanup, auth, testServerConfig()); err == nil {
+	if _, err := New(exec, permissiveAdmission(), nil, auth, testServerConfig()); err == nil {
 		t.Fatal("New accepted a nil logger")
 	}
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), nil, auth, testServerConfig()); err == nil {
-		t.Fatal("New accepted a nil cleanup hook")
-	}
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, nil, testServerConfig()); err == nil {
+	if _, err := New(exec, permissiveAdmission(), testLogger(), nil, testServerConfig()); err == nil {
 		t.Fatal("New accepted a nil authenticator")
 	}
-	blankDesktop := testServerConfig()
-	blankDesktop.DesktopID = "  "
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, blankDesktop); err == nil {
-		t.Fatal("New accepted a blank desktop id")
+
+	invalid := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{name: "blank desktop", mutate: func(c *Config) { c.DesktopID = "  " }},
+		{name: "zero body", mutate: func(c *Config) { c.MaxBodyBytes = 0 }},
+		{name: "zero concurrency", mutate: func(c *Config) { c.MaxConcurrentRequests = 0 }},
+		{name: "zero batch", mutate: func(c *Config) { c.MaxBatchCommands = 0 }},
+		{name: "zero text", mutate: func(c *Config) { c.MaxTextBytes = 0 }},
+		{name: "zero timeout", mutate: func(c *Config) { c.CommandTimeout = 0 }},
 	}
-	zeroBody := testServerConfig()
-	zeroBody.MaxBodyBytes = 0
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, zeroBody); err == nil {
-		t.Fatal("New accepted a zero body limit")
-	}
-	zeroConcurrency := testServerConfig()
-	zeroConcurrency.MaxConcurrentRequests = 0
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, zeroConcurrency); err == nil {
-		t.Fatal("New accepted a zero concurrency limit")
-	}
-	zeroBatch := testServerConfig()
-	zeroBatch.MaxBatchCommands = 0
-	if _, err := New(desktopfake.New(), permissiveAdmission(), testLogger(), testCleanup, auth, zeroBatch); err == nil {
-		t.Fatal("New accepted a zero batch limit")
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testServerConfig()
+			tt.mutate(&cfg)
+			if _, err := New(exec, permissiveAdmission(), testLogger(), auth, cfg); err == nil {
+				t.Fatal("New accepted an invalid config")
+			}
+		})
 	}
 }
 
@@ -248,7 +314,7 @@ func TestUnauthenticatedCommandRejected(t *testing.T) {
 	if strings.Contains(rr.Body.String(), "synthetic credential failure") {
 		t.Fatalf("authentication error leaked: %q", rr.Body.String())
 	}
-	if got := backend.Operations(); len(got) != 0 {
+	if got := inputOperations(backend); len(got) != 0 {
 		t.Fatalf("backend operations = %#v, want none", got)
 	}
 	if rr := serveRequest(t, s, http.MethodGet, "/healthz", ""); rr.Code != http.StatusOK {
@@ -271,15 +337,9 @@ func TestHealthEndpoints(t *testing.T) {
 		t.Fatalf("healthz Cache-Control = %q", got)
 	}
 
-	if s.Ready() {
-		t.Fatal("new server reported ready before initialisation")
+	if !s.Ready() {
+		t.Fatal("probed server did not report ready")
 	}
-	rr = serveRequest(t, s, http.MethodGet, "/readyz", "")
-	if rr.Code != http.StatusServiceUnavailable {
-		t.Fatalf("unready readyz status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
-	}
-
-	s.SetReady(true)
 	rr = serveRequest(t, s, http.MethodGet, "/readyz", "")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("ready readyz status = %d, want %d", rr.Code, http.StatusOK)
@@ -288,27 +348,38 @@ func TestHealthEndpoints(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("HEAD healthz status = %d, want %d", rr.Code, http.StatusOK)
 	}
-
-	s.SetReady(false)
-	rr = serveRequest(t, s, http.MethodGet, "/readyz", "")
-	if rr.Code != http.StatusServiceUnavailable {
-		t.Fatalf("re-unready readyz status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	if got := inputOperations(backend); len(got) != 0 {
+		t.Fatalf("health probes called the native input backend: %#v", got)
 	}
+}
 
-	if got := backend.Operations(); len(got) != 0 {
-		t.Fatalf("health probes called the native backend: %#v", got)
+func TestUnreadyExecutorRejectsCommands(t *testing.T) {
+	backend := desktopfake.New()
+	exec := newUnprobedExecutor(t, backend)
+	s := newTestServerWithExecutor(t, exec, permissiveAdmission(), testLogger(), testServerConfig())
+
+	if rr := serveRequest(t, s, http.MethodGet, "/healthz", ""); rr.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want %d", rr.Code, http.StatusOK)
+	}
+	if rr := serveRequest(t, s, http.MethodGet, "/readyz", ""); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readyz status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+	if rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("command status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+	if got := inputOperations(backend); len(got) != 0 {
+		t.Fatalf("unready executor received input: %#v", got)
 	}
 }
 
 func TestBeginShutdownRejectsNewCommands(t *testing.T) {
 	backend := desktopfake.New()
-	s := newTestServerWithCleanup(t, backend, permissiveAdmission(), testCleanup)
-	s.SetReady(true)
+	s := newTestServer(t, backend, permissiveAdmission())
 
 	if rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusOK {
 		t.Fatalf("pre-shutdown status = %d, want %d", rr.Code, http.StatusOK)
 	}
-	before := len(backend.Operations())
+	before := len(inputOperations(backend))
 
 	s.BeginShutdown()
 
@@ -325,25 +396,46 @@ func TestBeginShutdownRejectsNewCommands(t *testing.T) {
 	if rr := serveServer(t, s, http.MethodPost, `{"action":"click"}`); rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("post-shutdown status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
 	}
-	if got := len(backend.Operations()); got != before {
-		t.Fatalf("backend operations after shutdown = %d, want %d", got, before)
+	if got := len(inputOperations(backend)); got != before {
+		t.Fatalf("input operations after shutdown = %d, want %d", got, before)
 	}
 }
 
-func TestCleanupHook(t *testing.T) {
-	cleanupErr := errors.New("cleanup failed")
-	called := false
-	s := newTestServerWithCleanup(t, desktopfake.New(), permissiveAdmission(), func(context.Context) error {
-		called = true
-		return cleanupErr
-	})
+func TestCleanupDelegatesAfterNativeDrain(t *testing.T) {
+	backend := desktopfake.New()
+	exec := newTestExecutor(t, backend)
+	s := newTestServerWithExecutor(t, exec, permissiveAdmission(), testLogger(), testServerConfig())
 
-	err := s.Cleanup(context.Background())
-	if !called {
-		t.Fatal("cleanup hook was not called")
+	s.BeginShutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.Wait(ctx); err != nil {
+		t.Fatalf("Wait: %v", err)
 	}
-	if !errors.Is(err, cleanupErr) {
-		t.Fatalf("Cleanup error = %v, want %v", err, cleanupErr)
+	if err := s.Cleanup(ctx); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+
+	operations := backend.Operations()
+	if len(operations) == 0 || operations[len(operations)-1].Name != desktopfake.OpCleanup {
+		t.Fatalf("cleanup was not the last native operation: %#v", operations)
+	}
+}
+
+func TestCleanupErrorIsSurfaced(t *testing.T) {
+	backend := desktopfake.New()
+	exec := newTestExecutor(t, backend)
+	backend.FailNext(desktopfake.OpCleanup, errors.New("synthetic cleanup failure"))
+	s := newTestServerWithExecutor(t, exec, permissiveAdmission(), testLogger(), testServerConfig())
+
+	s.BeginShutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.Wait(ctx); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if err := s.Cleanup(ctx); err == nil {
+		t.Fatal("Cleanup did not surface the backend error")
 	}
 }
 
@@ -367,8 +459,8 @@ func TestHealthEndpointsBypassAdmission(t *testing.T) {
 	if rr := serveRequest(t, s, http.MethodGet, "/healthz", ""); rr.Code != http.StatusOK {
 		t.Fatalf("healthz status = %d, want %d", rr.Code, http.StatusOK)
 	}
-	if rr := serveRequest(t, s, http.MethodGet, "/readyz", ""); rr.Code != http.StatusServiceUnavailable {
-		t.Fatalf("readyz status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	if rr := serveRequest(t, s, http.MethodGet, "/readyz", ""); rr.Code != http.StatusOK {
+		t.Fatalf("readyz status = %d, want %d", rr.Code, http.StatusOK)
 	}
 }
 
@@ -387,7 +479,7 @@ func TestServerAdmissionIsPerInstance(t *testing.T) {
 	if rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("blocked admission status = %d, want %d", rr.Code, http.StatusTooManyRequests)
 	}
-	if got := blockedBackend.Operations(); len(got) != 0 {
+	if got := inputOperations(blockedBackend); len(got) != 0 {
 		t.Fatalf("backend operations after rate rejection = %#v, want none", got)
 	}
 
@@ -407,7 +499,7 @@ func TestServerAdmissionIsPerInstance(t *testing.T) {
 		t.Fatalf("allowed admission status = %d, want %d", rr.Code, http.StatusOK)
 	}
 	want := []desktopfake.Operation{{Name: desktopfake.OpClick, Button: desktop.ButtonLeft}}
-	if got := allowedBackend.Operations(); !slices.Equal(got, want) {
+	if got := inputOperations(allowedBackend); !slices.Equal(got, want) {
 		t.Fatalf("backend operations = %#v, want %#v", got, want)
 	}
 }
@@ -426,14 +518,14 @@ func TestServerDispatchesToInjectedBackends(t *testing.T) {
 	}
 
 	firstWant := []desktopfake.Operation{{Name: desktopfake.OpClick, Button: desktop.ButtonLeft}}
-	if got := firstBackend.Operations(); !slices.Equal(got, firstWant) {
+	if got := inputOperations(firstBackend); !slices.Equal(got, firstWant) {
 		t.Fatalf("first backend operations = %#v, want %#v", got, firstWant)
 	}
 	secondWant := []desktopfake.Operation{{
 		Name:  desktopfake.OpMove,
 		Point: desktop.Point{X: 7, Y: 9},
 	}}
-	if got := secondBackend.Operations(); !slices.Equal(got, secondWant) {
+	if got := inputOperations(secondBackend); !slices.Equal(got, secondWant) {
 		t.Fatalf("second backend operations = %#v, want %#v", got, secondWant)
 	}
 }
@@ -508,7 +600,7 @@ func TestLegacyCommandHandlerRecognisedActions(t *testing.T) {
 			rr := serveLegacy(t, backend, http.MethodPost, tt.body)
 
 			assertSuccessResponse(t, rr)
-			if got := backend.Operations(); !slices.Equal(got, tt.want) {
+			if got := inputOperations(backend); !slices.Equal(got, tt.want) {
 				t.Errorf("backend operations = %#v, want %#v", got, tt.want)
 			}
 		})
@@ -520,7 +612,7 @@ func TestLegacyCommandHandlerRejectsNonPost(t *testing.T) {
 	rr := serveLegacy(t, backend, http.MethodGet, "")
 
 	assertErrorResponse(t, rr, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed)
-	if got := backend.Operations(); len(got) != 0 {
+	if got := inputOperations(backend); len(got) != 0 {
 		t.Fatalf("backend operations = %#v, want none", got)
 	}
 }
@@ -533,7 +625,7 @@ func TestLegacyCommandHandlerRejectsMalformedJSONWithoutNativeCall(t *testing.T)
 	if strings.Contains(rr.Body.String(), "unexpected") {
 		t.Fatalf("decoder error leaked: %q", rr.Body.String())
 	}
-	if got := backend.Operations(); len(got) != 0 {
+	if got := inputOperations(backend); len(got) != 0 {
 		t.Fatalf("backend operations = %#v, want none", got)
 	}
 }
@@ -545,7 +637,7 @@ func TestLegacyCommandHandlerRejectsUnknownActionWithoutNativeCall(t *testing.T)
 	if rr.Code == http.StatusOK {
 		t.Fatal("unknown action unexpectedly succeeded")
 	}
-	if got := backend.Operations(); len(got) != 0 {
+	if got := inputOperations(backend); len(got) != 0 {
 		t.Fatalf("backend operations = %#v, want none", got)
 	}
 
@@ -600,7 +692,7 @@ func TestLegacyCommandHandlerPropagatesBackendErrors(t *testing.T) {
 			if strings.Contains(rr.Body.String(), "injected operation failure") {
 				t.Fatalf("native error leaked: %q", rr.Body.String())
 			}
-			if got := backend.Operations(); !slices.Equal(got, []desktopfake.Operation{tt.want}) {
+			if got := inputOperations(backend); !slices.Equal(got, []desktopfake.Operation{tt.want}) {
 				t.Fatalf("backend operations = %#v, want %#v", got, []desktopfake.Operation{tt.want})
 			}
 		})

@@ -20,7 +20,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -42,6 +42,7 @@ func newHTTPServer(cfg config.Config, handler http.Handler) *http.Server {
 
 type shutdownCoordinator interface {
 	BeginShutdown()
+	Wait(context.Context) error
 	Cleanup(context.Context) error
 }
 
@@ -88,7 +89,7 @@ func mtlsConfigForCertificate(certificate tls.Certificate, clientCAs *x509.CertP
 	return cfg
 }
 
-func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConfig *tls.Config, shutdownTimeout, cleanupTimeout time.Duration, coordinator shutdownCoordinator) error {
+func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConfig *tls.Config, shutdownTimeout, cleanupTimeout time.Duration, coordinator shutdownCoordinator, logger *slog.Logger) error {
 	if tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
 	}
@@ -103,7 +104,11 @@ func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConf
 		if coordinator != nil {
 			coordinator.BeginShutdown()
 		}
-		cleanupErr := cleanupCoordinator(coordinator, cleanupTimeout)
+		waitErr := waitCoordinator(coordinator, shutdownTimeout)
+		cleanupErr := waitErr
+		if waitErr == nil {
+			cleanupErr = cleanupCoordinator(coordinator, cleanupTimeout)
+		}
 		if errors.Is(err, http.ErrServerClosed) {
 			return cleanupErr
 		}
@@ -112,17 +117,23 @@ func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConf
 		if coordinator != nil {
 			coordinator.BeginShutdown()
 		}
-		log.Printf("Shutting down server")
+		logger.Info("Shutting down server")
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		shutdownErr := srv.Shutdown(shutdownCtx)
-		cancel()
 		if shutdownErr != nil {
 			_ = srv.Close()
 			shutdownErr = fmt.Errorf("shutdown server: %w", shutdownErr)
 		}
 
-		cleanupErr := cleanupCoordinator(coordinator, cleanupTimeout)
+		waitErr := waitCoordinatorContext(shutdownCtx, coordinator)
+		cancel()
+		var cleanupErr error
+		if waitErr == nil {
+			cleanupErr = cleanupCoordinator(coordinator, cleanupTimeout)
+		} else {
+			cleanupErr = waitErr
+		}
 
 		var serveErrAfterShutdown error
 		if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -131,6 +142,25 @@ func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConf
 
 		return errors.Join(shutdownErr, cleanupErr, serveErrAfterShutdown)
 	}
+}
+
+func waitCoordinator(coordinator shutdownCoordinator, timeout time.Duration) error {
+	if coordinator == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return waitCoordinatorContext(ctx, coordinator)
+}
+
+func waitCoordinatorContext(ctx context.Context, coordinator shutdownCoordinator) error {
+	if coordinator == nil {
+		return nil
+	}
+	if err := coordinator.Wait(ctx); err != nil {
+		return fmt.Errorf("native drain: %w", err)
+	}
+	return nil
 }
 
 func cleanupCoordinator(coordinator shutdownCoordinator, timeout time.Duration) error {

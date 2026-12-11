@@ -75,6 +75,7 @@ func TestValidateRejectsInvalidConfiguration(t *testing.T) {
 		{name: "cleanup zero", mutate: func(c *Config) { c.Execution.CleanupTimeout = 0 }, want: "cleanup_timeout"},
 		{name: "command exceeds max", mutate: func(c *Config) { c.Execution.CommandTimeout = Duration(31 * time.Second) }, want: "max_command_timeout"},
 		{name: "max command not below write", mutate: func(c *Config) { c.Execution.MaxCommandTimeout = Duration(45 * time.Second) }, want: "write_timeout"},
+		{name: "write lacks read headroom", mutate: func(c *Config) { c.Server.ReadTimeout = Duration(20 * time.Second) }, want: "read_timeout"},
 		{name: "lease not above max", mutate: func(c *Config) { c.Execution.LeaseDuration = Duration(30 * time.Second) }, want: "lease_duration"},
 		{name: "cleanup not below shutdown", mutate: func(c *Config) { c.Execution.ShutdownTimeout = Duration(5 * time.Second) }, want: "shutdown_timeout"},
 		{name: "rate per client zero", mutate: func(c *Config) { c.RateLimit.PerClient = 0 }, want: "per_client"},

@@ -83,7 +83,8 @@ it in configuration, command-line flags, browser page context or logs.
 `local_token` and `tls_token` require `Authorization: Bearer <token>` on the
 command route. Missing, malformed or unknown credentials receive 401 with
 `WWW-Authenticate: Bearer`. Authentication errors are deliberately generic and
-never echo the token.
+never echo the token. Command requests require a JSON media type with no charset
+or UTF-8; other content types receive 415 before decoding.
 
 Health endpoints stay public and never call the native backend.
 
@@ -135,6 +136,12 @@ queueing. Health probes do not consume command slots.
 Both limits are applied after authentication and rate admission, so
 unauthenticated or rate-limited traffic cannot occupy command capacity.
 
+Type text is additionally bounded by `execution.max_text_bytes`. This Linux X11
+backend accepts printable ASCII only; other characters are rejected before any
+native dispatch rather than mistyped or sent through a clipboard fallback.
+`keyTap` uses a conservative allow-list and rejects modifiers, chords and
+arbitrary key names.
+
 ## Response policy
 
 Every response, including health probes, unknown paths and admission failures,
@@ -143,11 +150,31 @@ carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 
 Command responses follow the JSON contract in `docs/api.md`. Failures carry a
 stable `error.code`; messages are informational. Malformed bodies return
-`invalid_request`, oversized bodies `request_too_large`, unknown actions
-`invalid_action`, and backend failures `internal_error`. Decoder and native
-error details are logged server-side, with the principal and action where
-available, and are not returned to clients. Authentication, authorization,
-rate-limit and concurrency failures use their own stable codes.
+`invalid_request`, oversized bodies `request_too_large`, non-JSON media types
+`unsupported_media_type`, unknown actions `invalid_action`, backend failures
+`internal_error`, and expired whole-job budgets `execution_timeout`. Requests
+rejected before executor admission use the normal error envelope.
+
+Logs use fixed event names, error classifications and validated canonical action
+names. Raw payloads, unknown field/action names, text/key values, credentials,
+decoder errors and backend error text are not logged. Principal identifiers and
+step indexes are logged where authorised.
+
+## Execution safety
+
+One serial executor owns every native call for the desktop. Single and batch
+requests submit immutable jobs; there is no direct handler-to-native path.
+Queued jobs are bounded by `execution.queue_capacity`, and one batch consumes one
+queue slot and one absolute execution budget. Accepted batch steps run
+contiguously, so another request cannot interleave between them.
+
+The executor checks cancellation and the absolute deadline before each step.
+Health stays responsive while native work is blocked. If a native call remains
+active past its deadline, the executor faults, rejects further admission,
+cancels waiting jobs and never starts a replacement native call. Cleanup runs
+only after the worker has terminated; if that cannot be confirmed, shutdown
+fails non-zero and the display must be reset by the supervisor. Native side
+effects are never automatically retried.
 
 ## mTLS identities
 
@@ -202,12 +229,25 @@ online-revocation mechanism yet.
 - Batch execution is sequential and stops at the first execution failure;
   earlier commands are not rolled back and remaining commands are skipped.
 - Remote access is refused at startup; mTLS is currently loopback-only.
-- No lease binding exists yet.
+- No lease binding exists yet. Serialisation prevents overlapping native calls,
+  but different authorised principals can still submit between request
+  boundaries.
+- The native backend supports one Linux X11 screen. Wayland, multi-monitor
+  topology and non-ASCII text input are not supported.
+- There is no periodic idle display probe or automatic recovery from a faulted
+  executor; an ambiguous stuck native call requires supervised reset.
+- An execution timeout after native input has begun does not prove that no side
+  effect occurred. Clients must not automatically retry ambiguous commands.
 - Token and certificate mapping rotation/revocation are restart-based; there is
   no hot reload or token-expiry field.
 - Client certificate chain and expiry are enforced by TLS. `pkg/client` verifies
   the server against system roots or a configured CA and can present a client
   certificate for mTLS.
+- `pkg/client` refuses plaintext non-loopback URLs and `InsecureSkipVerify`.
+  Internally built transports bypass environment HTTP proxies and do not follow
+  redirects; a supplied HTTP client is copied and its redirect policy is
+  overridden without mutating the caller's value. A supplied transport remains a
+  trusted infrastructure boundary.
 - The service must remain loopback-only and is not a production security
   boundary until the remaining admission, lease and read-endpoint work is
   complete.

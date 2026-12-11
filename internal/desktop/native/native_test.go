@@ -35,24 +35,29 @@ func TestNewReturnsBackend(t *testing.T) {
 }
 
 func TestUnsupportedOperations(t *testing.T) {
-	backend := Backend{}
+	backend := &Backend{}
 	ctx := context.Background()
 
-	if _, err := backend.Info(ctx); !errors.Is(err, desktop.ErrUnsupported) {
-		t.Fatalf("Info() error = %v, want ErrUnsupported", err)
-	}
 	if err := backend.Scroll(ctx, 1, 2); !errors.Is(err, desktop.ErrUnsupported) {
 		t.Fatalf("Scroll() error = %v, want ErrUnsupported", err)
 	}
-	if err := backend.Cleanup(ctx); !errors.Is(err, desktop.ErrUnsupported) {
-		t.Fatalf("Cleanup() error = %v, want ErrUnsupported", err)
+	if err := backend.Cleanup(ctx); err != nil {
+		t.Fatalf("Cleanup() error = %v, want nil", err)
+	}
+}
+
+func TestInfoUnavailableWithoutDisplay(t *testing.T) {
+	t.Setenv("DISPLAY", "")
+	backend := &Backend{}
+	if _, err := backend.Info(context.Background()); !errors.Is(err, desktop.ErrUnavailable) {
+		t.Fatalf("Info() error = %v, want ErrUnavailable", err)
 	}
 }
 
 func TestRejectsUnknownButton(t *testing.T) {
-	backend := Backend{}
-	if err := backend.Click(context.Background(), desktop.Button("middle")); err == nil {
-		t.Fatal("Click() accepted an unsupported button")
+	backend := &Backend{}
+	if err := backend.Click(context.Background(), desktop.Button("middle")); !errors.Is(err, desktop.ErrInvalidInput) {
+		t.Fatalf("Click() error = %v, want ErrInvalidInput", err)
 	}
 }
 

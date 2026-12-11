@@ -41,7 +41,7 @@ const (
 	commandPath      = "/v1/rb"
 	batchPath        = "/v1/rb/batch"
 	maxResponseBytes = 1 << 20
-	defaultTimeout   = 10 * time.Second
+	defaultTimeout   = 15 * time.Second
 	userAgent        = "rbee-client"
 )
 
@@ -107,16 +107,20 @@ func New(cfg Config) (*Client, error) {
 		return nil, err
 	}
 
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
+		return nil, fmt.Errorf("plaintext HTTP is allowed only on a loopback address")
+	}
+
 	token := strings.TrimSpace(cfg.BearerToken)
 	if token != "" {
 		if strings.IndexFunc(token, func(r rune) bool { return r < 0x20 || r == 0x7f || r == ' ' }) >= 0 {
 			return nil, fmt.Errorf("bearer token contains invalid characters")
 		}
-		if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
-			return nil, fmt.Errorf("bearer token requires HTTPS or a loopback address")
-		}
 	}
 
+	if cfg.TLSConfig != nil && cfg.TLSConfig.InsecureSkipVerify {
+		return nil, fmt.Errorf("TLSConfig must not disable certificate verification")
+	}
 	if cfg.HTTPClient != nil && cfg.TLSConfig != nil {
 		return nil, fmt.Errorf("HTTPClient and TLSConfig cannot be combined")
 	}
@@ -130,13 +134,16 @@ func New(cfg Config) (*Client, error) {
 	var httpClient *http.Client
 	switch {
 	case cfg.HTTPClient != nil:
-		httpClient = cfg.HTTPClient
+		clientCopy := *cfg.HTTPClient
+		clientCopy.CheckRedirect = noRedirect
+		httpClient = &clientCopy
 	case cfg.TLSConfig != nil:
 		tlsConfig := cfg.TLSConfig.Clone()
 		if tlsConfig.MinVersion < tls.VersionTLS12 {
 			tlsConfig.MinVersion = tls.VersionTLS12
 		}
 		transport := cloneDefaultTransport()
+		transport.Proxy = nil
 		transport.TLSClientConfig = tlsConfig
 		httpClient = &http.Client{
 			Transport:     transport,
@@ -144,7 +151,10 @@ func New(cfg Config) (*Client, error) {
 			CheckRedirect: noRedirect,
 		}
 	default:
+		transport := cloneDefaultTransport()
+		transport.Proxy = nil
 		httpClient = &http.Client{
+			Transport:     transport,
 			Timeout:       requestTimeout(cfg.Timeout),
 			CheckRedirect: noRedirect,
 		}
@@ -269,23 +279,31 @@ func validateBatchResult(result api.BatchResult, want int) error {
 		return fmt.Errorf("%w: batch returned %d results for %d commands", ErrProtocol, len(result.Results), want)
 	}
 
-	allOK := true
+	failedSeen := false
 	for i, item := range result.Results {
 		if item.Index != i {
 			return fmt.Errorf("%w: batch result %d has index %d", ErrProtocol, i, item.Index)
 		}
 		switch item.Status {
 		case api.StatusOK:
+			if failedSeen {
+				return fmt.Errorf("%w: successful result %d follows a failure", ErrProtocol, i)
+			}
 			if item.Error != nil {
 				return fmt.Errorf("%w: successful result %d carries an error", ErrProtocol, i)
 			}
 		case api.StatusFailed:
-			allOK = false
-			if item.Error == nil {
-				return fmt.Errorf("%w: failed result %d has no error", ErrProtocol, i)
+			if failedSeen {
+				return fmt.Errorf("%w: batch reports more than one failed command", ErrProtocol)
+			}
+			failedSeen = true
+			if item.Error == nil || item.Error.Code == "" {
+				return fmt.Errorf("%w: failed result %d has no error code", ErrProtocol, i)
 			}
 		case api.StatusSkipped:
-			allOK = false
+			if !failedSeen {
+				return fmt.Errorf("%w: skipped result %d precedes a failure", ErrProtocol, i)
+			}
 			if item.Error != nil {
 				return fmt.Errorf("%w: skipped result %d carries an error", ErrProtocol, i)
 			}
@@ -293,11 +311,11 @@ func validateBatchResult(result api.BatchResult, want int) error {
 			return fmt.Errorf("%w: batch result %d has status %q", ErrProtocol, i, item.Status)
 		}
 	}
-	if result.Status == api.StatusOK && !allOK {
-		return fmt.Errorf("%w: batch status is ok but a command did not succeed", ErrProtocol)
+	if result.Status == api.StatusOK && failedSeen {
+		return fmt.Errorf("%w: batch status is ok but a command failed", ErrProtocol)
 	}
-	if result.Status == api.StatusFailed && allOK {
-		return fmt.Errorf("%w: batch status is failed but every command succeeded", ErrProtocol)
+	if result.Status == api.StatusFailed && !failedSeen {
+		return fmt.Errorf("%w: batch status is failed but no command failed", ErrProtocol)
 	}
 	return nil
 }

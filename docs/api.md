@@ -13,7 +13,9 @@ Content-Type: application/json
 ```
 
 `Authorization` is required for `local_token` and `tls_token`. The `mtls`
-profile uses the verified client certificate instead.
+profile uses the verified client certificate instead. The request must carry
+`Content-Type: application/json` with no charset or a UTF-8 charset; anything
+else receives 415 `unsupported_media_type`.
 
 ```json
 {
@@ -50,6 +52,16 @@ principal.
 - Unknown fields, duplicate fields (including case variants), more than one
   JSON value and trailing non-whitespace data are rejected.
 - The complete request body is bounded by `server.max_body_bytes`.
+- Explicit `null` values, invalid UTF-8 and unpaired surrogate escapes are
+  rejected.
+- `moveMouse` coordinates must fit native signed 32-bit integers and the current
+  display rectangle.
+- `type` text is limited by `execution.max_text_bytes`. This Linux X11 build
+  accepts printable ASCII only; unsupported characters are rejected before any
+  native input.
+- `keyTap` accepts a conservative key allow-list (letters, digits, F1-F12,
+  Enter/Return, Tab, Escape, Space, Backspace, Delete, arrows, Home, End,
+  PageUp and PageDown). Modifiers and chords are not accepted.
 
 ## Success response
 
@@ -78,13 +90,16 @@ change.
 | 401 | `unauthorized` | Missing or invalid credentials |
 | 403 | `forbidden` | Desktop or scope not granted |
 | 404 | `not_found` | Unknown path |
-| 405 | `method_not_allowed` | Method other than POST |
+| 405 | `method_not_allowed` | Method other than POST; `Allow: POST` is set |
 | 413 | `request_too_large` | Body exceeds the configured limit |
+| 415 | `unsupported_media_type` | Missing or non-JSON content type |
 | 429 | `rate_limited` | Admission or rate limit exceeded |
 | 500 | `internal_error` | Command execution failed |
-| 503 | `unavailable` | Shutting down or concurrency limit reached |
+| 503 | `unavailable` | Queue full, desktop unavailable or shutting down |
+| 504 | `execution_timeout` | The whole-job deadline expired |
 
-`503` responses caused by the concurrency limit include `Retry-After: 1`.
+`503` responses caused by the queue or handler concurrency limit include
+`Retry-After: 1`.
 Authentication failures also include `WWW-Authenticate: Bearer` on the token
 profiles.
 
@@ -109,6 +124,12 @@ Validation and authorization cover the whole batch before any command runs. If
 one command is malformed or names an unknown action, or if the principal lacks
 the desktop grant or a required scope for any constituent command, the request
 is rejected with the normal error envelope and no command executes.
+
+The batch consumes one queue slot and one absolute execution budget that starts
+at request handling. Once admitted, its commands execute contiguously; another
+request cannot interleave between batch steps. A deadline before execution
+returns 504 `execution_timeout`; a deadline after native input has begun does not
+prove that no side effect occurred.
 
 Accepted batches execute sequentially. A successful batch returns:
 
@@ -158,13 +179,21 @@ c, err := client.New(client.Config{
 
 Client properties:
 
-- Bearer tokens are refused over plaintext non-loopback HTTP.
-- The built-in HTTP client does not follow redirects.
+- Plaintext HTTP is accepted only on loopback, with or without a token.
+- Redirects are disabled even when a caller supplies an HTTP client; the
+  caller's client value is copied and not mutated.
+- Internally constructed transports do not use environment HTTP proxies.
+- `TLSConfig.InsecureSkipVerify` is rejected.
+- The default request timeout is 15 seconds, leaving response headroom beyond
+  the default 10-second server command timeout. Callers with custom server
+  budgets must set a suitable timeout.
 - `*client.APIError` exposes the HTTP status, stable error code, message and
   `Retry-After` delay when present.
 - `client.ErrProtocol` marks a response that violates this contract.
-- `ExecuteBatch` returns the per-command outcomes with a nil error for an
-  accepted batch, including a batch whose overall status is `failed`.
+- `ExecuteBatch` validates batch result ordering: an `ok` prefix, at most one
+  failed command with a stable error code, then only skipped commands. It
+  returns the per-command outcomes with a nil error for an accepted batch,
+  including a batch whose overall status is `failed`.
 - Responses are capped at 1 MiB.
 - `NewTLSConfig` sets TLS 1.2 as the minimum, uses system roots when no CA file
   is given, and loads a client certificate/key pair for mTLS when both are

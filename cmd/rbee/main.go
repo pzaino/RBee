@@ -25,6 +25,7 @@ import (
 
 	"github.com/pzaino/RBee/internal/config"
 	"github.com/pzaino/RBee/internal/desktop/native"
+	"github.com/pzaino/RBee/internal/executor"
 	"github.com/pzaino/RBee/internal/ratelimit"
 	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/internal/server"
@@ -47,16 +48,25 @@ func main() {
 	if err != nil {
 		log.Fatalf("Invalid configuration: %v", err)
 	}
+	logger, err := newLogger(cfg.Logging)
+	if err != nil {
+		log.Fatalf("Invalid logging configuration: %v", err)
+	}
+	fatal := func(message string, err error) {
+		logger.Error(message, "error_class", "startup_failed", "error", err)
+		os.Exit(1)
+	}
+
 	profile, err := security.LoadProfile(cfg.Security)
 	if err != nil {
-		log.Fatalf("Invalid security profile: %v", err)
+		fatal("Invalid security profile", err)
 	}
 	if err := startupPolicyError(cfg); err != nil {
-		log.Fatalf("Refusing to start: %v", err)
+		fatal("Refusing to start", err)
 	}
 	authenticator, err := security.NewAuthenticator(profile)
 	if err != nil {
-		log.Fatalf("Failed to initialise authentication: %v", err)
+		fatal("Failed to initialise authentication", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
@@ -71,55 +81,84 @@ func main() {
 		GlobalBurst:           cfg.RateLimit.GlobalBurst,
 	})
 	if err != nil {
-		log.Fatalf("Invalid rate limits: %v", err)
+		fatal("Invalid rate limits", err)
 	}
 
 	backend, err := native.New()
 	if err != nil {
-		log.Fatalf("Failed to initialise desktop backend: %v", err)
+		fatal("Failed to initialise desktop backend", err)
+	}
+	exec, err := executor.New(backend, executor.Config{
+		QueueCapacity:  cfg.Execution.QueueCapacity,
+		CommandTimeout: cfg.Execution.CommandTimeout.Std(),
+	})
+	if err != nil {
+		fatal("Failed to initialise executor", err)
+	}
+
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), cfg.Execution.CommandTimeout.Std())
+	probeErr := exec.Probe(probeCtx)
+	cancelProbe()
+	if probeErr != nil {
+		shutdownExecutor(exec, cfg, logger)
+		fatal("Desktop probe failed", probeErr)
 	}
 
 	authScheme := "Bearer"
 	if profile.Mode == security.ModeMTLS {
 		authScheme = ""
 	}
-	api, err := server.New(backend, admission, slog.Default(), legacyCleanup, authenticator, server.Config{
+	api, err := server.New(exec, admission, logger, authenticator, server.Config{
 		DesktopID:             cfg.Desktop.ID,
 		MaxBodyBytes:          cfg.Server.MaxBodyBytes,
 		MaxConcurrentRequests: cfg.Server.MaxConcurrentRequests,
 		MaxBatchCommands:      cfg.Execution.MaxBatchCommands,
+		MaxTextBytes:          cfg.Execution.MaxTextBytes,
+		CommandTimeout:        cfg.Execution.CommandTimeout.Std(),
 		AuthScheme:            authScheme,
 	})
 	if err != nil {
-		log.Fatalf("Failed to initialise API: %v", err)
+		shutdownExecutor(exec, cfg, logger)
+		fatal("Failed to initialise API", err)
 	}
 
 	tlsConfig, err := loadTLSConfig(cfg.Security)
 	if err != nil {
-		log.Fatalf("Failed to configure TLS: %v", err)
+		shutdownExecutor(exec, cfg, logger)
+		fatal("Failed to configure TLS", err)
 	}
 
 	listener, err := net.Listen("tcp", listenAddress(cfg.Server.Host, cfg.Server.Port))
 	if err != nil {
-		log.Fatalf("Failed to listen on %s: %v", listenAddress(cfg.Server.Host, cfg.Server.Port), err)
+		shutdownExecutor(exec, cfg, logger)
+		fatal("Failed to listen", err)
 	}
 	if err := security.ValidateBind(profile, cfg.Server.AllowRemote, listener.Addr(), tlsConfig != nil); err != nil {
 		_ = listener.Close()
-		log.Fatalf("Unsafe listener: %v", err)
+		shutdownExecutor(exec, cfg, logger)
+		fatal("Unsafe listener", err)
 	}
 
 	srv := newHTTPServer(cfg, api.Handler())
-	log.Printf("Starting server on %s", listener.Addr())
-	api.SetReady(true)
+	logger.Info("Starting server", "address", listener.Addr().String())
 
-	if err := serve(ctx, srv, listener, tlsConfig, cfg.Execution.ShutdownTimeout.Std(), cfg.Execution.CleanupTimeout.Std(), api); err != nil {
-		log.Fatalf("Server error: %v", err)
+	if err := serve(ctx, srv, listener, tlsConfig, cfg.Execution.ShutdownTimeout.Std(), cfg.Execution.CleanupTimeout.Std(), api, logger); err != nil {
+		logger.Error("Server error", "error_class", "lifecycle_failed", "error", err)
+		os.Exit(1)
 	}
 }
 
-// legacyCleanup confirms that the legacy command surface has no held inputs.
-// HTTP shutdown drains in-flight handlers before this runs. Executor and native
-// input cleanup replace this hook once held input tracking exists.
-func legacyCleanup(context.Context) error {
-	return nil
+func shutdownExecutor(exec *executor.Executor, cfg config.Config, logger *slog.Logger) {
+	exec.BeginShutdown()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), cfg.Execution.ShutdownTimeout.Std())
+	defer cancelWait()
+	if err := exec.Wait(waitCtx); err != nil {
+		logger.Error("Executor did not stop", "error_class", "native_drain_failed")
+		return
+	}
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), cfg.Execution.CleanupTimeout.Std())
+	defer cancelCleanup()
+	if err := exec.Cleanup(cleanupCtx); err != nil {
+		logger.Error("Executor cleanup failed", "error_class", "cleanup_failed")
+	}
 }

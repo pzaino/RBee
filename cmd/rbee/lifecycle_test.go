@@ -19,6 +19,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"testing"
@@ -29,6 +31,7 @@ import (
 
 type testCoordinator struct {
 	events     []string
+	waitErr    error
 	cleanupErr error
 	cleanupCtx error
 }
@@ -37,10 +40,19 @@ func (c *testCoordinator) BeginShutdown() {
 	c.events = append(c.events, "begin")
 }
 
+func (c *testCoordinator) Wait(context.Context) error {
+	c.events = append(c.events, "wait")
+	return c.waitErr
+}
+
 func (c *testCoordinator) Cleanup(ctx context.Context) error {
 	c.events = append(c.events, "cleanup")
 	c.cleanupCtx = ctx.Err()
 	return c.cleanupErr
+}
+
+func testLifecycleLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
 func TestNewHTTPServerUsesConfigBounds(t *testing.T) {
@@ -136,7 +148,7 @@ func TestServeShutsDownOnContextCancel(t *testing.T) {
 	coordinator := &testCoordinator{}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- serve(ctx, srv, listener, nil, 2*time.Second, 2*time.Second, coordinator)
+		errCh <- serve(ctx, srv, listener, nil, 2*time.Second, 2*time.Second, coordinator, testLifecycleLogger())
 	}()
 
 	client := &http.Client{
@@ -169,8 +181,8 @@ func TestServeShutsDownOnContextCancel(t *testing.T) {
 		t.Fatal("server did not shut down after context cancellation")
 	}
 
-	if len(coordinator.events) != 2 || coordinator.events[0] != "begin" || coordinator.events[1] != "cleanup" {
-		t.Fatalf("shutdown events = %#v, want begin then cleanup", coordinator.events)
+	if len(coordinator.events) != 3 || coordinator.events[0] != "begin" || coordinator.events[1] != "wait" || coordinator.events[2] != "cleanup" {
+		t.Fatalf("shutdown events = %#v, want begin, wait then cleanup", coordinator.events)
 	}
 	if coordinator.cleanupCtx != nil {
 		t.Fatalf("cleanup context error = %v", coordinator.cleanupCtx)
@@ -191,9 +203,32 @@ func TestServeReturnsCleanupError(t *testing.T) {
 	coordinator := &testCoordinator{cleanupErr: cleanupErr}
 	srv := newHTTPServer(config.Default(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
-	err = serve(ctx, srv, listener, nil, time.Second, time.Second, coordinator)
+	err = serve(ctx, srv, listener, nil, time.Second, time.Second, coordinator, testLifecycleLogger())
 	if !errors.Is(err, cleanupErr) {
 		t.Fatalf("serve error = %v, want %v", err, cleanupErr)
+	}
+}
+
+func TestServeSkipsCleanupWhenNativeDrainFails(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	waitErr := errors.New("native drain failed")
+	coordinator := &testCoordinator{waitErr: waitErr}
+	srv := newHTTPServer(config.Default(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+	err = serve(ctx, srv, listener, nil, time.Second, time.Second, coordinator, testLifecycleLogger())
+	if !errors.Is(err, waitErr) {
+		t.Fatalf("serve error = %v, want %v", err, waitErr)
+	}
+	if len(coordinator.events) != 2 || coordinator.events[0] != "begin" || coordinator.events[1] != "wait" {
+		t.Fatalf("shutdown events = %#v, want begin then wait without cleanup", coordinator.events)
 	}
 }
 
@@ -208,11 +243,11 @@ func TestServeReturnsServeError(t *testing.T) {
 
 	coordinator := &testCoordinator{}
 	srv := newHTTPServer(config.Default(), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	if err := serve(context.Background(), srv, listener, nil, time.Second, time.Second, coordinator); err == nil {
+	if err := serve(context.Background(), srv, listener, nil, time.Second, time.Second, coordinator, testLifecycleLogger()); err == nil {
 		t.Fatal("serve unexpectedly succeeded on a closed listener")
 	}
-	if len(coordinator.events) != 2 || coordinator.events[0] != "begin" || coordinator.events[1] != "cleanup" {
-		t.Fatalf("shutdown events = %#v, want begin then cleanup", coordinator.events)
+	if len(coordinator.events) != 3 || coordinator.events[0] != "begin" || coordinator.events[1] != "wait" || coordinator.events[2] != "cleanup" {
+		t.Fatalf("shutdown events = %#v, want begin, wait then cleanup", coordinator.events)
 	}
 }
 

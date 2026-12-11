@@ -23,7 +23,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Action identifies one supported desktop command.
@@ -42,7 +44,21 @@ var (
 	ErrUnknownAction = errors.New("unknown action")
 	// ErrEmptyBatch is returned when a batch contains no commands.
 	ErrEmptyBatch = errors.New("batch must contain at least one command")
+	// ErrInvalidParameter is returned for a syntactically valid but unusable
+	// command parameter.
+	ErrInvalidParameter = errors.New("invalid command parameter")
+	// ErrInvalidKey is returned for a key outside the supported tap set.
+	ErrInvalidKey = errors.New("invalid key")
 )
+
+// Limits carries deployment limits applied to a command.
+type Limits struct {
+	// MaxTextBytes bounds the UTF-8 byte length of type text. Zero disables
+	// the local check.
+	MaxTextBytes int
+	// PrintableASCII restricts type text to bytes 0x20 through 0x7e.
+	PrintableASCII bool
+}
 
 // Command is one desktop command request.
 type Command struct {
@@ -52,14 +68,95 @@ type Command struct {
 	Y      int    `json:"y,omitempty"`
 }
 
-// Validate checks that the command names a supported action.
+const (
+	minInt32 = -1 << 31
+	maxInt32 = 1<<31 - 1
+)
+
+// Validate checks the action and parameters without deployment limits.
 func (c Command) Validate() error {
+	return c.ValidateWithLimits(Limits{})
+}
+
+// ValidateWithLimits checks the action and all statically verifiable
+// parameters. It does not validate live geometry or focus.
+func (c Command) ValidateWithLimits(limits Limits) error {
 	switch c.Action {
 	case ActionMoveMouse, ActionClick, ActionRightClick, ActionType, ActionKeyTap:
-		return nil
 	default:
 		return ErrUnknownAction
 	}
+
+	switch c.Action {
+	case ActionMoveMouse:
+		if c.X < minInt32 || c.X > maxInt32 || c.Y < minInt32 || c.Y > maxInt32 {
+			return fmt.Errorf("%w: coordinates exceed native range", ErrInvalidParameter)
+		}
+	case ActionType:
+		if !utf8.ValidString(c.Value) {
+			return fmt.Errorf("%w: text is not valid UTF-8", ErrInvalidParameter)
+		}
+		if strings.IndexByte(c.Value, 0) >= 0 {
+			return fmt.Errorf("%w: text contains NUL", ErrInvalidParameter)
+		}
+		if limits.MaxTextBytes > 0 && len(c.Value) > limits.MaxTextBytes {
+			return fmt.Errorf("%w: text exceeds %d bytes", ErrInvalidParameter, limits.MaxTextBytes)
+		}
+		if limits.PrintableASCII {
+			for _, r := range c.Value {
+				if r < 0x20 || r > 0x7e {
+					return fmt.Errorf("%w: text contains an unsupported character", ErrInvalidParameter)
+				}
+			}
+		}
+	case ActionKeyTap:
+		if _, ok := NormalizeKey(c.Value); !ok {
+			return ErrInvalidKey
+		}
+	}
+	return nil
+}
+
+// keyAliases is the conservative tap allow-list. It intentionally excludes
+// modifiers, chords and arbitrary key names.
+var keyAliases = func() map[string]string {
+	aliases := map[string]string{
+		"enter":     "enter",
+		"return":    "enter",
+		"tab":       "tab",
+		"esc":       "esc",
+		"escape":    "esc",
+		"space":     "space",
+		"backspace": "backspace",
+		"delete":    "delete",
+		"up":        "up",
+		"down":      "down",
+		"left":      "left",
+		"right":     "right",
+		"home":      "home",
+		"end":       "end",
+		"pageup":    "pageup",
+		"pagedown":  "pagedown",
+	}
+	for r := 'a'; r <= 'z'; r++ {
+		key := string(r)
+		aliases[key] = key
+	}
+	for r := '0'; r <= '9'; r++ {
+		key := string(r)
+		aliases[key] = key
+	}
+	for i := 1; i <= 12; i++ {
+		key := fmt.Sprintf("f%d", i)
+		aliases[key] = key
+	}
+	return aliases
+}()
+
+// NormalizeKey returns the canonical allow-listed key name.
+func NormalizeKey(key string) (string, bool) {
+	canonical, ok := keyAliases[strings.ToLower(strings.TrimSpace(key))]
+	return canonical, ok
 }
 
 // DecodeCommand strictly decodes exactly one command object. Field names are
@@ -99,20 +196,38 @@ func DecodeCommand(r io.Reader) (Command, error) {
 		}
 		seen[normalized] = struct{}{}
 
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+		}
+		raw = bytes.TrimSpace(raw)
+		if bytes.Equal(raw, []byte("null")) {
+			return Command{}, fmt.Errorf("decode command field %q: null is not allowed", key)
+		}
+
 		switch normalized {
 		case "action":
-			err = decoder.Decode(&command.Action)
+			value, err := decodeJSONString(raw)
+			if err != nil {
+				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+			}
+			command.Action = Action(value)
 		case "value":
-			err = decoder.Decode(&command.Value)
+			value, err := decodeJSONString(raw)
+			if err != nil {
+				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+			}
+			command.Value = value
 		case "x":
-			err = decoder.Decode(&command.X)
+			if err := json.Unmarshal(raw, &command.X); err != nil {
+				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+			}
 		case "y":
-			err = decoder.Decode(&command.Y)
+			if err := json.Unmarshal(raw, &command.Y); err != nil {
+				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+			}
 		default:
 			return Command{}, fmt.Errorf("decode command: unknown field %q", key)
-		}
-		if err != nil {
-			return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
 		}
 	}
 	if _, err := decoder.Token(); err != nil {
@@ -129,6 +244,83 @@ func DecodeCommand(r io.Reader) (Command, error) {
 	return command, nil
 }
 
+func decodeJSONString(raw []byte) (string, error) {
+	if err := validateJSONString(raw); err != nil {
+		return "", err
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+// validateJSONString checks raw UTF-8 and escape sequences, including paired
+// surrogate handling, before encoding/json can silently replace them with
+// U+FFFD. A genuine U+FFFD character remains valid.
+func validateJSONString(raw []byte) error {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return fmt.Errorf("expected a JSON string")
+	}
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("string contains invalid UTF-8")
+	}
+	for i := 1; i < len(raw)-1; i++ {
+		b := raw[i]
+		if b < 0x20 {
+			return fmt.Errorf("string contains an unescaped control character")
+		}
+		if b != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw)-1 {
+			return fmt.Errorf("string contains a truncated escape")
+		}
+		switch raw[i] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		case 'u':
+			if i+4 >= len(raw)-1 {
+				return fmt.Errorf("string contains a truncated Unicode escape")
+			}
+			code, err := parseHex4(raw, i+1)
+			if err != nil {
+				return err
+			}
+			i += 4
+			if code >= 0xD800 && code <= 0xDBFF {
+				if i+6 >= len(raw)-1 || raw[i+1] != '\\' || raw[i+2] != 'u' {
+					return fmt.Errorf("string contains an unpaired high surrogate")
+				}
+				low, err := parseHex4(raw, i+3)
+				if err != nil {
+					return err
+				}
+				if low < 0xDC00 || low > 0xDFFF {
+					return fmt.Errorf("string contains an unpaired high surrogate")
+				}
+				i += 6
+			} else if code >= 0xDC00 && code <= 0xDFFF {
+				return fmt.Errorf("string contains an unpaired low surrogate")
+			}
+		default:
+			return fmt.Errorf("string contains an invalid escape")
+		}
+	}
+	return nil
+}
+
+func parseHex4(raw []byte, start int) (rune, error) {
+	if start < 0 || start+4 > len(raw) {
+		return 0, fmt.Errorf("truncated Unicode escape")
+	}
+	value, err := strconv.ParseUint(string(raw[start:start+4]), 16, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid Unicode escape")
+	}
+	return rune(value), nil
+}
+
 // BatchRequest is an ordered list of commands executed as one request.
 type BatchRequest struct {
 	Commands []Command `json:"commands"`
@@ -136,11 +328,16 @@ type BatchRequest struct {
 
 // Validate checks that the batch is non-empty and every command is supported.
 func (b BatchRequest) Validate() error {
+	return b.ValidateWithLimits(Limits{})
+}
+
+// ValidateWithLimits validates every command with deployment limits.
+func (b BatchRequest) ValidateWithLimits(limits Limits) error {
 	if len(b.Commands) == 0 {
 		return ErrEmptyBatch
 	}
 	for i := range b.Commands {
-		if err := b.Commands[i].Validate(); err != nil {
+		if err := b.Commands[i].ValidateWithLimits(limits); err != nil {
 			return fmt.Errorf("command %d: %w", i, err)
 		}
 	}
@@ -232,16 +429,18 @@ type Result struct {
 type ErrorCode string
 
 const (
-	ErrorInvalidRequest   ErrorCode = "invalid_request"
-	ErrorInvalidAction    ErrorCode = "invalid_action"
-	ErrorUnauthorized     ErrorCode = "unauthorized"
-	ErrorForbidden        ErrorCode = "forbidden"
-	ErrorNotFound         ErrorCode = "not_found"
-	ErrorMethodNotAllowed ErrorCode = "method_not_allowed"
-	ErrorRequestTooLarge  ErrorCode = "request_too_large"
-	ErrorRateLimited      ErrorCode = "rate_limited"
-	ErrorInternal         ErrorCode = "internal_error"
-	ErrorUnavailable      ErrorCode = "unavailable"
+	ErrorInvalidRequest       ErrorCode = "invalid_request"
+	ErrorInvalidAction        ErrorCode = "invalid_action"
+	ErrorUnauthorized         ErrorCode = "unauthorized"
+	ErrorForbidden            ErrorCode = "forbidden"
+	ErrorNotFound             ErrorCode = "not_found"
+	ErrorMethodNotAllowed     ErrorCode = "method_not_allowed"
+	ErrorUnsupportedMediaType ErrorCode = "unsupported_media_type"
+	ErrorRequestTooLarge      ErrorCode = "request_too_large"
+	ErrorRateLimited          ErrorCode = "rate_limited"
+	ErrorExecutionTimeout     ErrorCode = "execution_timeout"
+	ErrorInternal             ErrorCode = "internal_error"
+	ErrorUnavailable          ErrorCode = "unavailable"
 )
 
 // ErrorDetail describes one error response.

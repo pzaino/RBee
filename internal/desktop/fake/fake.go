@@ -58,6 +58,8 @@ type Backend struct {
 	position   desktop.Point
 	failures   map[OperationName]error
 	blocks     map[OperationName]*Block
+	active     int
+	maxActive  int
 }
 
 // New returns an empty fake backend.
@@ -98,14 +100,39 @@ func (b *Backend) FailNext(op OperationName, err error) {
 // context cancellation. Only one block is retained per operation; registering
 // another replaces the previous one.
 func (b *Backend) BlockNext(op OperationName) *Block {
+	return b.blockNext(op, false)
+}
+
+// BlockNextNonCooperative blocks the next call to op until Release, ignoring
+// context cancellation. It exists to test fault fencing for stuck native calls.
+func (b *Backend) BlockNextNonCooperative(op OperationName) *Block {
+	return b.blockNext(op, true)
+}
+
+func (b *Backend) blockNext(op OperationName, nonCooperative bool) *Block {
 	block := &Block{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
+		started:        make(chan struct{}),
+		release:        make(chan struct{}),
+		nonCooperative: nonCooperative,
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.blocks[op] = block
 	return block
+}
+
+// MaxActive reports the peak number of concurrently active backend calls.
+func (b *Backend) MaxActive() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.maxActive
+}
+
+// Active reports the current number of active backend calls.
+func (b *Backend) Active() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.active
 }
 
 // Operations returns a copy of the recorded operations in call order.
@@ -117,9 +144,10 @@ func (b *Backend) Operations() []Operation {
 
 // Block controls one blocked operation.
 type Block struct {
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
+	started        chan struct{}
+	release        chan struct{}
+	once           sync.Once
+	nonCooperative bool
 }
 
 // Started is closed when the blocked operation begins.
@@ -141,6 +169,10 @@ func (b *Backend) begin(ctx context.Context, op Operation) error {
 
 	b.mu.Lock()
 	b.operations = append(b.operations, op)
+	b.active++
+	if b.active > b.maxActive {
+		b.maxActive = b.active
+	}
 	block := b.blocks[op.Name]
 	if block != nil {
 		delete(b.blocks, op.Name)
@@ -150,13 +182,22 @@ func (b *Backend) begin(ctx context.Context, op Operation) error {
 		delete(b.failures, op.Name)
 	}
 	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.active--
+		b.mu.Unlock()
+	}()
 
 	if block != nil {
 		close(block.started)
-		select {
-		case <-block.release:
-		case <-ctx.Done():
-			return ctx.Err()
+		if block.nonCooperative {
+			<-block.release
+		} else {
+			select {
+			case <-block.release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	}
 
@@ -189,9 +230,15 @@ func (b *Backend) Position(ctx context.Context) (desktop.Point, error) {
 	return b.position, nil
 }
 
-// Move records a Move call.
+// Move records a successful Move and updates the simulated pointer position.
 func (b *Backend) Move(ctx context.Context, target desktop.Point) error {
-	return b.begin(ctx, Operation{Name: OpMove, Point: target})
+	if err := b.begin(ctx, Operation{Name: OpMove, Point: target}); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.position = target
+	b.mu.Unlock()
+	return nil
 }
 
 // Click records a Click call.

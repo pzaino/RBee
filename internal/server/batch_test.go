@@ -75,7 +75,7 @@ func TestBatchExecutesCommandsInOrder(t *testing.T) {
 		{Name: desktopfake.OpMove, Point: desktop.Point{X: 1, Y: 2}},
 		{Name: desktopfake.OpType, Text: "hi"},
 	}
-	if ops := backend.Operations(); !slices.Equal(ops, wantOps) {
+	if ops := inputOperations(backend); !slices.Equal(ops, wantOps) {
 		t.Fatalf("backend operations = %#v, want %#v", ops, wantOps)
 	}
 }
@@ -87,7 +87,7 @@ func TestBatchRejectsWhenAnyScopeIsMissing(t *testing.T) {
 
 	rr := serveBatch(t, s, `{"commands":[{"action":"moveMouse","x":1,"y":2},{"action":"type","value":"hi"}]}`)
 	assertErrorResponse(t, rr, http.StatusForbidden, api.ErrorForbidden)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called before whole-batch authorization: %v", ops)
 	}
 }
@@ -98,7 +98,7 @@ func TestBatchRejectsUnknownActionBeforeExecution(t *testing.T) {
 
 	rr := serveBatch(t, s, `{"commands":[{"action":"click"},{"action":"scroll"}]}`)
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidAction)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an invalid batch: %v", ops)
 	}
 }
@@ -109,7 +109,7 @@ func TestBatchRejectsEmptyBatch(t *testing.T) {
 
 	rr := serveBatch(t, s, `{"commands":[]}`)
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an empty batch: %v", ops)
 	}
 }
@@ -122,7 +122,7 @@ func TestBatchRejectsTooManyCommands(t *testing.T) {
 
 	rr := serveBatch(t, s, `{"commands":[{"action":"click"},{"action":"click"},{"action":"click"}]}`)
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an oversized batch: %v", ops)
 	}
 }
@@ -150,7 +150,7 @@ func TestBatchStopsAfterExecutionFailure(t *testing.T) {
 	if result.Results[1].Status != api.StatusSkipped || result.Results[2].Status != api.StatusSkipped {
 		t.Fatalf("remaining results = %#v, want skipped", result.Results[1:])
 	}
-	if ops := backend.Operations(); len(ops) != 1 || ops[0].Name != desktopfake.OpMove {
+	if ops := inputOperations(backend); len(ops) != 1 || ops[0].Name != desktopfake.OpMove {
 		t.Fatalf("backend operations = %#v, want only the failed move", ops)
 	}
 }
@@ -161,7 +161,7 @@ func TestBatchRequiresAuthentication(t *testing.T) {
 
 	rr := serveBatch(t, s, `{"commands":[{"action":"click"}]}`)
 	assertErrorResponse(t, rr, http.StatusUnauthorized, api.ErrorUnauthorized)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called without authentication: %v", ops)
 	}
 }
@@ -174,7 +174,7 @@ func TestBatchRejectsOversizedBody(t *testing.T) {
 
 	rr := serveBatch(t, s, `{"commands":[{"action":"click"}]}`)
 	assertErrorResponse(t, rr, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an oversized body: %v", ops)
 	}
 }
@@ -187,12 +187,13 @@ func TestBatchRejectsStreamedOversizedBody(t *testing.T) {
 
 	body := `{"commands":[{"action":"click"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb/batch", hiddenLengthReader{strings.NewReader(body)})
+	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = -1
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 
 	assertErrorResponse(t, rr, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for an oversized stream: %v", ops)
 	}
 }
@@ -202,11 +203,12 @@ func TestBatchRequiresAuthenticatedPrincipalInContext(t *testing.T) {
 	s := newTestServer(t, backend, permissiveAdmission())
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/rb/batch", strings.NewReader(`{"commands":[{"action":"click"}]}`))
+	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	s.batchHandler(rr, req)
 
 	assertErrorResponse(t, rr, http.StatusUnauthorized, api.ErrorUnauthorized)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called without a principal: %v", ops)
 	}
 }
@@ -217,7 +219,7 @@ func TestBatchRejectsDuplicateCommandFields(t *testing.T) {
 
 	rr := serveBatch(t, s, `{"commands":[{"action":"type","value":"first","value":"second"}]}`)
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
-	if ops := backend.Operations(); len(ops) != 0 {
+	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for duplicate fields: %v", ops)
 	}
 }
