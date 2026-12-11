@@ -1,0 +1,231 @@
+# RBee architecture
+
+This document describes the structure and invariants of the current RBee
+implementation. It is intended for maintainers, reviewers and operators who need
+to understand why the service behaves the way it does. The API contract lives in
+[api.md](api.md); operational procedures live in [operations.md](operations.md).
+
+## Scope
+
+RBee manages input for one Linux X11 desktop. It exposes an authenticated HTTP
+surface for pointer, keyboard and text commands, exclusive desktop leases, live
+geometry and request outcomes.
+
+Non-goals in this revision:
+
+- Wayland input.
+- Screen capture or OCR.
+- Multiple X screens or multi-monitor coordinate translation.
+- Held keys or mouse buttons.
+- Scroll actions.
+- Unicode text expansion.
+- Remote management over an untrusted network.
+- Distributed leases or cross-replica deduplication.
+
+## Process context
+
+```text
+                    trusted management channel
+                              |
+                       +------+------+
+                       | RBee process|
+                       +------+------+
+                              |
+                 +------------+-------------+
+                 | HTTP server and admission|
+                 +------------+-------------+
+                              |
+                    immutable validated jobs
+                              |
+                 +------------+-------------+
+                 | serial executor / worker  |
+                 | queue, leases, outcomes   |
+                 +------------+-------------+
+                              |
+                     one X11 display
+                              |
+                 +------------+-------------+
+                 | XTEST -> focused X client |
+                 +---------------------------+
+```
+
+The HTTP server never calls native input directly. All native calls, including
+the startup probe, live-geometry reads, command steps and cleanup, pass through
+the executor's serial worker.
+
+## Components
+
+| Component | Responsibility |
+|---|---|
+| `cmd/rbee` | Process composition, configuration, credentials, TLS, signals and lifecycle |
+| `internal/server` | HTTP routes, admission, authentication, authorization, response mapping and audit events |
+| `internal/executor` | Queue, leases, request deduplication, deadlines, fault state and outcome publication |
+| `internal/desktop` | Narrow native backend interface and shared desktop types |
+| `internal/desktop/native` | Linux X11/XTEST adapter |
+| `internal/desktop/fake` | Deterministic backend for tests |
+| `internal/security` | Profiles, credential parsing, token and mTLS authentication |
+| `internal/authz` | Desktop grants and action scopes |
+| `internal/ratelimit` | Pre-auth, per-principal and global work admission |
+| `internal/config` | Strict typed configuration and validation |
+| `internal/strictjson` | Duplicate-key-safe JSON for configuration and credentials |
+| `pkg/api` | Wire types, strict command decoding and request fingerprints |
+| `pkg/client` | v1/v2 HTTP client, lease lifecycle, TLS/mTLS and outcome queries |
+
+## Request pipeline
+
+For a management route, the HTTP server applies:
+
+1. Pre-authentication admission keyed by the TCP peer address.
+2. Authentication from the configured profile.
+3. Concurrency admission.
+4. Route-specific method and media-type checks.
+5. Strict request decoding and local validation.
+6. Desktop grant and action-scope authorization.
+7. Lease-header and request-ID validation.
+8. Work-weighted principal/global admission.
+9. Executor submission and response mapping.
+
+Health probes bypass authentication, rate admission and command concurrency.
+They never call the native desktop.
+
+The order is deliberate: malformed, unauthenticated, unauthorized or rejected
+work does not consume an authenticated rate budget, and no native call occurs
+before every admission stage succeeds.
+
+## Serial executor
+
+The executor owns:
+
+- one FIFO waiting queue;
+- at most one active native job;
+- the absolute whole-job deadline;
+- the startup-probe state and cached geometry;
+- the active lease and retained release records;
+- the bounded request-outcome registry;
+- the fault state.
+
+`QueueCapacity` bounds waiting jobs, excluding the active job. A batch consumes
+one queue slot but one absolute budget for all of its steps. Steps within an
+accepted batch run contiguously; another request cannot interleave between them.
+
+Before each command step the worker checks cancellation, the absolute deadline
+and the lease generation. A job admitted under a lease cannot continue after
+that lease has been released, expired or replaced. A completed outcome is
+published before the caller result is delivered.
+
+The worker cannot be pre-empted by Go during a CGO/X11 call. If a native call
+remains active past the deadline, the executor faults and refuses replacement
+work; cleanup cannot be confirmed until the call returns.
+
+## Leases
+
+One desktop has at most one lease. A lease contains:
+
+- a random 256-bit identifier;
+- the desktop and process instance identifiers;
+- the owning principal;
+- a monotonic generation;
+- a state and absolute expiry.
+
+States are `leased`, `releasing`, `released` and `failed`. A small bounded map
+retains recent released/failed records for status queries.
+
+Acquisition is refused unless the executor is ready and no lease or release is
+in progress. Release marks the lease `releasing`, drains queued work, cancels
+the active job and waits for native quiescence. The lease is cleared only after
+cleanup succeeds, so a new owner cannot inherit native state. Release failure or
+unconfirmed quiescence faults the executor and retains a `failed` record.
+
+Expiry follows the same path. Leases are process-local and do not survive a
+restart; the instance ID and generation begin anew.
+
+## Idempotency and outcomes
+
+`X-RBee-Request-ID` is optional. When supplied, the executor keys a request
+record by authenticated principal and identifier. A SHA-256 fingerprint over
+the request kind and exact ordered commands prevents the identifier from
+replaying a different request.
+
+Behaviour:
+
+- a terminal duplicate returns the recorded outcome without native input;
+- an in-flight duplicate waits for the original result;
+- a conflicting fingerprint returns `409 request_id_conflict`;
+- accepted idempotent jobs are detached from client cancellation but keep the
+  absolute command deadline;
+- terminal outcomes are retained for a configured duration and bounded count;
+- expired or evicted identifiers may execute again.
+
+The registry is process-local and is consulted before lease validity, so a
+completed outcome can be replayed after release or a fault. `GET
+/v2/requests/{request_id}` exposes the same record to its owning principal.
+
+## Rate and work admission
+
+The pre-authentication stage keys by TCP source. After syntax, authorization,
+lease and request-ID checks, the authenticated stages charge work units:
+
+- one command = one unit;
+- one batch = its command count;
+- one lease/capability/geometry/outcome request = one unit.
+
+Principal and global reservations are made together. If global admission fails,
+the principal reservation is cancelled. Keyed limiter state is bounded; idle
+entries are reclaimed at capacity.
+
+## Readiness, faults and shutdown
+
+State transitions:
+
+```text
+starting --probe success--> ready --shutdown--> draining
+    |                         |
+    +----probe failure--------+----fault-----> faulted
+```
+
+`/healthz` reports process liveness. `/readyz` reflects the executor state.
+Startup fails closed unless the X11 probe succeeds. A display-unavailable
+result, an uncertain native result, or an ambiguous stuck native call faults the
+executor and rejects new work. There is no automatic unfencing.
+
+On `SIGINT` or `SIGTERM`, readiness is cleared, admission stops, queued jobs are
+cancelled, HTTP handlers drain, and the executor waits for native quiescence.
+Only then does cleanup run under its own deadline. Unconfirmed quiescence exits
+non-zero and requires supervisor recovery or display reset.
+
+## State and persistence
+
+RBee keeps all state in memory:
+
+- leases and lease generations;
+- request fingerprints and outcomes;
+- rate-limit buckets;
+- cached geometry;
+- fault state.
+
+There is no database, message broker or external queue. A restart clears all of
+it. Credentials and TLS material are read from files at startup; rotation is
+restart-based.
+
+## Trust boundaries
+
+| Boundary | Control |
+|---|---|
+| Management client to HTTP | Authentication profile, desktop/action authorization, lease ownership, request IDs, rate/work admission |
+| Browser page to management port | Loopback-only listener, no CORS enablement, credentials never placed in page context |
+| RBee to X11 | One isolated display per service, XTEST input, supervisor fencing |
+| VDI supervisor to RBee | Readiness, fault state, exit status, graceful shutdown |
+| Credential files | Restricted permissions, strict parsing, token digests rather than tokens |
+| Logs | Fixed-field audit events; no payloads, credentials or raw backend errors |
+
+X11 has no per-client input isolation. Any process on the same display can
+inject input or observe geometry. The desktop isolation boundary is therefore
+the display/VDI boundary, not RBee itself.
+
+## Extension points
+
+New native operations must be added to the `desktop.Backend` interface and the
+serial executor path. New HTTP actions must go through the shared API decoder,
+authorization scope map, work admission and executor submission. New persistent
+state would require an explicit design for generation fencing and recovery;
+the current architecture deliberately has none.

@@ -1,0 +1,140 @@
+# RBee release notes
+
+## Current release — December 2026
+
+This release completes the local hardening refactor. RBee is a loopback-only
+service for one isolated Linux X11 desktop. It is intended for supervised VDI
+use, not for direct exposure to an untrusted network.
+
+The exact source revision, commands and evidence are recorded in
+[release-validation.md](release-validation.md). There is no release tag or
+published artifact associated with this workspace.
+
+## Highlights
+
+### API v2
+
+- `POST /v2/commands` and `POST /v2/commands/batch` are the primary command
+  routes.
+- `GET /v2/geometry` returns live display bounds and generation.
+- `POST /v2/sessions` and the session routes provide exclusive leases.
+- `GET /v2/capabilities` advertises enabled API versions and features.
+- `GET /v2/requests/{request_id}` returns authoritative request outcomes.
+
+### Leases and idempotency
+
+- Every command and batch requires an exclusive desktop lease.
+- Leases have renewal, expiry, generation fencing, cleanup-before-handover and
+  retained release status.
+- Request IDs provide at-most-once execution within a bounded retention window.
+- In-flight retries coalesce; conflicting reuse is rejected.
+- Accepted idempotent requests survive client disconnects and publish
+  authoritative outcomes.
+
+### Desktop correctness
+
+- One serial executor owns every native call, including probe and geometry.
+- Absolute whole-job deadlines and bounded cancellation grace.
+- Startup display/XTEST probe gates readiness.
+- V2 targeted clicks move and click as one logical command.
+- V1 click coordinates remain ignored for compatibility.
+- Exact printable-ASCII typing and a conservative key allow-list.
+- Fault fencing for unavailable, uncertain or stuck native calls.
+
+### Security
+
+- Bearer-token, TLS bearer-token and mTLS profiles.
+- Explicit desktop grants and action scopes.
+- Three-stage admission with work-weighted per-principal/global budgets.
+- Strict configuration and credential JSON, including duplicate-key rejection
+  and depth limits.
+- Bounded structured audit events with fixed fields and no payload logging.
+- Loopback-only startup policy in this revision.
+
+### Client
+
+- `pkg/client` supports v2 lease acquisition, renewal, release, status, command,
+  batch, geometry, capabilities and outcomes.
+- `WithLease` returns a bound copy without mutating shared clients.
+- TLS and mTLS transports are supported.
+- The default timeout is 20 seconds.
+
+## Breaking changes
+
+- API v1 is disabled by default. Set `api.enable_v1=true` to register
+  `/v1/rb` and `/v1/rb/batch`.
+- Commands and batches require an authenticated principal and a lease header.
+- The legacy anonymous startup is no longer sufficient. A credentials file and
+  desktop grant are required.
+- Configuration and credentials now reject duplicate JSON keys and nesting
+  deeper than 64 levels.
+- The default per-client burst increased from 10 to 32 so a full default batch
+  can be admitted. Work is charged by command count, not one unit per batch.
+- Rate admission happens after syntax, authorization, lease and request-ID
+  checks; malformed or denied requests no longer consume authenticated budget.
+- V2 targeted clicks use coordinates; v1 continues to ignore them.
+- Leases and request outcomes do not survive restart.
+
+Existing deployments must read [migration.md](migration.md) before upgrading.
+
+## Compatibility
+
+| Consumer | Status |
+|---|---|
+| Current `pkg/client` v2 API | Supported |
+| Current `pkg/client` v1 helpers | Supported only with `api.enable_v1=true` |
+| Legacy v1 clients with bearer token and lease added | Supported with v1 enabled |
+| Unmodified legacy clients | Not supported: unauthenticated and lease-less |
+| Unmodified CROWler client | Receives 401/404/409 and falls back to Selenium; downstream migration required |
+| Wayland | Not supported |
+| Multiple X screens/monitors | Not supported |
+| Non-ASCII type text | Not supported |
+| Held inputs/scroll | Not implemented |
+
+## Known limitations
+
+- Remote listeners are refused. mTLS is loopback-only in this revision.
+- X11 has no per-client input isolation; the display/VDI is the isolation
+  boundary.
+- Leases, request outcomes and rate state are process-local.
+- There is no distributed lease authority or cross-replica deduplication.
+- Rate-limit state resets on restart; replicas do not share a global budget.
+- An execution timeout after native input begins does not prove no side effect
+  occurred. Do not automatically retry ambiguous commands.
+- Automatic unfencing after a fault is not provided. Reset the display/VDI and
+  start a new process.
+- Audit records go to the process logger only; there is no tamper-evident or
+  remote audit sink.
+- Client renewal is explicit; callers must renew before expiry or handle
+  `409 lease_expired`.
+- The outcome registry is globally bounded rather than per-principal.
+- `govulncheck`, `staticcheck` and `shellcheck` were unavailable in the final
+  validation environment.
+- GitHub CI, arm64 CGO-native input and a real VDI native fixture were not
+  executed in the final validation environment.
+
+## Upgrade checklist
+
+1. Read [migration.md](migration.md).
+2. Create a restricted credentials file and, if needed, TLS/mTLS material.
+3. Add `desktop.id`, the security profile and lease/rate settings to
+   configuration.
+4. Decide whether legacy v1 routes must remain enabled.
+5. Ensure the client acquires a lease, sends the lease header and optionally
+   sends request IDs.
+6. Keep the management port on loopback.
+7. Start the service under a supervisor that observes readiness and exit status.
+8. Verify `/readyz`, lease acquisition, geometry and a non-destructive command
+   before resuming automation.
+9. On any fault or non-quiescent shutdown, reset the display/VDI before reuse.
+
+## Documentation
+
+- [API](api.md)
+- [Configuration](configuration.md)
+- [Security](security.md)
+- [Desktop](desktop.md)
+- [Architecture](architecture.md)
+- [Operations](operations.md)
+- [Migration](migration.md)
+- [Release validation](release-validation.md)

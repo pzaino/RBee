@@ -1,5 +1,131 @@
 # RBee
-A simple system control tool
 
-The management command API is documented in [docs/api.md](docs/api.md), and
-native desktop support is described in [docs/desktop.md](docs/desktop.md).
+RBee is a loopback management service for one Linux X11 desktop. It provides an
+authenticated command API for pointer, keyboard and text input, with exclusive
+desktop leases, bounded idempotent request execution, live geometry and
+structured operational logging.
+
+RBee is designed for isolated VDI desktops. It is not a remote-access gateway,
+does not provide screen reading, and is not yet a production security boundary.
+Wayland, multi-monitor coordinate spaces, multiple X screens and non-ASCII text
+input are not supported.
+
+## Current capabilities
+
+- Linux X11 input through XTEST and CGO.
+- API v2 command, batch, lease, geometry, capability and outcome routes.
+- Optional v1 compatibility routes for legacy clients.
+- Exclusive desktop leases with renewal, expiry, cleanup-before-handover and
+  generation fencing.
+- Bounded request-ID deduplication with authoritative outcome retention.
+- Target clicks that move and click as one logical command.
+- Bearer-token, TLS bearer-token and mTLS security profiles.
+- Three-stage admission with per-principal and global work budgets.
+- Strict configuration and credential parsing, including duplicate-key rejection.
+- Structured audit events for security and execution decisions.
+
+## Build
+
+Requirements:
+
+- Go 1.26.11.
+- CGO enabled.
+- X11 and XTest development libraries (`libx11-dev`, `libxtst-dev`,
+  `libxext-dev` on Debian-like systems).
+- A Linux X11 display for runtime.
+
+```sh
+GOTOOLCHAIN=go1.26.11 ./autobuild.sh rb
+```
+
+The binary is written to `./bin/rbee`.
+
+## Run
+
+Create a restricted credentials file and a configuration file:
+
+```json
+{
+  "version": 1,
+  "principals": [
+    {
+      "id": "engine-1",
+      "token_sha256": "<sha256 of a token of at least 32 bytes>",
+      "desktops": ["vdi-1"],
+      "scopes": ["desktop.read", "lease.manage", "input.mouse", "input.keyboard"]
+    }
+  ]
+}
+```
+
+```json
+{
+  "server": {"host": "127.0.0.1", "port": 3000},
+  "security": {
+    "mode": "local_token",
+    "credentials_file": "/etc/rbee/credentials.json"
+  },
+  "desktop": {"id": "vdi-1"}
+}
+```
+
+```sh
+chmod 600 /etc/rbee/credentials.json
+DISPLAY=:0 GOTOOLCHAIN=go1.26.11 ./bin/rbee -config /etc/rbee/config.json
+```
+
+The command route is API v2 by default. Acquire a lease, bind a client to it and
+submit work:
+
+```go
+base, err := client.New(client.Config{
+    BaseURL:     "http://127.0.0.1:3000",
+    BearerToken: token,
+})
+lease, err := base.AcquireLease(ctx)
+leased, err := base.WithLease(lease.LeaseID)
+result, err := leased.ExecuteV2(ctx, api.Command{Action: api.ActionClick})
+_, err = leased.ReleaseLease(ctx, lease.LeaseID)
+```
+
+Raw HTTP examples and the complete error contract are in
+[docs/api.md](docs/api.md).
+
+## Documentation
+
+- [API contract](docs/api.md)
+- [Configuration](docs/configuration.md)
+- [Security profiles and limitations](docs/security.md)
+- [Native desktop behaviour](docs/desktop.md)
+- [Architecture](docs/architecture.md)
+- [Operations and deployment](docs/operations.md)
+- [Migration from legacy RBee and v1](docs/migration.md)
+- [Release notes](docs/release-notes.md)
+- [Release validation](docs/release-validation.md)
+- [Pre-refactor baseline](docs/baseline.md) — historical evidence
+
+## Development
+
+```sh
+GOTOOLCHAIN=go1.26.11 go test ./...
+GOTOOLCHAIN=go1.26.11 go test -race ./...
+GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 go test ./...
+GOTOOLCHAIN=go1.26.11 go vet ./...
+```
+
+Native X11 tests are opt-in and require an isolated display:
+
+```sh
+Xvfb :99 -screen 0 800x600x24 &
+DISPLAY=:99 RBEE_NATIVE_X11_TEST=1 \
+  GOTOOLCHAIN=go1.26.11 go test -tags nativex11 -run TestNativeX11Fixture -v \
+  ./internal/desktop/native
+```
+
+## Security status
+
+RBee refuses remote listeners in this revision. It is intended to run on
+loopback behind a trusted VDI supervisor. Leases, credentials and outcomes are
+process-local; a restart clears them. Do not expose the management port to an
+untrusted network. See [docs/security.md](docs/security.md) for the threat model,
+credential rules, audit policy and known limitations.

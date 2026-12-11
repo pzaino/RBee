@@ -1,0 +1,258 @@
+# RBee operations and deployment
+
+RBee is a loopback management service for one isolated X11 desktop. This guide
+covers build, configuration, credentials, startup, shutdown, fault recovery and
+deployment constraints. The API contract is in [api.md](api.md), configuration
+fields in [configuration.md](configuration.md), and security rules in
+[security.md](security.md).
+
+## Build and install
+
+Requirements:
+
+- Go 1.26.11.
+- CGO and a C toolchain.
+- X11/XTest development libraries.
+- At runtime, an X11 display and the X11/XTest shared libraries.
+
+```sh
+GOTOOLCHAIN=go1.26.11 ./autobuild.sh rb
+install -m 0755 bin/rbee /opt/rbee/bin/rbee
+```
+
+The binary is dynamically linked against X11 and XTest. Verify the runtime image
+contains the matching libraries:
+
+```sh
+ldd /opt/rbee/bin/rbee
+```
+
+For reproducible image builds, install exactly Go 1.26.11, set
+`GOTOOLCHAIN=local` and verify the toolchain:
+
+```sh
+export GOTOOLCHAIN=local
+go env GOVERSION   # must be go1.26.11
+```
+
+The official release archive checksums at the time of this release are:
+
+```text
+go1.26.11.linux-amd64.tar.gz
+9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+
+go1.26.11.linux-arm64.tar.gz
+6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+```
+
+Download the archive for the target architecture and compare it with
+`sha256sum -c` before extraction. Copy the complete RBee source tree required by
+the build, including `internal/`, `pkg/`, `configs/`, `go.mod`, `go.sum` and
+`autobuild.sh`. Build with `./autobuild.sh rb`; the executable is `bin/rbee`.
+
+## Directory layout
+
+A conservative layout separates code, configuration and secrets:
+
+```text
+/opt/rbee/bin/rbee
+/etc/rbee/config.json
+/etc/rbee/credentials.json     mode 0600
+/etc/rbee/tls/server.crt
+/etc/rbee/tls/server.key       mode 0600
+/etc/rbee/tls/ca.crt
+```
+
+Use a dedicated service identity where possible. Do not place tokens, private
+keys or client certificates in image layers, command-line flags or environment
+variables.
+
+## Configuration
+
+Start from [../configs/rbee.example.json](../configs/rbee.example.json). A
+minimal loopback configuration is:
+
+```json
+{
+  "server": {"host": "127.0.0.1", "port": 3000},
+  "security": {
+    "mode": "local_token",
+    "credentials_file": "/etc/rbee/credentials.json"
+  },
+  "desktop": {"id": "vdi-1"}
+}
+```
+
+Defaults fill the remaining fields. Validation is strict: unknown fields,
+duplicate keys, malformed durations, inconsistent limits and non-loopback binds
+fail startup.
+
+Remote listeners are refused in this revision. `security.mode` may be
+`local_token`, `tls_token` or `mtls`; the latter two still require a loopback
+listener until remote enablement is explicitly designed and reviewed.
+
+## Credentials
+
+Generate a token and its digest without writing the token into configuration:
+
+```sh
+token="$(openssl rand -base64 48 | tr -d '\n')"
+printf '%s' "$token" | sha256sum | cut -d' ' -f1
+```
+
+The credentials file is strict JSON with `version: 1`, one or more principals,
+unique IDs and digests, unique non-empty desktop/scope lists and no unknown or
+duplicate keys. It must be a regular file, non-empty, no larger than 1 MiB and
+restricted from group and other users:
+
+```sh
+chmod 600 /etc/rbee/credentials.json
+```
+
+Deliver the raw token to the client over a trusted channel. The client sends it
+as `Authorization: Bearer <token>`.
+
+For mTLS, add a `certificates` section containing the SHA-256 fingerprints of
+trusted leaf certificates. Common Name and SAN are not identities.
+
+## Display and user environment
+
+RBee must run with:
+
+- `DISPLAY` pointing at the isolated X server;
+- `XAUTHORITY` pointing at a readable authority file, when the display uses
+  one;
+- read access to the X socket and X authority;
+- no competing input automation on the same display.
+
+The service probes the display before readiness. A nonempty `DISPLAY` alone is
+not sufficient.
+
+## Start and readiness
+
+```sh
+DISPLAY=:99 XAUTHORITY=/run/rbee/Xauthority \
+  /opt/rbee/bin/rbee -config /etc/rbee/config.json
+```
+
+The process emits a structured startup event only after configuration,
+credentials, TLS material, the listener and the desktop probe have succeeded.
+Supervisors should wait for `/readyz`:
+
+```sh
+until curl -fsS http://127.0.0.1:3000/readyz >/dev/null; do sleep 0.2; done
+```
+
+`/healthz` reports process liveness. `/readyz` returns 503 while unready or
+faulted. Both accept `GET` and `HEAD`.
+
+## Shutdown
+
+Send `SIGTERM` or `SIGINT`. RBee:
+
+1. clears readiness and stops admission;
+2. cancels queued jobs;
+3. drains HTTP work;
+4. waits for native quiescence;
+5. runs cleanup under `execution.cleanup_timeout`;
+6. exits 0 only if drain and cleanup are confirmed.
+
+A non-zero exit after shutdown means the display may still have unresolved native
+work. Reset the isolated X server or VDI before reuse.
+
+## Fault handling
+
+RBee faults the executor when:
+
+- the startup probe cannot access the display or XTEST;
+- a display-unavailable result is returned;
+- a native result is explicitly uncertain;
+- a native call does not return within the cancellation grace;
+- cleanup or release quiescence cannot be confirmed.
+
+A faulted process remains alive for health checks but `/readyz` returns 503 and
+new commands are rejected. There is no automatic recovery. The supervisor must
+terminate the process, reset the display/VDI, and start a new instance.
+
+An execution timeout after native input has begun does not prove that no input
+occurred. Do not automatically retry ambiguous commands.
+
+## Logging and audit
+
+RBee writes structured logs in JSON or text according to `logging.level` and
+`logging.format`. Security-relevant records include authentication failures,
+rate-limit denials, authorization denials, lease lifecycle events, request
+replays/conflicts, geometry failures and terminal command/batch outcomes.
+
+Logs use fixed fields and error classifications. They never include request
+bodies, typed text, key names, credentials, tokens, raw backend errors or
+unknown action names. Lease identifiers are not logged; desktop and generation
+are recorded instead. Successful high-volume events are debug-level.
+
+There is no metrics endpoint and no separate tamper-evident audit sink in this
+revision. Collect logs through the supervisor or platform logging layer.
+
+## Capacity and rate tuning
+
+Defaults:
+
+- queue capacity 16;
+- command timeout 10 seconds;
+- lease duration 60 seconds;
+- outcome retention 5 minutes / 4096 records;
+- per-client rate 10 per second, burst 32;
+- global rate 100 per second, burst 100;
+- pre-authentication rate 20 per second, burst 20.
+
+A single command costs one work unit and a batch costs its command count.
+`rate_limit.burst` and `rate_limit.global_burst` must be at least the largest
+batch the deployment intends to admit. A batch larger than the available burst
+is rejected with 429 as a whole.
+
+The client's default request timeout is 20 seconds. If command or cleanup
+budgets are increased, increase the client timeout accordingly.
+
+## Rotation and upgrade
+
+Credentials, certificate mappings, trust roots and TLS key pairs are read at
+startup. Rotation and revocation require a restart:
+
+1. update the restricted files;
+2. start the replacement process;
+3. verify readiness;
+4. move traffic to the replacement;
+5. stop the old process.
+
+Back up configuration and credentials only through the platform's secret
+management path. Do not copy them into logs, tickets or image layers.
+
+## Container and VDI guidance
+
+- Run one RBee process per isolated display.
+- Keep the management port private; do not publish it.
+- Mount configuration and secrets read-only from restricted runtime paths.
+- Run the browser and RBee under separate service identities when possible.
+- Do not send management traffic from browser page context.
+- Pin the RBee revision used in the image.
+- Provide a supervisor that observes readiness and exit status.
+- Reset the display or VDI after any faulted or non-quiescent shutdown.
+- Verify the runtime image contains the X11/XTest libraries reported by `ldd`.
+
+The downstream CROWler/VDI changes are summarized in
+[migration.md](migration.md). They have not been applied by this repository.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Startup exits 1 before listening | Invalid configuration, credentials, TLS files or display probe |
+| `/readyz` returns 503 | Executor not ready, faulted or shutting down |
+| `401 unauthorized` | Missing/invalid token, unverified certificate or unmapped certificate |
+| `403 forbidden` | Missing desktop grant or action scope |
+| `409 lease_required` | No lease header, expired/released lease or foreign lease |
+| `409 lease_conflict` | Another lease owns the desktop |
+| `409 request_id_conflict` | Request ID reused for a different request |
+| `429 rate_limited` | Pre-auth, principal, global or work budget exhausted |
+| `503 unavailable` with `Retry-After` | Queue full, concurrency limit, lease registry capacity or service shutdown |
+| `504 execution_timeout` | Whole-job deadline expired |
+| Pointer does not move on v1 click | V1 ignores click coordinates by contract; use v2 |

@@ -1,0 +1,231 @@
+# Migrating to the current RBee API
+
+This guide describes the move from the legacy RBee service and from the earlier
+v1-only refactor to the current v2-primary API. It covers configuration, client
+code, v1 compatibility and the downstream CROWler/VDI integration.
+
+The current API is documented in [api.md](api.md). Configuration is documented in
+[configuration.md](configuration.md).
+
+## Compatibility summary
+
+| Area | Legacy behaviour | Current behaviour |
+|---|---|---|
+| Command route | `POST /v1/rb` always present, no authentication | `POST /v2/commands` primary; v1 only when `api.enable_v1=true` |
+| Lease | None | Required exclusive lease on every command and batch |
+| Request IDs | None | Optional `X-RBee-Request-ID`, bounded deduplication and outcomes |
+| Click coordinates | Ignored | V2 targeted click; v1 still ignores coordinates |
+| Geometry | Cached only, no route | `GET /v2/geometry` live read |
+| Security | Anonymous | Bearer token, TLS token or mTLS profile |
+| Rate admission | One per-request limiter | Pre-auth + per-principal/global work budgets |
+| Configuration | Flags only | Strict typed JSON + environment + explicit CLI overrides |
+| Credentials | None | Restricted credentials file with token digests or certificate mappings |
+| Logging | Ad-hoc | Structured bounded audit events |
+
+## Configuration migration
+
+Legacy flag-only startup:
+
+```sh
+rbee -host localhost -port 3000 -sslmode disable
+```
+
+Current equivalents:
+
+```json
+{
+  "server": {"host": "127.0.0.1", "port": 3000},
+  "security": {
+    "mode": "local_token",
+    "credentials_file": "/etc/rbee/credentials.json"
+  },
+  "desktop": {"id": "vdi-1"}
+}
+```
+
+```sh
+rbee -config /etc/rbee/config.json
+```
+
+Notes:
+
+- `-sslmode enable` maps to `tls_token`; `-sslmode disable` maps to
+  `local_token`. Prefer canonical mode names in configuration.
+- Malformed ports, rates, durations and unknown modes are startup errors.
+- `-ratelimit RATE,BURST` overrides only the per-principal budget.
+- `desktop.id` is mandatory and must appear in each principal's desktop grants.
+- Credentials and TLS material are file references, never inline secrets.
+- `api.enable_v1` defaults to `false`. Set it to `true` only for a legacy
+  consumer that has not moved to v2.
+- `rate_limit.burst` now defaults to 32 so a full default batch can be admitted.
+  Set it at least as large as any batch the deployment will submit.
+- Duplicate JSON keys, excessive nesting, unknown fields and trailing documents
+  are rejected in configuration and credentials.
+
+## Credential migration
+
+Create a restricted credentials file:
+
+```json
+{
+  "version": 1,
+  "principals": [
+    {
+      "id": "engine-1",
+      "token_sha256": "<sha256 digest>",
+      "desktops": ["vdi-1"],
+      "scopes": ["desktop.read", "lease.manage", "input.mouse", "input.keyboard"]
+    }
+  ]
+}
+```
+
+```sh
+chmod 600 /etc/rbee/credentials.json
+```
+
+Tokens must be at least 32 bytes. Only the digest is stored. For mTLS, add a
+`certificates` section with verified leaf fingerprints; CN and SAN are not used
+as identities.
+
+## API migration
+
+### 1. Enable authentication and a desktop grant
+
+Every command now requires an authenticated principal with:
+
+- the configured `desktop.id` in its desktop grants;
+- `input.mouse` for pointer actions;
+- `input.keyboard` for text/key actions;
+- `lease.manage` for sessions;
+- `desktop.read` for geometry, capabilities and outcomes.
+
+### 2. Acquire and bind a lease
+
+V2 command and batch requests require `X-RBee-Lease-ID`:
+
+```http
+POST /v2/sessions
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{}
+```
+
+Use the returned `lease_id` on every command. Release it explicitly when done;
+otherwise it expires after `execution.lease_duration`. Renew before expiry if
+the session is longer than the lease.
+
+Only one principal can own the desktop at a time. A second acquisition receives
+`409 lease_conflict`.
+
+### 3. Move commands to v2
+
+```http
+POST /v2/commands
+Authorization: Bearer <token>
+X-RBee-Lease-ID: <lease_id>
+X-RBee-Request-ID: <optional idempotency key>
+Content-Type: application/json
+
+{"action":"click","x":640,"y":480}
+```
+
+`moveMouse`, `click`, `right_click`, `type` and `keyTap` keep their names. V2
+targeted `click` and `right_click` move before clicking; v1 ignores supplied
+click coordinates. A partial target receives 400.
+
+Batches move to `POST /v2/commands/batch`. They are authorized as a whole,
+execute sequentially and stop on the first execution failure. A batch costs its
+command count against rate admission.
+
+### 4. Add request IDs for replay safety
+
+`X-RBee-Request-ID` is optional but recommended. Reusing the same identifier
+with the same principal and exact request returns the recorded outcome instead
+of executing again. Reuse with a different request returns
+`409 request_id_conflict`.
+
+Retention is bounded. A retry after retention expiry, capacity eviction or
+restart can execute again. Do not reuse an identifier for a different logical
+operation.
+
+### 5. Use geometry
+
+`GET /v2/geometry` returns live display bounds and generation. It requires
+`desktop.read`, not a lease. Use it before computing targeted coordinates.
+
+### 6. Handle outcomes
+
+`GET /v2/requests/{request_id}` returns `202 in_progress` while queued or
+executing, then the terminal status/effect/completed prefix. It is scoped to the
+owning principal.
+
+## Go client migration
+
+Current client:
+
+```go
+base, err := client.New(client.Config{
+    BaseURL:     "http://127.0.0.1:3000",
+    BearerToken: token,
+})
+lease, err := base.AcquireLease(ctx)
+leased, err := base.WithLease(lease.LeaseID)
+result, err := leased.ExecuteV2(ctx, api.Command{Action: api.ActionClick})
+_, err = leased.ReleaseLease(ctx, lease.LeaseID)
+```
+
+The previous `Execute` and `ExecuteBatch` methods remain v1 helpers and require
+`api.enable_v1=true`. They do not acquire leases automatically.
+
+## Legacy consumer migration
+
+A legacy consumer that only knows v1 must, at minimum:
+
+1. enable `api.enable_v1=true`;
+2. authenticate with a configured profile;
+3. acquire a lease through `/v2/sessions`;
+4. send `X-RBee-Lease-ID` on every v1 command and batch;
+5. handle `409 lease_*` responses and renew before expiry;
+6. keep the management port private.
+
+The unmodified CROWler client does none of these and receives
+`409 lease_required` or `404 not_found` depending on v1 configuration. It falls
+back to Selenium in its current code, but that is not a supported long-term
+integration.
+
+## CROWler/VDI migration
+
+The downstream checklist is:
+
+- pin the RBee revision instead of cloning an unpinned branch;
+- build with Go 1.26.11 and verified archives;
+- copy the full source tree including `internal/`, `pkg/` and configuration
+  examples;
+- install `bin/rbee` and invoke it with an explicit config, `DISPLAY` and
+  `XAUTHORITY`;
+- provide restricted credentials and, for TLS, certificates;
+- acquire leases and send request IDs from the Engine, not browser page context;
+- remove browser-originated XHR to the management port;
+- keep the management port private;
+- reset the display/VDI after a faulted or non-quiescent shutdown;
+- run CROWler integration tests against the pinned RBee before claiming
+  compatibility.
+
+CROWler was not modified by this repository. Its current fallback paths remain in
+place.
+
+## Rollback
+
+To return to the previous RBee revision:
+
+1. stop the service and let it exit cleanly;
+2. restore the previous binary and configuration;
+3. restart the supervisor and wait for `/readyz`;
+4. verify lease acquisition and a non-input readiness check before resuming
+   automation.
+
+Leases and outcomes are process-local, so a rollback also clears them. Do not
+reuse request IDs across incompatible deployments expecting the old outcome to
+survive.
