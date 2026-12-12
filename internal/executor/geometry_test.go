@@ -321,3 +321,49 @@ func TestTargetedClickRechecksLeaseBeforeClick(t *testing.T) {
 	}
 	exec.mu.Unlock()
 }
+
+func TestTargetedClickRechecksLeaseAfterGeometryRead(t *testing.T) {
+	fake := desktopfake.New()
+	fake.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, fake, testExecutorConfig(2, time.Second))
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+
+	info := fake.BlockNext(desktopfake.OpInfo)
+	defer info.Release()
+	command := api.Command{Action: api.ActionClick}
+	command.SetTarget(10, 20)
+	command.SetExpectedGeneration(1)
+	done := make(chan Outcome, 1)
+	go func() {
+		outcome, submitErr := exec.SubmitLease(context.Background(), []api.Command{command}, "engine-a", lease.ID)
+		if submitErr != nil {
+			t.Errorf("SubmitLease: %v", submitErr)
+		}
+		done <- outcome
+	}()
+	waitForStarted(t, info.Started())
+
+	exec.mu.Lock()
+	if exec.lease != nil {
+		exec.lease.State = LeaseStateReleasing
+	}
+	exec.mu.Unlock()
+	info.Release()
+
+	outcome := <-done
+	if outcome.Status != StatusUnavailable || outcome.Effect != EffectNotStarted || outcome.Completed != 0 {
+		t.Fatalf("outcome = %#v, want unavailable/not_started", outcome)
+	}
+	if ops := inputOperations(fake); len(ops) != 0 {
+		t.Fatalf("operations = %#v, want no input after the lease was lost", ops)
+	}
+
+	exec.mu.Lock()
+	if exec.lease != nil {
+		exec.lease.State = LeaseStateLeased
+	}
+	exec.mu.Unlock()
+}

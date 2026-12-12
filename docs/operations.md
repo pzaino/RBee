@@ -213,15 +213,16 @@ Defaults:
 A single command costs one work unit and a batch costs its command count.
 `rate_limit.burst` and `rate_limit.global_burst` must be at least the largest
 batch the deployment intends to admit. A batch larger than the available burst
-is rejected with 429 as a whole. Work reservations are cancelled when execution
-is rejected or a replay is served. Lease control and outcome reconciliation use
-a separate fixed control budget so they remain available while native work is
-saturated.
+is rejected with 429 as a whole. Work is charged only when the executor accepts
+the job; rejected work and replays never consume budget. Lease control and
+outcome reconciliation use a separate fixed control budget and separate handler
+concurrency so they remain available while native work is saturated.
 
 V2 coordinate commands require `expected_generation` from
-`GET /v2/geometry`. Re-read geometry before constructing moves or targeted
-clicks; a stale generation is rejected with `409 stale_geometry`. Do not guess
-desktop offsets from browser viewport coordinates.
+`GET /v2/geometry`. A v2 `moveMouse` must also carry both coordinates
+explicitly. Re-read geometry before constructing moves or targeted clicks; a
+stale generation is rejected with `409 stale_geometry`. Do not guess desktop
+offsets from browser viewport coordinates.
 
 The client's default request timeout is 20 seconds. If command or cleanup
 budgets are increased, increase the client timeout accordingly.
@@ -270,3 +271,4 @@ The downstream CROWler/VDI changes are summarized in
 | `503 unavailable` with `Retry-After` | Queue full, concurrency limit, lease registry capacity or service shutdown |
 | `504 execution_timeout` | Whole-job deadline expired |
 | Pointer does not move on v1 click | V1 ignores click coordinates by contract; use v2 |
+| `400 invalid_request` on v2 move | `moveMouse` omitted one coordinate; use `SetTarget` or `NewMoveCommand` |

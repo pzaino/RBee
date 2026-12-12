@@ -72,6 +72,10 @@ type requestRecord struct {
 // call. An in-flight duplicate waits for the original result rather than
 // starting a second job.
 func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Command, principalID, leaseID string, meta RequestMeta) (Outcome, error) {
+	return e.submitLeaseRequest(ctx, commands, principalID, leaseID, meta, nil)
+}
+
+func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Command, principalID, leaseID string, meta RequestMeta, charge WorkCharger) (Outcome, error) {
 	if ctx == nil {
 		return Outcome{}, fmt.Errorf("submit: nil context")
 	}
@@ -180,6 +184,12 @@ func (e *Executor) SubmitLeaseRequest(ctx context.Context, commands []api.Comman
 	if jobTimeout <= 0 {
 		e.mu.Unlock()
 		return Outcome{}, ErrExecutionTimeout
+	}
+	if charge != nil {
+		if err := charge(len(commands)); err != nil {
+			e.mu.Unlock()
+			return Outcome{}, err
+		}
 	}
 	jobCtx, cancel := context.WithTimeout(jobContext, jobTimeout)
 	j := &job{

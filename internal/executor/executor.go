@@ -63,7 +63,8 @@ const (
 )
 
 type preDispatchError struct {
-	err error
+	err           error
+	afterDispatch bool
 }
 
 func (e *preDispatchError) Error() string { return e.err.Error() }
@@ -120,23 +121,25 @@ type Snapshot struct {
 }
 
 type job struct {
-	ctx             context.Context
-	commands        []api.Command
-	principalID     string
-	leaseID         string
-	leaseGeneration uint64
-	request         *requestRecord
-	requestID       string
-	probe           bool
-	geometry        bool
-	cleanup         bool
-	done            chan struct{}
-	outcome         Outcome
-	committed       bool
-	cancelled       bool
-	started         bool
-	progress        int
-	cancel          context.CancelFunc
+	ctx               context.Context
+	commands          []api.Command
+	principalID       string
+	leaseID           string
+	leaseGeneration   uint64
+	request           *requestRecord
+	requestID         string
+	probe             bool
+	geometry          bool
+	cleanup           bool
+	cleanupLeaseID    string
+	cleanupGeneration uint64
+	done              chan struct{}
+	outcome           Outcome
+	committed         bool
+	cancelled         bool
+	started           bool
+	progress          int
+	cancel            context.CancelFunc
 }
 
 // Executor serialises native work for one desktop.
@@ -261,9 +264,25 @@ func (e *Executor) Probe(ctx context.Context) error {
 	}
 }
 
+// WorkCharger reserves server-side work admission for one accepted job. It is
+// invoked exactly once, under the executor lock, after deduplication, lease,
+// queue and capacity checks have passed, and immediately before the job is
+// enqueued. Returning an error rejects the job without charging any budget.
+type WorkCharger func(work int) error
+
 // Geometry reads the live display geometry through the serial worker. It does
 // not require a desktop lease and cannot overlap a command or probe.
 func (e *Executor) Geometry(ctx context.Context) (desktop.Info, error) {
+	return e.runGeometryJob(ctx, nil)
+}
+
+// GeometryWithCharge reads live geometry after atomically reserving one work
+// unit. The charge is skipped when the read is rejected before admission.
+func (e *Executor) GeometryWithCharge(ctx context.Context, charge WorkCharger) (desktop.Info, error) {
+	return e.runGeometryJob(ctx, charge)
+}
+
+func (e *Executor) runGeometryJob(ctx context.Context, charge WorkCharger) (desktop.Info, error) {
 	if ctx == nil {
 		return desktop.Info{}, fmt.Errorf("geometry: nil context")
 	}
@@ -285,6 +304,13 @@ func (e *Executor) Geometry(ctx context.Context) (desktop.Info, error) {
 		e.mu.Unlock()
 		cancel()
 		return desktop.Info{}, ErrQueueFull
+	}
+	if charge != nil {
+		if err := charge(1); err != nil {
+			e.mu.Unlock()
+			cancel()
+			return desktop.Info{}, err
+		}
 	}
 	e.queue = append(e.queue, j)
 	e.cond.Signal()
@@ -332,6 +358,14 @@ func geometryError(outcome Outcome, ctx context.Context) error {
 // this job.
 func (e *Executor) SubmitLease(ctx context.Context, commands []api.Command, principalID, leaseID string) (Outcome, error) {
 	return e.SubmitLeaseRequest(ctx, commands, principalID, leaseID, RequestMeta{})
+}
+
+// SubmitLeaseRequestWithCharge admits one identified job after atomically
+// reserving its work budget. Deduplication, lease, queue and capacity checks
+// run before the charge, so a replay or rejected submission never consumes
+// native-work budget.
+func (e *Executor) SubmitLeaseRequestWithCharge(ctx context.Context, commands []api.Command, principalID, leaseID string, meta RequestMeta, charge WorkCharger) (Outcome, error) {
+	return e.submitLeaseRequest(ctx, commands, principalID, leaseID, meta, charge)
 }
 
 func (e *Executor) cancelQueuedOrActive(j *job) {
@@ -432,12 +466,12 @@ func (e *Executor) BeginShutdown() {
 				e.lease.State = LeaseStateReleasing
 				active = e.active
 				e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrShuttingDown)
-				e.enqueueCleanupLocked()
+				e.enqueueCleanupLocked(e.lease.ID, e.lease.Generation)
 			} else if e.lease.State == LeaseStateReleasing && e.cleanupJob == nil {
-				e.enqueueCleanupLocked()
+				e.enqueueCleanupLocked(e.lease.ID, e.lease.Generation)
 			}
 		} else if !e.cleanupDone && (e.cleanupJob == nil || e.cleanupJob.committed) {
-			e.enqueueCleanupLocked()
+			e.enqueueCleanupLocked("", 0)
 		}
 	}
 	e.cond.Broadcast()
@@ -522,6 +556,9 @@ func (e *Executor) worker() {
 
 			ctx, cancel := context.WithTimeout(context.Background(), e.cleanupTimeout)
 			cleanupErr := e.backend.Cleanup(ctx)
+			if cleanupErr == nil && ctx.Err() != nil {
+				cleanupErr = ctx.Err()
+			}
 			cancel()
 
 			e.mu.Lock()
@@ -671,7 +708,11 @@ func (e *Executor) runJob(j *job) Outcome {
 				outcome.Completed = i
 				outcome.FailedIndex = i
 				outcome.Err = preDispatch.err
-				outcome.Effect = EffectPartial
+				if preDispatch.afterDispatch || i > 0 {
+					outcome.Effect = EffectPartial
+				} else {
+					outcome.Effect = EffectNotStarted
+				}
 				switch {
 				case errors.Is(preDispatch.err, desktop.ErrUnavailable):
 					e.fault()
@@ -844,17 +885,29 @@ func (e *Executor) executeCommand(j *job, command api.Command) (bool, error) {
 	if command.HasPartialTarget() {
 		return false, fmt.Errorf("%w: target requires both x and y", desktop.ErrInvalidInput)
 	}
-	check := func() error {
+	checkJobState := func() error {
 		if err := j.ctx.Err(); err != nil {
 			return err
 		}
 		if !e.jobLeaseValid(j) {
 			return ErrLeaseExpired
 		}
-		return e.checkExpectedGeometry(j, command)
+		return nil
+	}
+	check := func() error {
+		if err := checkJobState(); err != nil {
+			return err
+		}
+		if err := e.checkExpectedGeometry(j, command); err != nil {
+			return err
+		}
+		// The generation check performs a blocking native geometry read. A
+		// release, expiry or cancellation may occur while that call is in
+		// flight, so the job state must be rechecked before any input.
+		return checkJobState()
 	}
 	if err := check(); err != nil {
-		return false, err
+		return false, &preDispatchError{err: err}
 	}
 	switch command.Action {
 	case api.ActionMoveMouse:
@@ -865,7 +918,7 @@ func (e *Executor) executeCommand(j *job, command api.Command) (bool, error) {
 				return false, err
 			}
 			if err := check(); err != nil {
-				return true, &preDispatchError{err: err}
+				return true, &preDispatchError{err: err, afterDispatch: true}
 			}
 			return true, e.backend.Click(j.ctx, desktop.ButtonLeft)
 		}
@@ -876,7 +929,7 @@ func (e *Executor) executeCommand(j *job, command api.Command) (bool, error) {
 				return false, err
 			}
 			if err := check(); err != nil {
-				return true, &preDispatchError{err: err}
+				return true, &preDispatchError{err: err, afterDispatch: true}
 			}
 			return true, e.backend.Click(j.ctx, desktop.ButtonRight)
 		}

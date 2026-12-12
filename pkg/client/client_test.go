@@ -359,7 +359,8 @@ func TestExecuteBatchV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	move := api.Command{Action: api.ActionMoveMouse, X: 1, Y: 2}
+	move := api.Command{Action: api.ActionMoveMouse}
+	move.SetTarget(1, 2)
 	move.SetExpectedGeneration(1)
 	result, err := c.ExecuteBatchV2(context.Background(), []api.Command{
 		move,
@@ -1281,6 +1282,11 @@ func TestOutcomeValidationRejectsInconsistentFields(t *testing.T) {
 		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectUnknown, Completed: 2, Total: 1, FailedIndex: 0, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
 		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectUnknown, Completed: 1, Total: 2, FailedIndex: 3, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
 		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectUnknown, Completed: 1, Total: 2, FailedIndex: 0, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1},
+		{Status: api.OutcomeStatusCompleted, Effect: api.OutcomeEffectDispatched, Completed: 1, Total: 2, FailedIndex: -1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1},
+		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectDispatched, Completed: 1, Total: 2, FailedIndex: 1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
+		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectNotStarted, Completed: 1, Total: 2, FailedIndex: 1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
+		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectPartial, Completed: 0, Total: 2, FailedIndex: 1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
+		{Status: api.OutcomeStatusCompleted, Effect: api.OutcomeEffectDispatched, Completed: 1, Total: 1, FailedIndex: -1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
 	}
 	for i, outcome := range tests {
 		if i == 0 {
@@ -1325,11 +1331,105 @@ func TestExecuteV2TypedFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	command := api.Command{Action: api.ActionMoveMouse, X: 1, Y: 2}
+	command := api.Command{Action: api.ActionMoveMouse}
+	command.SetTarget(1, 2)
 	command.SetExpectedGeneration(1)
 	_, err = c.ExecuteV2(context.Background(), command)
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != api.ErrorStaleGeometry || apiErr.Outcome == nil || apiErr.Outcome.ErrorCode != api.ErrorStaleGeometry {
 		t.Fatalf("ExecuteV2 error = %v", err)
+	}
+}
+
+func TestExecuteV2RejectsOutcomeIdentityMismatch(t *testing.T) {
+	tests := []struct {
+		name     string
+		outcome  string
+		request  string
+		commands []api.Command
+	}{
+		{
+			name:    "lease",
+			outcome: `{"status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"instance_id":"i-1","lease_id":"other-lease","lease_generation":1}`,
+		},
+		{
+			name:    "total",
+			outcome: `{"status":"completed","effect":"dispatched","completed":2,"total":2,"failed_index":-1,"instance_id":"i-1","lease_id":"lease-1","lease_generation":1}`,
+		},
+		{
+			name:    "request id",
+			outcome: `{"status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"request_id":"other","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}`,
+			request: "request-1",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"status":"ok","outcome":`+tt.outcome+`}`)
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = c.ExecuteV2WithRequestID(context.Background(), api.Command{Action: api.ActionClick}, tt.request)
+			if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("ExecuteV2 error = %v, want ErrProtocol", err)
+			}
+		})
+	}
+}
+
+func TestExecuteV2ErrorOutcomeIdentityMismatch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":{"code":"stale_geometry","message":"stale"},"outcome":{"status":"failed","effect":"not_started","completed":0,"total":1,"failed_index":0,"error_code":"stale_geometry","instance_id":"i-1","lease_id":"other-lease","lease_generation":1}}`)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = c.ExecuteV2(context.Background(), api.Command{Action: api.ActionClick})
+	if !errors.Is(err, ErrProtocol) {
+		t.Fatalf("ExecuteV2 error = %v, want ErrProtocol", err)
+	}
+}
+
+func TestExecuteBatchV2RejectsInconsistentOutcome(t *testing.T) {
+	tests := []struct {
+		name   string
+		result string
+	}{
+		{
+			name:   "ok results with failed outcome",
+			result: `{"status":"ok","results":[{"index":0,"status":"ok"},{"index":1,"status":"ok"}],"outcome":{"status":"failed","effect":"partial","completed":1,"total":2,"failed_index":1,"error_code":"internal_error","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`,
+		},
+		{
+			name:   "failed index disagrees",
+			result: `{"status":"failed","results":[{"index":0,"status":"failed","error":{"code":"internal_error","message":"internal error"}},{"index":1,"status":"skipped"}],"outcome":{"status":"failed","effect":"not_started","completed":0,"total":2,"failed_index":1,"error_code":"internal_error","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.result)
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = c.ExecuteBatchV2(context.Background(), []api.Command{
+				{Action: api.ActionClick},
+				{Action: api.ActionClick},
+			})
+			if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("ExecuteBatchV2 error = %v, want ErrProtocol", err)
+			}
+		})
 	}
 }

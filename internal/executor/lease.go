@@ -179,7 +179,7 @@ func (e *Executor) ReleaseLease(ctx context.Context, principalID, leaseID string
 	}
 	active := e.active
 	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrLeaseExpired)
-	cleanup := e.enqueueCleanupLocked()
+	cleanup := e.enqueueCleanupLocked(lease.ID, lease.Generation)
 	e.cond.Broadcast()
 	e.mu.Unlock()
 
@@ -191,8 +191,7 @@ func (e *Executor) ReleaseLease(ctx context.Context, principalID, leaseID string
 
 func (e *Executor) waitReleaseCleanup(ctx context.Context, principalID, leaseID string, cleanup *job) (Lease, error) {
 	if cleanup == nil {
-		e.failRelease(leaseID, ErrLeaseReleaseUnconfirmed)
-		return e.releaseResult(principalID, leaseID, ErrLeaseReleaseUnconfirmed)
+		return e.failCleanupIfCurrent(principalID, leaseID, nil, ErrLeaseReleaseUnconfirmed)
 	}
 	select {
 	case <-cleanup.done:
@@ -201,9 +200,30 @@ func (e *Executor) waitReleaseCleanup(ctx context.Context, principalID, leaseID 
 		}
 		return e.releaseResult(principalID, leaseID, nil)
 	case <-ctx.Done():
-		e.failRelease(leaseID, ctx.Err())
-		return e.releaseResult(principalID, leaseID, ctx.Err())
+		return e.failCleanupIfCurrent(principalID, leaseID, cleanup, ctx.Err())
 	}
+}
+
+func (e *Executor) failCleanupIfCurrent(principalID, leaseID string, cleanup *job, cause error) (Lease, error) {
+	e.mu.Lock()
+	if cleanup != nil && cleanup.committed {
+		outcome := cleanup.outcome
+		e.mu.Unlock()
+		return e.releaseResult(principalID, leaseID, outcome.Err)
+	}
+	if cleanup == nil || cleanup.cleanupLeaseID == "" || e.cleanupJob != cleanup ||
+		e.lease == nil || e.lease.ID != cleanup.cleanupLeaseID ||
+		e.lease.Generation != cleanup.cleanupGeneration {
+		e.mu.Unlock()
+		return e.releaseResult(principalID, leaseID, cause)
+	}
+	e.cleanupErr = fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, cause)
+	e.faultLocked()
+	if e.lease != nil && e.lease.ID == leaseID {
+		e.failLeaseLocked(LeaseStateFailed)
+	}
+	e.mu.Unlock()
+	return e.releaseResult(principalID, leaseID, cause)
 }
 
 func (e *Executor) releaseResult(principalID, leaseID string, cause error) (Lease, error) {
@@ -252,7 +272,7 @@ func (e *Executor) expireLease(leaseID string, generation uint64) {
 	e.leaseTimer = nil
 	active := e.active
 	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrLeaseExpired)
-	cleanup := e.enqueueCleanupLocked()
+	cleanup := e.enqueueCleanupLocked(lease.ID, lease.Generation)
 	e.cond.Broadcast()
 	e.mu.Unlock()
 
@@ -268,11 +288,16 @@ func (e *Executor) expireLease(leaseID string, generation uint64) {
 
 // enqueueCleanupLocked reserves the only cleanup job for this executor. The job
 // runs on the serial worker after the current native call returns.
-func (e *Executor) enqueueCleanupLocked() *job {
+func (e *Executor) enqueueCleanupLocked(leaseID string, generation uint64) *job {
 	if e.cleanupJob != nil && !e.cleanupJob.committed {
 		return e.cleanupJob
 	}
-	cleanup := &job{cleanup: true, done: make(chan struct{})}
+	cleanup := &job{
+		cleanup:           true,
+		cleanupLeaseID:    leaseID,
+		cleanupGeneration: generation,
+		done:              make(chan struct{}),
+	}
 	e.cleanupJob = cleanup
 	e.cleanupPending = true
 	e.queue = append([]*job{cleanup}, e.queue...)
@@ -283,6 +308,18 @@ func (e *Executor) enqueueCleanupLocked() *job {
 // finishCleanupLocked publishes the cleanup job result and the terminal lease
 // state. It is called by the worker while holding e.mu.
 func (e *Executor) finishCleanupLocked(cleanup *job, cleanupErr error) {
+	if cleanup.cleanupLeaseID != "" &&
+		(e.lease == nil || e.lease.ID != cleanup.cleanupLeaseID || e.lease.Generation != cleanup.cleanupGeneration) {
+		// The originating lease already reached a terminal state, or a later
+		// lease now owns the executor. Never fault or release that later lease.
+		if cleanupErr != nil {
+			e.commitJobLocked(cleanup, Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: cleanupErr})
+		} else {
+			e.commitJobLocked(cleanup, Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1})
+		}
+		e.cond.Broadcast()
+		return
+	}
 	e.cleanupPending = false
 	e.cleanupRunning = false
 	e.cleanupDone = true
@@ -311,16 +348,6 @@ func (e *Executor) finishCleanupLocked(cleanup *job, cleanupErr error) {
 	}
 	e.commitJobLocked(cleanup, Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1})
 	e.cond.Broadcast()
-}
-
-func (e *Executor) failRelease(leaseID string, cause error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.cleanupErr = fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, cause)
-	e.faultLocked()
-	if e.lease != nil && e.lease.ID == leaseID {
-		e.failLeaseLocked(LeaseStateFailed)
-	}
 }
 
 func (e *Executor) failLeaseLocked(state LeaseState) {

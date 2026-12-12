@@ -129,6 +129,9 @@ func (c Command) ValidateV2() error {
 
 // ValidateV2WithLimits applies v2-only requirements plus deployment limits.
 func (c Command) ValidateV2WithLimits(limits Limits) error {
+	if c.Action == ActionMoveMouse && !c.HasTarget() {
+		return fmt.Errorf("%w: moveMouse requires explicit x and y", ErrInvalidParameter)
+	}
 	if c.RequiresGeometry() && c.ExpectedGeneration == nil {
 		return fmt.Errorf("%w: expected_generation is required", ErrGeometryRequired)
 	}
@@ -139,6 +142,14 @@ func (c Command) ValidateV2WithLimits(limits Limits) error {
 		return fmt.Errorf("%w: coordinates are not supported for this action", ErrInvalidParameter)
 	}
 	return c.ValidateWithLimits(limits)
+}
+
+// NewMoveCommand builds a v2 move with explicit coordinates and generation.
+func NewMoveCommand(x, y int, generation uint64) Command {
+	command := Command{Action: ActionMoveMouse}
+	command.SetTarget(x, y)
+	command.SetExpectedGeneration(generation)
+	return command
 }
 
 // SetTarget marks the command as carrying an explicit target coordinate.
@@ -343,11 +354,6 @@ func DecodeCommand(r io.Reader) (Command, error) {
 			return Command{}, fmt.Errorf("decode command: more than one JSON value")
 		}
 		return Command{}, fmt.Errorf("decode command trailing data: %w", err)
-	}
-	switch command.Action {
-	case ActionClick, ActionRightClick:
-	default:
-		command.ClearTarget()
 	}
 	return command, nil
 }

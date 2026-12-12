@@ -26,6 +26,7 @@ import (
 	"time"
 
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
+	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/pkg/api"
 )
 
@@ -275,5 +276,30 @@ func TestConcurrencyLimitIsPerServer(t *testing.T) {
 	}
 	if firstRR.Code != http.StatusOK {
 		t.Fatalf("blocked server status = %d, want %d", firstRR.Code, http.StatusOK)
+	}
+}
+
+func TestControlConcurrencySurvivesNativeSaturation(t *testing.T) {
+	backend := desktopfake.New()
+	cfg := testServerConfig()
+	cfg.MaxConcurrentRequests = 1
+	s, err := New(newTestExecutor(t, backend), permissiveAdmission(), testLogger(), security.AuthenticatorFunc(leaseAuthenticator), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	s.slots <- struct{}{}
+	defer func() { <-s.slots }()
+
+	if rr := serveServer(t, s, http.MethodPost, clickCommandBody); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("command status while native slots are full = %d, want 503", rr.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v2/capabilities", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("capabilities status while native slots are full = %d, want 200", rr.Code)
 	}
 }

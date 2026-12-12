@@ -31,7 +31,7 @@ func TestDecodeCommandAcceptsSupportedActions(t *testing.T) {
 		{
 			name: "move mouse",
 			body: `{"action":"moveMouse","x":640,"y":480}`,
-			want: Command{Action: ActionMoveMouse, X: 640, Y: 480},
+			want: Command{Action: ActionMoveMouse, X: 640, Y: 480, hasX: true, hasY: true},
 		},
 		{
 			name: "click",
@@ -56,7 +56,7 @@ func TestDecodeCommandAcceptsSupportedActions(t *testing.T) {
 		{
 			name: "client field casing",
 			body: `{"Action":"moveMouse","X":7,"Y":9}`,
-			want: Command{Action: ActionMoveMouse, X: 7, Y: 9},
+			want: Command{Action: ActionMoveMouse, X: 7, Y: 9, hasX: true, hasY: true},
 		},
 		{
 			name: "trailing whitespace",
@@ -254,7 +254,7 @@ func TestDecodeBatchAcceptsCommands(t *testing.T) {
 	}
 
 	want := []Command{
-		{Action: ActionMoveMouse, X: 1, Y: 2},
+		{Action: ActionMoveMouse, X: 1, Y: 2, hasX: true, hasY: true},
 		{Action: ActionType, Value: "hi"},
 	}
 	if len(batch.Commands) != len(want) {

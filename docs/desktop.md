@@ -26,7 +26,9 @@ screen size changes.
 
 `moveMouse` uses direct pointer movement, then verifies the final pointer
 position. Legacy jitter, random circular detours and unchecked sleeps have been
-removed. A final-position mismatch is reported as an uncertain outcome.
+removed. A final-position mismatch is reported as an uncertain outcome. In v2,
+`moveMouse` must carry both coordinates explicitly; a bare move is rejected
+rather than silently moving to `0,0`.
 
 V2 `click` and `right_click` with both coordinates move the pointer and then
 click at that point as one command; the move and click execute contiguously on
@@ -63,10 +65,13 @@ received or acted on the input.
 The executor separates status, effect and known progress:
 
 - a completed job with every command dispatched reports effect `dispatched`;
-- an input rejected before dispatch reports `not_started`;
+- an input, lease recheck or geometry recheck rejected before dispatch reports
+  `not_started`;
 - a known successful prefix followed by a pre-dispatch failure reports
   `partial` with the exact completed count;
 - cancellation between steps reports `cancelled` and the known prefix;
+- a lease or generation lost while a live geometry read is blocked is rechecked
+  before input and reports `not_started` when nothing was dispatched;
 - a native call that may have had effects but did not return a definite result
   reports `unknown`;
 - `ErrUncertain` faults the executor immediately, rejects new admission and

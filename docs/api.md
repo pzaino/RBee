@@ -150,7 +150,7 @@ display-generation guard:
 
 | Action | Target behaviour |
 |---|---|
-| `moveMouse` | Requires `x`, `y` and `expected_generation`; moves the pointer |
+| `moveMouse` | Requires explicit `x`, `y` and `expected_generation`; moves the pointer. A v2 move without both coordinates is rejected even though `0,0` is valid when present. |
 | `click` | Both `x` and `y` move and click; `expected_generation` is required. Neither coordinate clicks at the current pointer without a generation |
 | `right_click` | Same target rules as `click`, using the right button |
 | `type` | Sends `value` to the current focus; coordinates and generation are rejected |
@@ -178,6 +178,10 @@ CSV batch example: each coordinate-dependent command needs its own generation:
   {"action":"click"}
 ]}
 ```
+
+V1 keeps its historical batch error shape. A v1 batch timeout, cancellation or
+unavailable result returns the plain error envelope and never carries the v2
+typed `outcome`.
 
 The v2 batch route is:
 
@@ -443,8 +447,7 @@ leased, err := base.WithLease(lease.LeaseID)
 
 result, err := leased.ExecuteV2(ctx, api.Command{Action: api.ActionClick})
 geometry, err := leased.Geometry(ctx)
-move := api.Command{Action: api.ActionMoveMouse, X: 640, Y: 480}
-move.SetExpectedGeneration(geometry.GeometryGeneration)
+move := api.NewMoveCommand(640, 480, geometry.GeometryGeneration)
 batch, err := leased.ExecuteBatchV2(ctx, []api.Command{
 	move,
 	{Action: api.ActionClick},
@@ -452,7 +455,9 @@ batch, err := leased.ExecuteBatchV2(ctx, []api.Command{
 _, err = leased.ReleaseLease(ctx, lease.LeaseID)
 ```
 
-A targeted v2 click is built explicitly:
+A v2 `moveMouse` must be built with `SetTarget` or `NewMoveCommand`;
+a bare `api.Command{Action: api.ActionMoveMouse}` is rejected because the
+coordinates are not present. A targeted v2 click is built explicitly:
 
 ```go
 command := api.Command{Action: api.ActionClick}
@@ -480,10 +485,18 @@ Client properties:
   unchanged and remains safe for concurrent use across sessions.
 - `ExecuteV2` and `ExecuteBatchV2` use the primary v2 routes and require a
   bound lease. Coordinate commands require
-  `SetExpectedGeneration(geometry.GeometryGeneration)`. The
+  `SetExpectedGeneration(geometry.GeometryGeneration)`; `moveMouse` also
+  requires explicit coordinates through `SetTarget` or `NewMoveCommand`. The
   `...WithRequestID` variants validate and send `X-RBee-Request-ID`. `Outcome`
   reads the authoritative recorded result and validates identity, counts,
   effect, status and error codes.
+- Typed outcomes are bound to the client's lease and to the submitted command
+  count. A completed outcome must report `completed == total`, effect
+  `dispatched` and `failed_index == -1`; a non-completed outcome must report the
+  stable error code, a consistent failed index and an effect other than
+  `dispatched`.
+  Batch per-command results are cross-checked against the typed outcome before
+  they are returned.
 - `Geometry` reads live display bounds and generation. `Capabilities` reports
   the enabled API versions and feature flags.
 - `Execute`, `ExecuteBatch`, `ExecuteWithRequestID` and

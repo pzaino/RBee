@@ -130,13 +130,13 @@ material is never logged.
 ## Rate limiting
 
 The command and management routes are admitted in three stages. A source-keyed
-limiter and a fixed global cap are applied before authentication; authenticated
-native work is reserved after syntax, authorization, lease-header and
-request-ID checks. A reservation is cancelled when the executor rejects the
-submission or the request is a replay/coalesced duplicate, so malformed,
-unauthorized, invalid-lease, queue-full and duplicate work does not consume the
+limiter and a fixed global cap are applied before authentication. Authenticated
+native work is charged inside the executor's admission critical section, after
+deduplication, lease, queue and capacity checks have passed and immediately
+before the job is enqueued. Malformed, unauthorized, invalid-lease, queue-full,
+capacity-denied, replay and coalesced duplicate requests never consume the
 native-work budget. A rejected request receives 429 and never reaches the
-desktop backend.
+desktop backend, and an accepted charge is never leaked by a later rejection.
 
 A single command costs one work unit and a batch costs its command count, so a
 batch cannot bypass the per-principal or global budget. The principal and global
@@ -146,10 +146,12 @@ batch an operator intends to admit.
 
 Lease acquisition, renewal, release, status, capabilities and outcome
 reconciliation use a separate bounded control budget (5/s per principal, burst
-5; 50/s global, burst 50). Recovery and reconciliation therefore remain
-available while native work is saturated. Keyed rate tables are bounded; a full
-table with no expired entries rejects new keys fail-closed rather than evicting
-an active bucket.
+5; 50/s global, burst 50). Control handlers also have their own bounded
+concurrency budget, independent of the command slots, so a release or outcome
+lookup is not shed merely because every native command handler is occupied.
+Recovery and reconciliation therefore remain available while native work is
+saturated. Keyed rate tables are bounded; a full table with no expired entries
+rejects new keys fail-closed rather than evicting an active bucket.
 
 The source key is the TCP peer address. `X-Forwarded-For`, `X-Real-IP` and
 similar forwarding headers are not trusted, because the listener is not placed
@@ -219,8 +221,11 @@ Queued jobs are bounded by `execution.queue_capacity`, and one batch consumes on
 queue slot and one absolute execution budget. Accepted batch steps run
 contiguously, so another request cannot interleave between them.
 
-The executor checks cancellation and the absolute deadline before each step.
-Health stays responsive while native work is blocked. If a native call remains
+The executor checks cancellation, the absolute deadline and the lease before
+each step. A v2 coordinate command reads live geometry on the serial worker and
+then repeats the context and lease checks before dispatching input, because a
+release or expiry can occur while the geometry read is blocked. Health stays
+responsive while native work is blocked. If a native call remains
 active past its deadline, the executor faults, rejects further admission,
 cancels waiting jobs and never starts a replacement native call. A client
 cancellation while a native call is active gets a bounded 100ms grace; if the

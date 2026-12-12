@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pzaino/RBee/internal/desktop"
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
@@ -223,5 +224,34 @@ func TestBatchRejectsDuplicateCommandFields(t *testing.T) {
 	assertErrorResponse(t, rr, http.StatusBadRequest, api.ErrorInvalidRequest)
 	if ops := inputOperations(backend); len(ops) != 0 {
 		t.Fatalf("desktop backend was called for duplicate fields: %v", ops)
+	}
+}
+
+func TestV1BatchTimeoutErrorHasNoTypedOutcome(t *testing.T) {
+	backend := desktopfake.New()
+	cfg := testServerConfig()
+	cfg.CommandTimeout = 100 * time.Millisecond
+	s := newTestServerWithConfig(t, backend, permissiveAdmission(), cfg)
+
+	block := backend.BlockNext(desktopfake.OpClick)
+	defer block.Release()
+
+	rr := serveBatch(t, s, `{"commands":[{"action":"click"},{"action":"click"}]}`)
+	if rr.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, body = %s, want 504", rr.Code, rr.Body.String())
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(rr.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if _, ok := envelope["outcome"]; ok {
+		t.Fatalf("v1 batch error carries a typed outcome: %s", rr.Body.String())
+	}
+	var failure api.ErrorResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &failure); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if failure.Error.Code != api.ErrorExecutionTimeout {
+		t.Fatalf("error code = %q, want %q", failure.Error.Code, api.ErrorExecutionTimeout)
 	}
 }

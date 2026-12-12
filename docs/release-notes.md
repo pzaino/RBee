@@ -74,6 +74,10 @@ published artifact associated with this workspace.
   checks; malformed or denied requests no longer consume authenticated budget.
 - V2 coordinate commands require `expected_generation` from `/v2/geometry`;
   missing or stale generations are rejected before input.
+- V2 `moveMouse` requires explicit coordinate presence. Programmatic callers
+  must use `SetTarget` or `NewMoveCommand`; a bare
+  `api.Command{Action: api.ActionMoveMouse}` is rejected rather than moving to
+  `0,0`. Explicit `0,0` remains valid.
 - V2 responses carry a typed outcome with lease/instance identity and stable
   error codes. Clients must inspect it rather than assuming 2xx means success.
 - Request-ID records are bound to the originating lease; live-lease records are
@@ -113,7 +117,34 @@ work-admission rollback and keyed-limiter fail-closed behavior were hardened.
 See [release-validation.md](release-validation.md) for the finding table,
 regression matrix and unresolved conditions. In particular, the pinned Go
 1.26.11 standard library still carries three `net/http` findings fixed in Go
-1.26.12; that requires an explicit maintainer decision.
+1.26.12; the maintainer explicitly retained 1.26.11 at the final gate, so that
+risk remains open and C01 is blocked.
+
+## Final gate hardening
+
+The final loopback-core gate fixed the remaining lifecycle, SDK and admission
+findings:
+
+- a timed-out release observer is bound to its cleanup job, lease and
+  generation and can no longer fault a later lease;
+- a cleanup backend that returns success after its deadline is treated as
+  unconfirmed;
+- a blocking live geometry read is followed by a repeat lease/context check
+  before input;
+- v2 `moveMouse` requires explicit coordinates so a bare move cannot silently
+  target `0,0`;
+- typed outcomes are validated against the client lease, submitted command
+  count, request identifier, completed prefix, failed index and effect, and
+  batch results are cross-checked against the typed outcome;
+- v1 batch failures keep their plain error envelope;
+- native work is charged inside executor admission, after deduplication,
+  lease, queue and capacity checks;
+- control routes have a bounded handler-concurrency budget independent of
+  native command slots.
+
+The pins remain on Go 1.26.11. `staticcheck` and `shellcheck` are clean;
+`govulncheck` reports the three standard-library `net/http` findings fixed only
+in Go 1.26.12.
 
 ## Known limitations
 
@@ -137,8 +168,9 @@ regression matrix and unresolved conditions. In particular, the pinned Go
 - Client renewal is explicit; callers must renew before expiry or handle
   `409 lease_expired`.
 - The outcome registry is globally bounded rather than per-principal.
-- `govulncheck`, `staticcheck` and `shellcheck` were unavailable in the final
-  validation environment.
+- `staticcheck` and `shellcheck` are clean; `govulncheck` reports three
+  standard-library findings fixed only in Go 1.26.12, retained by maintainer
+  decision.
 - GitHub CI, arm64 CGO-native input and a real VDI native fixture were not
   executed in the final validation environment.
 

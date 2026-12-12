@@ -82,8 +82,10 @@ For a management route, the HTTP server applies:
 5. Strict request decoding and local validation.
 6. Desktop grant and action-scope authorization.
 7. Lease-header and request-ID validation.
-8. Work-weighted principal/global admission.
-9. Executor submission and response mapping.
+8. Executor submission.
+9. Atomic work-weighted principal/global admission inside the executor once
+   deduplication, lease, queue and capacity checks pass.
+10. Response mapping.
 
 Health probes bypass authentication, rate admission and command concurrency.
 They never call the native desktop.
@@ -111,7 +113,8 @@ accepted batch run contiguously; another request cannot interleave between them.
 Before each command step, and before each native call inside a targeted click,
 the worker checks cancellation, the absolute deadline and the lease generation.
 A coordinate-dependent v2 command also checks its expected geometry generation
-through a live read on the same worker, and rechecks it after a move before
+through a live read on the same worker, repeats the context and lease checks
+after that blocking read, and rechecks the generation after a move before
 dispatching the click. A job admitted under a lease cannot continue after that
 lease has been released, expired or replaced.
 
@@ -184,18 +187,21 @@ completed outcome can be replayed after release or a fault. `GET
 ## Rate and work admission
 
 The pre-authentication stage keys by TCP source. After syntax, authorization,
-lease-header and request-ID checks, native work is reserved:
+lease-header and request-ID checks, the executor charges native work in the same
+critical section that accepts the job:
 
 - one command = one unit;
 - one batch = its command count;
 - one geometry read = one unit.
 
-The reservation is cancelled if the executor rejects the submission or the
-request is a replay/coalesced duplicate. Principal and global reservations are
-made together; if global admission fails, the principal reservation is
-cancelled. Lease acquisition, renewal, release, status, capabilities and
-outcome reconciliation use a separate bounded control budget so recovery
-remains available during native-work saturation. Pre-authentication admission
+The charge runs after deduplication, lease, queue and capacity checks and before
+the job is enqueued, so a replay, coalesced duplicate or executor rejection
+never consumes budget and an accepted charge cannot be leaked. Principal and
+global charges are made together; if global admission fails, the principal
+charge is rolled back. Lease acquisition, renewal, release, status,
+capabilities and outcome reconciliation use a separate bounded control budget
+and a separate control handler-concurrency budget so recovery remains available
+during native-work saturation. Pre-authentication admission
 has a per-source budget plus a fixed global cap. Keyed tables are bounded and
 fail closed when full of active keys rather than evicting an active bucket.
 

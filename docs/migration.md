@@ -133,7 +133,9 @@ Content-Type: application/json
 
 `moveMouse`, `click`, `right_click`, `type` and `keyTap` keep their names. V2
 targeted `click` and `right_click` move before clicking; v1 ignores supplied
-click coordinates. A partial target receives 400.
+click coordinates. A partial target receives 400. A v2 `moveMouse` must carry
+both coordinates explicitly; use `SetTarget` or `NewMoveCommand` when building
+one in Go.
 
 V2 coordinate commands (`moveMouse`, or `click`/`right_click` with coordinates)
 require `expected_generation`, normally read from `GET /v2/geometry`. A missing

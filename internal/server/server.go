@@ -55,7 +55,9 @@ type Execution interface {
 	ReleaseLease(context.Context, string, string) (executor.Lease, error)
 	LeaseStatus(string, string) (executor.Lease, error)
 	Geometry(context.Context) (desktop.Info, error)
+	GeometryWithCharge(context.Context, executor.WorkCharger) (desktop.Info, error)
 	SubmitLeaseRequest(context.Context, []api.Command, string, string, executor.RequestMeta) (executor.Outcome, error)
+	SubmitLeaseRequestWithCharge(context.Context, []api.Command, string, string, executor.RequestMeta, executor.WorkCharger) (executor.Outcome, error)
 	RequestOutcome(string, string) (executor.RequestOutcome, bool)
 	BeginShutdown()
 	Wait(context.Context) error
@@ -89,6 +91,7 @@ type Server struct {
 	commandTimeout   time.Duration
 	enableV1         bool
 	slots            chan struct{}
+	controlSlots     chan struct{}
 	mux              *http.ServeMux
 	handler          http.Handler
 }
@@ -141,6 +144,7 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 		commandTimeout:   cfg.CommandTimeout,
 		enableV1:         cfg.EnableV1,
 		slots:            make(chan struct{}, cfg.MaxConcurrentRequests),
+		controlSlots:     make(chan struct{}, cfg.MaxConcurrentRequests),
 	}
 	s.mux = http.NewServeMux()
 	if cfg.EnableV1 {
@@ -150,11 +154,11 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 	s.mux.Handle("/v2/commands", s.commandPipeline(http.HandlerFunc(s.v2CommandHandler)))
 	s.mux.Handle("/v2/commands/batch", s.commandPipeline(http.HandlerFunc(s.v2BatchHandler)))
 	s.mux.Handle("/v2/geometry", s.commandPipeline(http.HandlerFunc(s.geometryHandler)))
-	s.mux.Handle("/v2/sessions", s.commandPipeline(http.HandlerFunc(s.createSessionHandler)))
-	s.mux.Handle("/v2/sessions/{lease_id}", s.commandPipeline(http.HandlerFunc(s.sessionHandler)))
-	s.mux.Handle("/v2/sessions/{lease_id}/lease", s.commandPipeline(http.HandlerFunc(s.renewSessionHandler)))
-	s.mux.Handle("/v2/capabilities", s.commandPipeline(http.HandlerFunc(s.capabilitiesHandler)))
-	s.mux.Handle("/v2/requests/{request_id}", s.commandPipeline(http.HandlerFunc(s.requestOutcomeHandler)))
+	s.mux.Handle("/v2/sessions", s.controlPipeline(http.HandlerFunc(s.createSessionHandler)))
+	s.mux.Handle("/v2/sessions/{lease_id}", s.controlPipeline(http.HandlerFunc(s.sessionHandler)))
+	s.mux.Handle("/v2/sessions/{lease_id}/lease", s.controlPipeline(http.HandlerFunc(s.renewSessionHandler)))
+	s.mux.Handle("/v2/capabilities", s.controlPipeline(http.HandlerFunc(s.capabilitiesHandler)))
+	s.mux.Handle("/v2/requests/{request_id}", s.controlPipeline(http.HandlerFunc(s.requestOutcomeHandler)))
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	s.mux.HandleFunc("/", s.notFoundHandler)
@@ -189,7 +193,14 @@ func (s *Server) Cleanup(ctx context.Context) error {
 }
 
 func (s *Server) commandPipeline(next http.Handler) http.Handler {
-	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(next)))
+	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.slots, "native", next)))
+}
+
+// controlPipeline bounds lease, capability and outcome reconciliation handlers
+// independently from native command slots, so recovery remains reachable while
+// command concurrency is saturated.
+func (s *Server) controlPipeline(next http.Handler) http.Handler {
+	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.controlSlots, "control", next)))
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -263,24 +274,27 @@ func (s *Server) preAuthLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// reserveWork charges the authenticated principal and global native-work
-// budgets. Callers must Cancel the reservation if the executor rejects the
-// work and may leave it committed for accepted work.
-func (s *Server) reserveWork(w http.ResponseWriter, r *http.Request, work int) (func(), bool) {
-	principal, ok := security.PrincipalFromContext(r.Context())
-	if !ok {
-		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
-		return nil, false
+// errWorkDenied marks a native-work admission denial raised from inside the
+// executor's admission critical section.
+var errWorkDenied = errors.New("work admission denied")
+
+// chargeWork returns an executor charger that reserves the authenticated
+// principal and global budgets once the executor has accepted the job shape,
+// deduplication state, lease and queue capacity. Nothing after the charge can
+// reject the job, so an accepted charge is never leaked.
+func (s *Server) chargeWork(principalID string, denialStage *string) executor.WorkCharger {
+	return func(work int) error {
+		if work < 1 {
+			work = 1
+		}
+		commit, _, allowed, stage := s.admission.ReserveWork(principalID, work)
+		if !allowed {
+			*denialStage = stage
+			return errWorkDenied
+		}
+		commit()
+		return nil
 	}
-	if work < 1 {
-		work = 1
-	}
-	_, cancel, allowed, stage := s.admission.ReserveWork(principal.ID, work)
-	if !allowed {
-		s.rejectRateLimit(w, stage, "principal", principal.ID, "work", work)
-		return nil, false
-	}
-	return cancel, true
 }
 
 // admitControl applies the independent bounded control budget used for lease
@@ -298,16 +312,16 @@ func (s *Server) admitControl(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// concurrencyLimitMiddleware bounds command handlers that are in flight. A
-// request that cannot acquire a slot is shed immediately instead of queueing.
-func (s *Server) concurrencyLimitMiddleware(next http.Handler) http.Handler {
+// concurrencyLimitMiddleware bounds handlers that are in flight on one budget.
+// A request that cannot acquire a slot is shed immediately instead of queueing.
+func (s *Server) concurrencyLimitMiddleware(slots chan struct{}, scope string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case s.slots <- struct{}{}:
-			defer func() { <-s.slots }()
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
 			next.ServeHTTP(w, r)
 		default:
-			s.logger.Debug("concurrent request limit reached")
+			s.logger.Debug("concurrent request limit reached", "scope", scope)
 			w.Header().Set("Retry-After", "1")
 			s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 		}
@@ -483,18 +497,15 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 	if !ok {
 		return
 	}
-	cancelReservation, ok := s.reserveWork(w, r, 1)
-	if !ok {
-		return
-	}
-	outcome, err := s.exec.SubmitLeaseRequest(ctx, []api.Command{cmd}, principal.ID, leaseID, meta)
+	var deniedStage string
+	outcome, err := s.exec.SubmitLeaseRequestWithCharge(ctx, []api.Command{cmd}, principal.ID, leaseID, meta, s.chargeWork(principal.ID, &deniedStage))
 	if err != nil {
-		cancelReservation()
+		if errors.Is(err, errWorkDenied) {
+			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", 1)
+			return
+		}
 		s.writeSubmitError(w, principal.ID, meta.ID, err)
 		return
-	}
-	if outcome.Replayed {
-		cancelReservation()
 	}
 	s.writeSingleOutcome(w, principal.ID, string(cmd.Action), meta.ID, v2, outcome)
 }
@@ -704,18 +715,15 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	if !ok {
 		return
 	}
-	cancelReservation, ok := s.reserveWork(w, r, len(batch.Commands))
-	if !ok {
-		return
-	}
-	outcome, err := s.exec.SubmitLeaseRequest(ctx, batch.Commands, principal.ID, leaseID, meta)
+	var deniedStage string
+	outcome, err := s.exec.SubmitLeaseRequestWithCharge(ctx, batch.Commands, principal.ID, leaseID, meta, s.chargeWork(principal.ID, &deniedStage))
 	if err != nil {
-		cancelReservation()
+		if errors.Is(err, errWorkDenied) {
+			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", len(batch.Commands))
+			return
+		}
 		s.writeSubmitError(w, principal.ID, meta.ID, err)
 		return
-	}
-	if outcome.Replayed {
-		cancelReservation()
 	}
 	s.writeBatchOutcome(w, principal.ID, batch.Commands, meta.ID, v2, outcome)
 }
@@ -723,6 +731,21 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, commands []api.Command, requestID string, v2 bool, outcome executor.Outcome) {
 	typed := apiOutcome(outcome)
 	errorStatus := func() {
+		if !v2 {
+			// V1 keeps its historical error envelope and never exposes the
+			// typed execution outcome.
+			switch outcome.Status {
+			case executor.StatusTimeout:
+				s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
+			case executor.StatusCancelled:
+				s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "command cancelled")
+			case executor.StatusUnavailable:
+				s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+			default:
+				s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
+			}
+			return
+		}
 		switch outcome.Status {
 		case executor.StatusTimeout:
 			s.writeErrorWithOutcome(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout", typed)
@@ -1094,13 +1117,11 @@ func (s *Server) geometryHandler(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
-	cancelReservation, ok := s.reserveWork(w, r, 1)
-	if !ok {
+	var deniedStage string
+	info, err := s.exec.GeometryWithCharge(r.Context(), s.chargeWork(principal.ID, &deniedStage))
+	if errors.Is(err, errWorkDenied) {
+		s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", 1)
 		return
-	}
-	info, err := s.exec.Geometry(r.Context())
-	if err != nil && (errors.Is(err, executor.ErrQueueFull) || errors.Is(err, executor.ErrUnavailable) || errors.Is(err, executor.ErrShuttingDown)) {
-		cancelReservation()
 	}
 	if err != nil {
 		s.writeGeometryError(w, principal.ID, err)

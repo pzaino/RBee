@@ -95,7 +95,7 @@ the isolated worktree before edits.
 | authz scopes across v1/v2/read/lease/outcome | PASS | Existing authorization/integration suites; no input on denial |
 | remote listener refusal | PASS | `startupPolicyError` tests; remote still refused |
 | native fixture/live smoke | PASS | Xvfb fixture and live v2 client run |
-| full suite/race/build/vet/scanners | PARTIAL | Suite/race/vet/build pass; staticcheck clean; govulncheck has pinned-Go findings; shellcheck unavailable |
+| full suite/race/build/vet/scanners | PASS with pinned-Go findings | Suite/race/vet/build pass; staticcheck and shellcheck clean; govulncheck reports three standard-library findings fixed only in Go 1.26.12 |
 
 ## Final commands and results
 
@@ -160,8 +160,9 @@ artifacts and local progress notes.
   1.26.11. They require a maintainer decision to move to Go 1.26.12 or accept
   the risk. The affected traces are in the loopback HTTP client/server; remote
   exposure is refused and the service remains loopback-only.
-- `shellcheck` was not installed in the verified toolchain. No shell script
-  scanner result is claimed.
+- `shellcheck` 0.10.0 is now available under
+  `/media/data/opencode/rbee/tools/bin` and reports no findings for the tracked
+  shell scripts.
 - GitHub Actions were not executed from this environment. The reported push
   workflow run was not independently confirmed.
 
@@ -179,11 +180,95 @@ artifacts and local progress notes.
 - Request IDs remain optional. Missing/retained-expired outcomes are not proof
   of no side effect, and there is no cross-restart exactly-once guarantee.
 
+## C01–C04 final gate
+
+This gate revalidated the reviewed `develop` revision and closed the remaining
+loopback-core lifecycle, SDK and admission findings without changing the
+accepted lease, executor, v2 outcome or security architecture.
+
+| Item | Value |
+|---|---|
+| Reviewed baseline | `f0d2546fd565c0f3f4f76455365ecb4239035333` (`develop`) |
+| Prior baseline | `fa8ff21cdec0de2893b55c4f1864c5617a34a6ff` |
+| Toolchain | Go 1.26.11, retained by explicit maintainer decision |
+| Isolated workspace | `/media/data/opencode/rbee/worktree-c01c04` |
+| Test count | 359 top-level tests, 273 subtests |
+| Total coverage | 79.4% |
+
+### Findings and fixes
+
+| Finding | Status | Resolution |
+|---|---|---|
+| C02a stale release observer | fixed | The cleanup job records the originating lease ID and generation. A timed-out observer can only fault or fail that exact lease/job; a later lease is never faulted. `TestStaleReleaseObserverDoesNotFaultNewLease`. |
+| C02b late cleanup success | fixed | The cleanup context deadline is rechecked after the backend returns; a late `nil` result is treated as unconfirmed and faults the executor. `TestCleanupDeadlineRejectsLateNilReturn`. |
+| C02c post-geometry dispatch | fixed | The worker repeats the job context and lease checks after the blocking live geometry read, before any move or click. A lease lost during the read reports `not_started` with no input. `TestTargetedClickRechecksLeaseAfterGeometryRead`. |
+| C02d v2 move presence | fixed | `moveMouse` requires explicit `x` and `y` presence in v2. A bare move is rejected instead of silently moving to `0,0`; `0,0` remains valid when the fields are present. `NewMoveCommand` and `SetTarget` provide explicit construction. |
+| C03a SDK invariants | fixed | Outcomes are bound to the client lease, the submitted command count and the request identifier. Completed outcomes require `completed == total`, `failed_index == -1`, effect `dispatched` and no error code; failed outcomes require a stable code, a consistent index and a non-dispatched effect. Batch results are cross-checked against the typed outcome. |
+| C03b v1 batch errors | fixed | A v1 batch timeout, cancellation or unavailable result returns the plain error envelope and never exposes the typed v2 outcome. `TestV1BatchTimeoutErrorHasNoTypedOutcome`. |
+| C03c atomic admission | fixed | The work charge runs inside the executor's acceptance critical section after deduplication, lease, queue and capacity validation, immediately before enqueue. Replays, coalesced duplicates and rejected submissions never consume budget; an accepted charge cannot be leaked. Server tests cover a concurrent replay under a one-unit burst. |
+| C03d control concurrency | fixed | Lease, capability and outcome routes have a separate bounded handler-concurrency budget. Native command slots can be saturated while a control request still completes. `TestControlConcurrencySurvivesNativeSaturation`. |
+
+### C01 toolchain decision
+
+The maintainer explicitly declined the move from Go 1.26.11 to Go 1.26.12.
+The pins in `go.mod`, both workflows and the documentation are unchanged. The
+three reachable standard-library findings therefore remain open:
+
+- `GO-2026-7052`, fixed in Go 1.26.12;
+- `GO-2026-7051`, fixed in Go 1.26.12;
+- `GO-2026-7049`, fixed in Go 1.26.12.
+
+`govulncheck` was rebuilt and run with Go 1.26.11. It reports exactly those
+three reachable findings and no reachable dependency finding; the earlier
+`golang.org/x/image` TIFF finding remains fixed by `v0.38.0`. C01 is recorded as
+**BLOCKED** by maintainer decision, not as passed.
+
+### Validation executed at this gate
+
+All commands used Go 1.26.11 unless stated otherwise.
+
+| Command | Result |
+|---|---|
+| `go test -count=1 ./...` | pass; 359 top-level tests, 273 subtests |
+| `go test -race -count=1 ./...` | pass |
+| `CGO_ENABLED=0 go test -count=1 ./...` | pass |
+| `go vet ./...` and `CGO_ENABLED=0 go vet ./...` | pass |
+| `go build ./...` and `./autobuild.sh all` | pass; `./bin/rbee` |
+| `go mod tidy` and `go mod verify` | no `go.mod`/`go.sum` change; all modules verified |
+| `go test -race -count=20 -timeout=15m ./internal/executor ./internal/server ./integration ./pkg/client ./internal/ratelimit` | pass |
+| `staticcheck ./...` (v0.6.1, built with Go 1.26.11) | clean |
+| `shellcheck -x` over every tracked `*.sh` (v0.10.0) | clean |
+| `govulncheck ./...` (v1.1.4, built with Go 1.26.11) | 3 reachable standard-library findings, all fixed only in 1.26.12 |
+| Native X11 fixture on Xvfb amd64 | pass |
+| Live v2 smoke on Xvfb amd64 | pass: capabilities, lease, geometry, targeted click, move, batch, request-ID replay, outcome lookup, release, post-release rejection, SIGTERM exit 0 |
+| `gofmt -l cmd internal pkg integration` | clean |
+
+The live smoke was attempted twice: the first attempt hit a transient Xvfb/XGB
+display failure on its first targeted click and faulted the executor; a clean
+Xvfb rerun passed every step and exited 0. The failure was not reproducible and
+is recorded rather than hidden.
+
+### Patch
+
+The candidate was generated from the isolated workspace against reviewed
+baseline `f0d2546fd565c0f3f4f76455365ecb4239035333` with
+`git diff --binary --full-index --no-ext-diff`. It applied cleanly to a fresh
+clone of that revision with `git apply --check`, and the applied tree passed
+the full test, race, CGO-free, vet, staticcheck and build checks.
+
+### Remaining blockers
+
+- C01 remains blocked by the decision to retain Go 1.26.11; the three
+  standard-library findings are accepted only as a documented release risk.
+- arm64 CGO-native input, a real VDI native fixture, CROWler integration and
+  external GitHub CI were not executed in this environment.
+- Remote listeners remain refused by design.
+
 ## Release decision
 
-The P0 release blockers are fixed and the regression matrix passes for the
-tested loopback amd64 environment. The protocol and SDK now agree on typed
-reconciliation, lease identity, live geometry and work admission. The candidate
-is not a production release until the Go 1.26.12 vulnerability decision,
-arm64/native VDI evidence, CROWler migration and external CI are resolved by
-the maintainer.
+The C02/C03 lifecycle, SDK and admission findings are fixed and the regression
+matrix passes for the tested loopback amd64 environment. The protocol and SDK
+agree on lease identity, live geometry, typed reconciliation and atomic work
+admission. C01 is blocked by the maintainer's explicit decision to retain Go
+1.26.11, so the candidate is not a production release until that risk decision,
+arm64/native VDI evidence, CROWler migration and external CI are resolved.

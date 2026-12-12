@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 	"github.com/pzaino/RBee/internal/ratelimit"
@@ -261,17 +262,18 @@ func TestRequestSourceUsesConnectionAddress(t *testing.T) {
 	}
 }
 
-func TestReserveWorkRequiresPrincipalInContext(t *testing.T) {
+func TestChargeWorkReportsDenialStage(t *testing.T) {
 	admission := permissiveAdmission()
+	admission.globalAllowed = false
 	s := newTestServer(t, desktopfake.New(), admission)
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/rb", strings.NewReader(`{"action":"click"}`))
-	rr := httptest.NewRecorder()
-	if _, ok := s.reserveWork(rr, req, 1); ok {
-		t.Fatal("reserveWork succeeded without a principal")
+	var stage string
+	charger := s.chargeWork("engine-1", &stage)
+	if err := charger(2); !errors.Is(err, errWorkDenied) {
+		t.Fatalf("charger error = %v, want errWorkDenied", err)
 	}
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want %d", rr.Code, http.StatusUnauthorized)
+	if stage != "global" {
+		t.Fatalf("denial stage = %q, want %q", stage, "global")
 	}
 }
 
@@ -384,5 +386,50 @@ func TestControlBudgetSurvivesWorkSaturation(t *testing.T) {
 	}
 	if rr := serveLease(t, s, http.MethodDelete, "/v2/sessions/"+lease.LeaseID, `{}`, "", ""); rr.Code != http.StatusOK {
 		t.Fatalf("lease release under work saturation = %d, want 200", rr.Code)
+	}
+}
+
+func TestConcurrentReplayChargesWorkOnce(t *testing.T) {
+	limits, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rate.Limit(1_000_000),
+		PreAuthBurst:          1000,
+		PerPrincipalPerSecond: rate.Limit(0.000001),
+		PerPrincipalBurst:     1,
+		GlobalPerSecond:       rate.Limit(1_000_000),
+		GlobalBurst:           1000,
+	})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+
+	backend := desktopfake.New()
+	s := newTestServerWithAuth(t, backend, limits, security.AuthenticatorFunc(allowAuthenticator))
+	leaseID := testLeaseFor(t, s, "test-principal")
+	block := backend.BlockNext(desktopfake.OpClick)
+	defer block.Release()
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- serveRequestID(t, s, http.MethodPost, "/v1/rb", `{"action":"click"}`, "token", leaseID, "replay-charge")
+	}()
+	select {
+	case <-block.Started():
+	case <-time.After(5 * time.Second):
+		t.Fatal("first command did not reach the backend")
+	}
+
+	secondDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		secondDone <- serveRequestID(t, s, http.MethodPost, "/v1/rb", `{"action":"click"}`, "token", leaseID, "replay-charge")
+	}()
+
+	block.Release()
+	first := <-firstDone
+	second := <-secondDone
+	if first.Code != http.StatusOK || second.Code != http.StatusOK {
+		t.Fatalf("statuses = %d and %d, want 200 and 200", first.Code, second.Code)
+	}
+	if ops := inputOperations(backend); len(ops) != 1 {
+		t.Fatalf("backend operations = %d, want one execution for the replayed request", len(ops))
 	}
 }

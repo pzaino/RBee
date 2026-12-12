@@ -189,6 +189,9 @@ no direct native path.
 - `execution.max_scroll_magnitude` remains reserved and is not enforced in
   this revision.
 
+A v2 `moveMouse` must carry both coordinates explicitly; `0,0` is valid only
+when both fields are present. A v1 move keeps its historical schema.
+
 Command and batch requests must carry a valid `X-RBee-Lease-ID` owned by the
 authenticated principal. Lease acquisition requires `lease.manage`; commands
 still require their input scope. See `docs/api.md`.
@@ -243,17 +246,19 @@ geometry and outcome lookup are admitted in three stages:
 3. `rate_limit.global_per_second` and `rate_limit.global_burst` cap all
    authenticated native work on the server.
 
-Command and batch admission reserves authenticated work after syntax,
-authorization, lease-header and request-ID checks. A single command costs one
-unit and a batch its command count. The reservation is cancelled if the executor
-rejects the submission or the request turns out to be a replay/coalesced
-duplicate. Malformed, unauthorized, invalid-lease, queue-full and duplicate work
-does not consume the native-work budget. Geometry reads consume one work unit.
+Command and batch admission charges authenticated work inside the executor,
+after syntax, authorization, lease-header and request-ID checks and after
+deduplication, lease, queue and capacity validation. A single command costs one
+unit and a batch its command count. Replays, coalesced duplicates and work
+rejected by the executor never consume the budget. Malformed, unauthorized,
+invalid-lease, queue-full and capacity-denied work does not consume the
+native-work budget. Geometry reads consume one work unit.
 
 Lease acquisition, renewal, release, status, capabilities and outcome
 reconciliation use a separate fixed control budget (5/s per principal, burst 5;
-50/s global, burst 50). This keeps recovery and reconciliation available while
-native work is saturated; it is not an unlimited bypass.
+50/s global, burst 50) and a separate bounded handler-concurrency budget. This
+keeps recovery and reconciliation available while native work is saturated; it
+is not an unlimited bypass.
 
 `rate_limit.burst` must be at least the largest batch an operator intends to
 admit; the default `32` covers the default `execution.max_batch_commands` of

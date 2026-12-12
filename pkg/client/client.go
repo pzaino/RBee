@@ -228,7 +228,7 @@ func (c *Client) ExecuteV2WithRequestID(ctx context.Context, command api.Command
 
 	var result api.Result
 	if err := c.postWithRequestID(ctx, v2CommandPath, command, &result, requestID); err != nil {
-		return api.Result{}, err
+		return api.Result{}, c.validateExecutionError(err, 1, requestID)
 	}
 	if result.Status != api.StatusOK {
 		return api.Result{}, fmt.Errorf("%w: unexpected command status %q", ErrProtocol, result.Status)
@@ -239,11 +239,11 @@ func (c *Client) ExecuteV2WithRequestID(ctx context.Context, command api.Command
 	if err := validateOutcomeFields(*result.Outcome); err != nil {
 		return api.Result{}, err
 	}
+	if err := validateOutcomeIdentity(*result.Outcome, c.leaseID, 1, requestID); err != nil {
+		return api.Result{}, err
+	}
 	if result.Outcome.Status != api.OutcomeStatusCompleted {
 		return api.Result{}, fmt.Errorf("%w: successful HTTP response carries %q outcome", ErrProtocol, result.Outcome.Status)
-	}
-	if requestID != "" && result.Outcome.RequestID != requestID {
-		return api.Result{}, fmt.Errorf("%w: outcome request id %q", ErrProtocol, result.Outcome.RequestID)
 	}
 	return result, nil
 }
@@ -266,7 +266,7 @@ func (c *Client) ExecuteBatchV2WithRequestID(ctx context.Context, commands []api
 
 	var result api.BatchResult
 	if err := c.postWithRequestID(ctx, v2BatchPath, request, &result, requestID); err != nil {
-		return api.BatchResult{}, err
+		return api.BatchResult{}, c.validateExecutionError(err, len(commands), requestID)
 	}
 	if err := validateBatchResult(result, len(commands)); err != nil {
 		return api.BatchResult{}, err
@@ -277,8 +277,11 @@ func (c *Client) ExecuteBatchV2WithRequestID(ctx context.Context, commands []api
 	if err := validateOutcomeFields(*result.Outcome); err != nil {
 		return api.BatchResult{}, err
 	}
-	if requestID != "" && result.Outcome.RequestID != requestID {
-		return api.BatchResult{}, fmt.Errorf("%w: outcome request id %q", ErrProtocol, result.Outcome.RequestID)
+	if err := validateOutcomeIdentity(*result.Outcome, c.leaseID, len(commands), requestID); err != nil {
+		return api.BatchResult{}, err
+	}
+	if err := validateBatchOutcomeConsistency(result); err != nil {
+		return api.BatchResult{}, err
 	}
 	return result, nil
 }
@@ -634,15 +637,99 @@ func validateOutcomeFields(outcome api.ExecutionOutcome) error {
 	if outcome.InstanceID == "" || outcome.LeaseID == "" || outcome.LeaseGeneration == 0 {
 		return fmt.Errorf("%w: outcome has no lease identity", ErrProtocol)
 	}
-	if outcome.Status == api.OutcomeStatusCompleted && outcome.Effect != api.OutcomeEffectDispatched {
-		return fmt.Errorf("%w: completed outcome has effect %q", ErrProtocol, outcome.Effect)
+	if outcome.Status == api.OutcomeStatusCompleted {
+		if outcome.Effect != api.OutcomeEffectDispatched {
+			return fmt.Errorf("%w: completed outcome has effect %q", ErrProtocol, outcome.Effect)
+		}
+		if outcome.Completed != outcome.Total {
+			return fmt.Errorf("%w: completed outcome counts %d/%d", ErrProtocol, outcome.Completed, outcome.Total)
+		}
+		if outcome.FailedIndex != -1 {
+			return fmt.Errorf("%w: completed outcome has failed index %d", ErrProtocol, outcome.FailedIndex)
+		}
+		if outcome.ErrorCode != "" {
+			return fmt.Errorf("%w: completed outcome carries error code %q", ErrProtocol, outcome.ErrorCode)
+		}
+	} else {
+		if outcome.Effect == api.OutcomeEffectDispatched {
+			return fmt.Errorf("%w: failed outcome has effect %q", ErrProtocol, outcome.Effect)
+		}
+		if outcome.ErrorCode == "" {
+			return fmt.Errorf("%w: failed outcome has no stable error code", ErrProtocol)
+		}
 	}
-	if outcome.Status != api.OutcomeStatusCompleted && outcome.ErrorCode == "" {
-		return fmt.Errorf("%w: failed outcome has no stable error code", ErrProtocol)
+	if outcome.Effect == api.OutcomeEffectNotStarted && outcome.Completed != 0 {
+		return fmt.Errorf("%w: not-started outcome has completed count %d", ErrProtocol, outcome.Completed)
+	}
+	if outcome.FailedIndex != -1 && outcome.FailedIndex != outcome.Completed {
+		return fmt.Errorf("%w: failed index %d does not match completed %d", ErrProtocol, outcome.FailedIndex, outcome.Completed)
 	}
 	if outcome.RequestID != "" {
 		if err := api.ValidateRequestID(outcome.RequestID); err != nil {
 			return fmt.Errorf("%w: %v", ErrProtocol, err)
+		}
+	}
+	return nil
+}
+
+// validateOutcomeIdentity binds a typed outcome to the client's lease, the
+// submitted command count and the request identifier that was sent.
+func validateOutcomeIdentity(outcome api.ExecutionOutcome, leaseID string, total int, requestID string) error {
+	if outcome.LeaseID != leaseID {
+		return fmt.Errorf("%w: outcome lease id %q, want %q", ErrProtocol, outcome.LeaseID, leaseID)
+	}
+	if outcome.Total != total {
+		return fmt.Errorf("%w: outcome total %d, want %d", ErrProtocol, outcome.Total, total)
+	}
+	if requestID != "" && outcome.RequestID != requestID {
+		return fmt.Errorf("%w: outcome request id %q, want %q", ErrProtocol, outcome.RequestID, requestID)
+	}
+	return nil
+}
+
+// validateExecutionError validates a typed outcome carried by a non-2xx error
+// envelope before callers inspect the APIError.
+func (c *Client) validateExecutionError(err error, total int, requestID string) error {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Outcome == nil {
+		return err
+	}
+	if identityErr := validateOutcomeIdentity(*apiErr.Outcome, c.leaseID, total, requestID); identityErr != nil {
+		return identityErr
+	}
+	return err
+}
+
+// validateBatchOutcomeConsistency cross-checks the per-command batch results
+// against the typed execution outcome.
+func validateBatchOutcomeConsistency(result api.BatchResult) error {
+	outcome := result.Outcome
+	if outcome == nil {
+		return fmt.Errorf("%w: batch response has no typed outcome", ErrProtocol)
+	}
+	failedIndex := -1
+	for i, item := range result.Results {
+		if item.Status == api.StatusFailed {
+			failedIndex = i
+		}
+	}
+	switch result.Status {
+	case api.StatusOK:
+		if outcome.Status != api.OutcomeStatusCompleted {
+			return fmt.Errorf("%w: ok batch carries %q outcome", ErrProtocol, outcome.Status)
+		}
+		if outcome.Completed != outcome.Total || outcome.FailedIndex != -1 {
+			return fmt.Errorf("%w: ok batch outcome counts %d/%d index %d", ErrProtocol, outcome.Completed, outcome.Total, outcome.FailedIndex)
+		}
+	case api.StatusFailed:
+		if outcome.Status != api.OutcomeStatusFailed {
+			return fmt.Errorf("%w: failed batch carries %q outcome", ErrProtocol, outcome.Status)
+		}
+		if failedIndex < 0 {
+			return fmt.Errorf("%w: failed batch has no failed result", ErrProtocol)
+		}
+		if outcome.FailedIndex != failedIndex || outcome.Completed != failedIndex {
+			return fmt.Errorf("%w: batch outcome index %d completed %d, want failed index %d", ErrProtocol, outcome.FailedIndex, outcome.Completed, failedIndex)
 		}
 	}
 	return nil

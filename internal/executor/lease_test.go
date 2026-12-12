@@ -561,3 +561,75 @@ func TestGeometryFloodDuringReleaseDoesNotStarveCleanup(t *testing.T) {
 		t.Fatalf("peak native concurrency = %d, want 1", peak)
 	}
 }
+
+func TestStaleReleaseObserverDoesNotFaultNewLease(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, backend, testExecutorConfig(2, time.Second))
+	first, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease first: %v", err)
+	}
+	if _, err := exec.ReleaseLease(context.Background(), "engine-a", first.ID); err != nil {
+		t.Fatalf("ReleaseLease first: %v", err)
+	}
+	exec.mu.Lock()
+	staleCleanup := exec.cleanupJob
+	exec.mu.Unlock()
+	second, err := exec.AcquireLease("engine-b")
+	if err != nil {
+		t.Fatalf("AcquireLease second: %v", err)
+	}
+
+	lease, err := exec.failCleanupIfCurrent("engine-a", first.ID, staleCleanup, context.DeadlineExceeded)
+	if err != nil || lease.State != LeaseStateReleased {
+		t.Fatalf("stale observer result = %#v, %v", lease, err)
+	}
+	if !exec.Ready() {
+		t.Fatal("stale observer faulted the executor")
+	}
+	status, err := exec.LeaseStatus("engine-b", second.ID)
+	if err != nil || status.State != LeaseStateLeased {
+		t.Fatalf("new lease status = %#v, %v", status, err)
+	}
+	if _, err := exec.ReleaseLease(context.Background(), "engine-b", second.ID); err != nil {
+		t.Fatalf("ReleaseLease second: %v", err)
+	}
+}
+
+type lateCleanupBackend struct {
+	*desktopfake.Backend
+	delay time.Duration
+}
+
+func (b *lateCleanupBackend) Cleanup(context.Context) error {
+	time.Sleep(b.delay)
+	return nil
+}
+
+func TestCleanupDeadlineRejectsLateNilReturn(t *testing.T) {
+	fake := desktopfake.New()
+	fake.SetInfo(testGeometry())
+	backend := &lateCleanupBackend{Backend: fake, delay: 100 * time.Millisecond}
+	cfg := testExecutorConfig(2, 200*time.Millisecond)
+	cfg.CleanupTimeout = 30 * time.Millisecond
+	exec := newLeaseExecutor(t, backend, cfg)
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	_, err = exec.ReleaseLease(context.Background(), "engine-a", lease.ID)
+	if !errors.Is(err, ErrLeaseReleaseUnconfirmed) {
+		t.Fatalf("ReleaseLease error = %v, want ErrLeaseReleaseUnconfirmed", err)
+	}
+	status, statusErr := exec.LeaseStatus("engine-a", lease.ID)
+	if statusErr != nil || status.State != LeaseStateFailed {
+		t.Fatalf("lease status = %#v, %v; want failed", status, statusErr)
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = exec.Wait(waitCtx)
+	if err := exec.Cleanup(waitCtx); err == nil {
+		t.Fatal("Cleanup accepted a late nil cleanup return")
+	}
+}

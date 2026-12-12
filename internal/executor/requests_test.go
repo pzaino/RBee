@@ -490,3 +490,81 @@ func TestCancelledContextIsRejectedBeforeRecordCreation(t *testing.T) {
 		t.Fatalf("operations = %#v, want none", ops)
 	}
 }
+
+func TestChargedAdmissionRunsOnceForOriginalRequest(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newProbedExecutor(t, backend, 2, time.Second)
+	commands := []api.Command{{Action: api.ActionClick}}
+	meta := testRequestMeta("charged-replay", api.RequestKindSingle, commands)
+
+	charges := 0
+	charge := func(work int) error {
+		charges++
+		if work != 1 {
+			t.Errorf("charged work = %d, want 1", work)
+		}
+		return nil
+	}
+	first, err := exec.SubmitLeaseRequestWithCharge(context.Background(), commands, "test", testLeaseIDs[exec], meta, charge)
+	if err != nil {
+		t.Fatalf("first charged submit: %v", err)
+	}
+	if first.Status != StatusCompleted || charges != 1 {
+		t.Fatalf("first outcome = %#v, charges = %d", first, charges)
+	}
+	second, err := exec.SubmitLeaseRequestWithCharge(context.Background(), commands, "test", testLeaseIDs[exec], meta, charge)
+	if err != nil {
+		t.Fatalf("replay charged submit: %v", err)
+	}
+	if !second.Replayed || charges != 1 {
+		t.Fatalf("replay outcome = %#v, charges = %d, want one charge", second, charges)
+	}
+}
+
+func TestChargedAdmissionSkipsRejectedSubmissions(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newProbedExecutor(t, backend, 2, time.Second)
+	commands := []api.Command{{Action: api.ActionClick}}
+	meta := testRequestMeta("charged-denied", api.RequestKindSingle, commands)
+
+	denied := errors.New("budget denied")
+	charges := 0
+	if _, err := exec.SubmitLeaseRequestWithCharge(context.Background(), commands, "test", testLeaseIDs[exec], meta,
+		func(int) error { charges++; return denied }); !errors.Is(err, denied) {
+		t.Fatalf("denied submit error = %v, want budget denial", err)
+	}
+	if charges != 1 {
+		t.Fatalf("charges = %d, want 1", charges)
+	}
+
+	// The denied admission must not leave a request record; the same identifier
+	// is still eligible for a later accepted attempt.
+	outcome, err := exec.SubmitLeaseRequestWithCharge(context.Background(), commands, "test", testLeaseIDs[exec], meta,
+		func(int) error { charges++; return nil })
+	if err != nil {
+		t.Fatalf("accepted submit: %v", err)
+	}
+	if outcome.Status != StatusCompleted || outcome.Replayed || charges != 2 {
+		t.Fatalf("outcome = %#v, charges = %d", outcome, charges)
+	}
+}
+
+func TestChargedAdmissionChargesBatchCommandCount(t *testing.T) {
+	backend := desktopfake.New()
+	backend.SetInfo(testGeometry())
+	exec := newProbedExecutor(t, backend, 2, time.Second)
+	commands := []api.Command{{Action: api.ActionClick}, {Action: api.ActionClick}}
+	meta := testRequestMeta("charged-batch", api.RequestKindBatch, commands)
+
+	charged := 0
+	outcome, err := exec.SubmitLeaseRequestWithCharge(context.Background(), commands, "test", testLeaseIDs[exec], meta,
+		func(work int) error { charged = work; return nil })
+	if err != nil {
+		t.Fatalf("charged batch submit: %v", err)
+	}
+	if outcome.Status != StatusCompleted || charged != len(commands) {
+		t.Fatalf("outcome = %#v, charged work = %d", outcome, charged)
+	}
+}
