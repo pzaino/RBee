@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/pzaino/RBee/internal/desktop"
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 func TestNewReturnsBackend(t *testing.T) {
@@ -34,15 +35,29 @@ func TestNewReturnsBackend(t *testing.T) {
 	}
 }
 
-func TestUnsupportedOperations(t *testing.T) {
+func TestCleanupWithoutInputState(t *testing.T) {
 	backend := &Backend{}
-	ctx := context.Background()
-
-	if err := backend.Scroll(ctx, 1, 2); !errors.Is(err, desktop.ErrUnsupported) {
-		t.Fatalf("Scroll() error = %v, want ErrUnsupported", err)
-	}
-	if err := backend.Cleanup(ctx); err != nil {
+	if err := backend.Cleanup(context.Background()); err != nil {
 		t.Fatalf("Cleanup() error = %v, want nil", err)
+	}
+}
+
+func TestScrollRejectsInvalidMagnitudeBeforeDisplay(t *testing.T) {
+	t.Setenv("DISPLAY", "")
+	backend := &Backend{}
+	if err := backend.Scroll(context.Background(), 0, 0); !errors.Is(err, desktop.ErrInvalidInput) {
+		t.Fatalf("Scroll(0,0) error = %v, want ErrInvalidInput", err)
+	}
+	if err := backend.Scroll(context.Background(), api.MaxScrollMagnitudeHardLimit+1, 0); !errors.Is(err, desktop.ErrInvalidInput) {
+		t.Fatalf("Scroll over limit error = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestScrollUnavailableWithoutDisplay(t *testing.T) {
+	t.Setenv("DISPLAY", "")
+	backend := &Backend{}
+	if err := backend.Scroll(context.Background(), 0, 1); !errors.Is(err, desktop.ErrUnavailable) {
+		t.Fatalf("Scroll() error = %v, want ErrUnavailable", err)
 	}
 }
 

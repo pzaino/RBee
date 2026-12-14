@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 func TestValidateRejectsInvalidConfiguration(t *testing.T) {
@@ -71,6 +73,7 @@ func TestValidateRejectsInvalidConfiguration(t *testing.T) {
 		{name: "outcome retention zero", mutate: func(c *Config) { c.Execution.OutcomeRetention = 0 }, want: "outcome_retention"},
 		{name: "outcome capacity zero", mutate: func(c *Config) { c.Execution.OutcomeCapacity = 0 }, want: "outcome_capacity"},
 		{name: "max scroll zero", mutate: func(c *Config) { c.Execution.MaxScrollMagnitude = 0 }, want: "max_scroll_magnitude"},
+		{name: "max scroll too large", mutate: func(c *Config) { c.Execution.MaxScrollMagnitude = api.MaxScrollMagnitudeHardLimit + 1 }, want: "max_scroll_magnitude"},
 		{name: "shutdown zero", mutate: func(c *Config) { c.Execution.ShutdownTimeout = 0 }, want: "shutdown_timeout"},
 		{name: "cleanup zero", mutate: func(c *Config) { c.Execution.CleanupTimeout = 0 }, want: "cleanup_timeout"},
 		{name: "command exceeds max", mutate: func(c *Config) { c.Execution.CommandTimeout = Duration(31 * time.Second) }, want: "max_command_timeout"},

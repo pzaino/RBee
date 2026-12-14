@@ -44,6 +44,7 @@ func testServerConfig() Config {
 		MaxConcurrentRequests: 64,
 		MaxBatchCommands:      32,
 		MaxTextBytes:          8192,
+		MaxScrollMagnitude:    10,
 		CommandTimeout:        2 * time.Second,
 		AuthScheme:            "Bearer",
 		EnableV1:              true,
@@ -141,13 +142,14 @@ func newTestExecutorWithConfig(t *testing.T, backend *desktopfake.Backend, queue
 		GeometryGeneration: 1,
 	})
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:    queueCapacity,
-		CommandTimeout:   commandTimeout,
-		DesktopID:        testDesktopID,
-		LeaseDuration:    time.Minute,
-		CleanupTimeout:   time.Second,
-		OutcomeRetention: time.Minute,
-		OutcomeCapacity:  64,
+		QueueCapacity:      queueCapacity,
+		CommandTimeout:     commandTimeout,
+		DesktopID:          testDesktopID,
+		LeaseDuration:      time.Minute,
+		CleanupTimeout:     time.Second,
+		OutcomeRetention:   time.Minute,
+		OutcomeCapacity:    64,
+		MaxScrollMagnitude: 10,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
@@ -175,13 +177,14 @@ func newUnprobedExecutor(t *testing.T, backend *desktopfake.Backend) *executor.E
 		GeometryGeneration: 1,
 	})
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:    16,
-		CommandTimeout:   2 * time.Second,
-		DesktopID:        testDesktopID,
-		LeaseDuration:    time.Minute,
-		CleanupTimeout:   time.Second,
-		OutcomeRetention: time.Minute,
-		OutcomeCapacity:  64,
+		QueueCapacity:      16,
+		CommandTimeout:     2 * time.Second,
+		DesktopID:          testDesktopID,
+		LeaseDuration:      time.Minute,
+		CleanupTimeout:     time.Second,
+		OutcomeRetention:   time.Minute,
+		OutcomeCapacity:    64,
+		MaxScrollMagnitude: 10,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)

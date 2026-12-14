@@ -79,6 +79,15 @@ published artifact associated with this workspace.
   must use `SetTarget` or `NewMoveCommand`; a bare
   `api.Command{Action: api.ActionMoveMouse}` is rejected rather than moving to
   `0,0`. Explicit `0,0` remains valid.
+- V2 adds a `scroll` action with explicit signed `dx`/`dy` wheel detents. It is
+  v2-only, acts at the current pointer, and is not a DOM or pixel scroll. Both
+  fields are required, including an explicit zero, and `abs(dx)+abs(dy)` must
+  be within the configured `execution.max_scroll_magnitude` (hard ceiling
+  10000).
+- Scroll work is charged one unit per detent, so a batch costs the sum of its
+  logical costs. With the default cap of 10 and batch limit of 32, a worst-case
+  all-scroll batch costs 320 units against the default per-principal burst of
+  32 and global burst of 100. Size the burst or lower the scroll cap.
 - V2 responses carry a typed outcome with lease/instance identity and stable
   error codes. Clients must inspect it rather than assuming 2xx means success.
 - Request-ID records are bound to the originating lease; live-lease records are
@@ -103,7 +112,8 @@ Existing deployments must read [migration.md](migration.md) before upgrading.
 | Wayland | Not supported |
 | Multiple X screens/monitors | Not supported |
 | Non-ASCII type text | Not supported |
-| Held inputs/scroll | Not implemented |
+| Held inputs | Not implemented |
+| V1 scroll | Not supported; v2 `scroll` uses wheel detents |
 
 ## Release-gate remediation
 
@@ -181,6 +191,10 @@ capacity is backpressure, not permission to disable deduplication.
 - Client renewal is explicit; callers must renew before expiry or handle
   `409 lease_expired`.
 - The outcome registry is globally bounded rather than per-principal.
+- A successful wheel dispatch does not prove that the focused application
+  handled the scroll. Cancellation is observed between detents, not inside a
+  RobotGo wheel call; a partial scroll is not counted as a completed logical
+  command.
 - `staticcheck` and `shellcheck` are clean; `govulncheck` reports three
   standard-library findings fixed only in Go 1.26.12, deferred until
   coordinated CROWler migration.

@@ -67,6 +67,31 @@ type requestRecord struct {
 	done            chan struct{}
 }
 
+// requestWorkCost returns the native-work charge for one immutable command
+// set. Scroll costs one unit per detent; every other logical command costs one.
+func (e *Executor) requestWorkCost(commands []api.Command) (int, error) {
+	total := 0
+	maxInt := int(^uint(0) >> 1)
+	for i, command := range commands {
+		cost := 1
+		if command.Action == api.ActionScroll {
+			if err := command.ValidateV2WithLimits(api.Limits{MaxScrollMagnitude: e.maxScrollMagnitude}); err != nil {
+				return 0, fmt.Errorf("command %d: %w", i, err)
+			}
+			magnitude, err := api.ScrollMagnitude(command.DX, command.DY)
+			if err != nil {
+				return 0, fmt.Errorf("command %d: %w", i, err)
+			}
+			cost = magnitude
+		}
+		if total > maxInt-cost {
+			return 0, fmt.Errorf("%w: work cost overflows", api.ErrInvalidParameter)
+		}
+		total += cost
+	}
+	return total, nil
+}
+
 // SubmitLeaseRequest admits one validated job with optional request-ID
 // deduplication. A terminal recorded outcome is returned without any native
 // call. An in-flight duplicate waits for the original result rather than
@@ -87,6 +112,10 @@ func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Comman
 	}
 	if strings.TrimSpace(leaseID) == "" {
 		return Outcome{}, ErrLeaseRequired
+	}
+	workCost, err := e.requestWorkCost(commands)
+	if err != nil {
+		return Outcome{}, err
 	}
 	commands = append([]api.Command(nil), commands...)
 	var fingerprint [32]byte
@@ -186,7 +215,7 @@ func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Comman
 		return Outcome{}, ErrExecutionTimeout
 	}
 	if charge != nil {
-		if err := charge(len(commands)); err != nil {
+		if err := charge(workCost); err != nil {
 			e.mu.Unlock()
 			return Outcome{}, err
 		}

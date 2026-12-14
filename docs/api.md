@@ -132,6 +132,10 @@ enforce the same authentication, body-size, concurrency and authorization
 policy. V2 returns typed execution outcomes; v1 keeps its historical response
 shapes. When v1 is disabled, `/v1/rb` and `/v1/rb/batch` return `404 not_found`.
 `GET /v2/capabilities` reports the registered versions in `api_versions`.
+It also reports the supported action names and, for wheel scrolling, the
+`scroll_unit: "wheel_detent"` unit and the effective `max_scroll_magnitude`.
+Older clients can ignore those fields; an older server that does not advertise
+scroll remains usable for the five historical actions.
 
 ## v2 commands
 
@@ -145,14 +149,15 @@ Content-Type: application/json
 {"action":"click","x":640,"y":480,"expected_generation":2}
 ```
 
-The v2 command schema is the v1 schema plus targeted clicks and an explicit
-display-generation guard:
+The v2 command schema is the v1 schema plus targeted clicks, wheel scrolling and
+an explicit display-generation guard:
 
 | Action | Target behaviour |
 |---|---|
 | `moveMouse` | Requires explicit `x`, `y` and `expected_generation`; moves the pointer. A v2 move without both coordinates is rejected even though `0,0` is valid when present. |
 | `click` | Both `x` and `y` move and click; `expected_generation` is required. Neither coordinate clicks at the current pointer without a generation |
 | `right_click` | Same target rules as `click`, using the right button |
+| `scroll` | Requires explicit signed `dx` and `dy` wheel detents; acts at the current pointer and rejects coordinates, `value` and `expected_generation` |
 | `type` | Sends `value` to the current focus; coordinates and generation are rejected |
 | `keyTap` | Presses the allow-listed key in `value`; coordinates and generation are rejected |
 
@@ -169,6 +174,26 @@ A targeted click is one command: the move and click execute contiguously on the
 serial worker. A move failure prevents the click. If the lease, context or
 geometry changes after the move but before the click, the click is not
 dispatched and the outcome reports the known partial effect.
+
+### Scroll
+
+```json
+{"action":"scroll","dx":0,"dy":3}
+```
+
+`dx` and `dy` are signed discrete wheel detents. Positive `dx` scrolls right and
+negative `dx` left; positive `dy` scrolls down and negative `dy` up. Both fields
+are required explicitly, including an explicit zero on one axis. `abs(dx)+abs(dy)`
+must be between 1 and `execution.max_scroll_magnitude` (hard ceiling 10000).
+Scroll acts at the current pointer, does not move the pointer and does not
+change focus. The worker dispatches horizontal detents first and then vertical
+detents. A scroll command costs one native work unit per detent, not one unit
+per command. Scroll is v2-only; v1 rejects `scroll` and scroll fields.
+
+A successful native wheel dispatch does not prove that the focused application
+handled it. A cancellation or lease loss between detents stops further input and
+reports the known dispatched prefix; a failed scroll is not counted as a
+completed logical command.
 
 CSV batch example: each coordinate-dependent command needs its own generation:
 
@@ -200,8 +225,10 @@ Content-Type: application/json
 
 Batch length, whole-batch authorization, sequential execution, stop-on-failure
 and result ordering follow the v1 batch contract. The batch is charged against
-the per-principal and global rate budgets as its command count, so it cannot
-bypass work admission.
+the per-principal and global rate budgets as the sum of its logical costs: one
+unit per non-scroll command and one unit per scroll detent. Example:
+`click` + `scroll(0,3)` + `click` costs 5 units. Batch `total`, `completed` and
+`failed_index` remain logical command counts, not detent counts.
 
 A v2 batch is accepted as a whole, so a command that fails after admission does
 not change the HTTP status. A stale generation fails that command with
@@ -277,7 +304,9 @@ Index and count rules:
 - a fenced or stuck native call reports `failed_index == -1` with effect
   `unknown`, because the failing step cannot be attributed safely;
 - `partial` may have `completed == 0` when a targeted move succeeded but the
-  click was prevented; it still preserves the exact dispatched prefix.
+  click was prevented, or when some wheel detents were dispatched but the
+  scroll command did not complete; it still preserves the exact dispatched
+  prefix and never counts a partial scroll as a completed logical command.
 
 When an error envelope carries a typed outcome, its `error.code` equals the
 outcome `error_code`, and the HTTP status follows the outcome: `504` for
@@ -354,6 +383,10 @@ principal.
 - The lease header is required. Missing, malformed, expired or foreign lease
   identifiers receive `409 lease_required` or `409 lease_expired` before any
   native input.
+- Scroll fields are v2-only. V1 rejects the `scroll` action with
+  `400 invalid_action`; explicit scroll fields on any v1 command are rejected
+  as `400 invalid_request`. Scroll fields on non-scroll v2 actions are also
+  rejected.
 
 ## Success response
 
@@ -509,6 +542,10 @@ Client properties:
   desktop, instance, generation, state and expiry.
 - `WithLease` returns a copy of the client bound to the lease; the original is
   unchanged and remains safe for concurrent use across sessions.
+- `NewScrollCommand(dx, dy)` builds a v2 wheel-detent command with explicit
+  deltas. `ExecuteV2` and `ExecuteBatchV2` accept it directly; the legacy v1
+  helpers reject it locally. Use `Capabilities` to discover the deployment's
+  `max_scroll_magnitude` before choosing a magnitude.
 - `WithLeaseBinding` accepts the full lease descriptor and additionally records
   the desktop, process instance and lease generation. Command and batch
   responses must match the bound lease identity; geometry and capability
@@ -577,5 +614,7 @@ request identifier. Its commands now receive `409 lease_required` and remain
 eligible for the existing Selenium fallback. CROWler must acquire a lease, send
 `X-RBee-Lease-ID` and use a deployment with `api.enable_v1=true` before RBee
 compatibility can be claimed; it still has no replay protection until it also
-sends `X-RBee-Request-ID`. Actions not implemented by RBee, such as `scroll`,
-still receive `invalid_action`.
+sends `X-RBee-Request-ID`. The historical CROWler scroll selector/value is not
+a wheel-detent command and still receives `invalid_action`; v2 scroll is
+detent-based and v2-only. CROWler DOM/pixel scroll conversion remains a separate
+downstream design.

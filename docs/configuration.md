@@ -186,8 +186,12 @@ no direct native path.
   in-flight requests. When the table has no expired closed-lease record, a new
   identifier is rejected before any side effect; protected records are not
   silently evicted.
-- `execution.max_scroll_magnitude` remains reserved and is not enforced in
-  this revision.
+- `execution.max_scroll_magnitude` bounds `abs(dx)+abs(dy)` for one v2 scroll
+  command. The default is 10; the legal range is 1..10000. The server validates
+  single and batch requests against this value, the executor defensively
+  validates scroll commands again, and `/v2/capabilities` advertises the
+  effective limit and `scroll_unit: "wheel_detent"`. A zero standalone SDK
+  limit means only the absolute 10000 ceiling; it never disables that ceiling.
 
 A v2 `moveMouse` must carry both coordinates explicitly; `0,0` is valid only
 when both fields are present. A v1 move keeps its historical schema.

@@ -268,12 +268,16 @@ func TestChargeWorkReportsDenialStage(t *testing.T) {
 	s := newTestServer(t, desktopfake.New(), admission)
 
 	var stage string
-	charger := s.chargeWork("engine-1", &stage)
+	deniedWork := 0
+	charger := s.chargeWork("engine-1", &stage, &deniedWork)
 	if err := charger(2); !errors.Is(err, errWorkDenied) {
 		t.Fatalf("charger error = %v, want errWorkDenied", err)
 	}
 	if stage != "global" {
 		t.Fatalf("denial stage = %q, want %q", stage, "global")
+	}
+	if deniedWork != 2 {
+		t.Fatalf("denied work = %d, want 2", deniedWork)
 	}
 }
 

@@ -28,7 +28,6 @@ jobs:
           github.com:443
           api.github.com:443
           github-releases.githubusercontent.com:443
-          goreportcard.com:443
           objects.githubusercontent.com:443
           proxy.golang.org:443
           sum.golang.org:443
@@ -77,9 +76,6 @@ jobs:
 
     - name: Vet
       run: go vet ./...
-
-    - name: Go report card
-      uses: creekorful/goreportcard-action@1f35ced8cdac2cba28c9a2f2288a16aacfd507f9 # v1.0
 
 
   native-x11:

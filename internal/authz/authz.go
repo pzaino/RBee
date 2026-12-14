@@ -39,6 +39,7 @@ var actionScopes = map[api.Action]string{
 	api.ActionMoveMouse:  security.ScopeInputMouse,
 	api.ActionClick:      security.ScopeInputMouse,
 	api.ActionRightClick: security.ScopeInputMouse,
+	api.ActionScroll:     security.ScopeInputMouse,
 	api.ActionType:       security.ScopeInputKeyboard,
 	api.ActionKeyTap:     security.ScopeInputKeyboard,
 }

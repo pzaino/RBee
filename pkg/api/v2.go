@@ -103,6 +103,22 @@ func RequestFingerprint(kind string, commands []Command) [32]byte {
 			_, _ = hash.Write(buffer[:])
 		}
 		_, _ = hash.Write([]byte{generationState})
+		// Append scroll-only state so historical non-scroll fingerprints keep
+		// their existing bytes. Presence distinguishes explicit zero deltas.
+		if command.Action == ActionScroll || command.hasDX || command.hasDY {
+			presence := byte(0)
+			if command.hasDX {
+				presence |= 1
+			}
+			if command.hasDY {
+				presence |= 2
+			}
+			_, _ = hash.Write([]byte{1, presence})
+			binary.BigEndian.PutUint64(buffer[:], uint64(int64(command.DX)))
+			_, _ = hash.Write(buffer[:])
+			binary.BigEndian.PutUint64(buffer[:], uint64(int64(command.DY)))
+			_, _ = hash.Write(buffer[:])
+		}
 	}
 
 	var result [32]byte
@@ -133,15 +149,17 @@ type LeaseDescriptor struct {
 
 // Capabilities is the static management capability response.
 type Capabilities struct {
-	InstanceID      string   `json:"instance_id"`
-	DesktopID       string   `json:"desktop_id"`
-	APIVersions     []string `json:"api_versions"`
-	Actions         []string `json:"actions"`
-	PrintableASCII  bool     `json:"printable_ascii"`
-	LeaseManagement bool     `json:"lease_management"`
-	Idempotency     bool     `json:"idempotency"`
-	TargetedClick   bool     `json:"targeted_click"`
-	LiveGeometry    bool     `json:"live_geometry"`
+	InstanceID         string   `json:"instance_id"`
+	DesktopID          string   `json:"desktop_id"`
+	APIVersions        []string `json:"api_versions"`
+	Actions            []string `json:"actions"`
+	PrintableASCII     bool     `json:"printable_ascii"`
+	LeaseManagement    bool     `json:"lease_management"`
+	Idempotency        bool     `json:"idempotency"`
+	TargetedClick      bool     `json:"targeted_click"`
+	LiveGeometry       bool     `json:"live_geometry"`
+	ScrollUnit         string   `json:"scroll_unit,omitempty"`
+	MaxScrollMagnitude int      `json:"max_scroll_magnitude,omitempty"`
 }
 
 // Rect is a screen-space rectangle.

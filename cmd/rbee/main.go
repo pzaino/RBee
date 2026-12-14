@@ -89,13 +89,14 @@ func main() {
 		fatal("Failed to initialise desktop backend", err)
 	}
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:    cfg.Execution.QueueCapacity,
-		CommandTimeout:   cfg.Execution.CommandTimeout.Std(),
-		DesktopID:        cfg.Desktop.ID,
-		LeaseDuration:    cfg.Execution.LeaseDuration.Std(),
-		CleanupTimeout:   cfg.Execution.CleanupTimeout.Std(),
-		OutcomeRetention: cfg.Execution.OutcomeRetention.Std(),
-		OutcomeCapacity:  cfg.Execution.OutcomeCapacity,
+		QueueCapacity:      cfg.Execution.QueueCapacity,
+		CommandTimeout:     cfg.Execution.CommandTimeout.Std(),
+		DesktopID:          cfg.Desktop.ID,
+		LeaseDuration:      cfg.Execution.LeaseDuration.Std(),
+		CleanupTimeout:     cfg.Execution.CleanupTimeout.Std(),
+		OutcomeRetention:   cfg.Execution.OutcomeRetention.Std(),
+		OutcomeCapacity:    cfg.Execution.OutcomeCapacity,
+		MaxScrollMagnitude: cfg.Execution.MaxScrollMagnitude,
 	})
 	if err != nil {
 		fatal("Failed to initialise executor", err)
@@ -119,6 +120,7 @@ func main() {
 		MaxConcurrentRequests: cfg.Server.MaxConcurrentRequests,
 		MaxBatchCommands:      cfg.Execution.MaxBatchCommands,
 		MaxTextBytes:          cfg.Execution.MaxTextBytes,
+		MaxScrollMagnitude:    cfg.Execution.MaxScrollMagnitude,
 		CommandTimeout:        cfg.Execution.CommandTimeout.Std(),
 		AuthScheme:            authScheme,
 		EnableV1:              cfg.API.EnableV1,

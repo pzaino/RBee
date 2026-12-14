@@ -287,3 +287,90 @@ advisory risk is OPEN/DEFERRED pending coordinated CROWler migration. The
 candidate remains a loopback-core candidate, not a production release; remote
 access stays disabled until the separate deployment gates, arm64/native VDI
 evidence, CROWler migration and external CI are resolved.
+
+## D02 native scrolling
+
+This section records the bounded v2 wheel-scroll implementation on top of the
+published core. It does not alter the earlier C01–C04 evidence.
+
+| Item | Value |
+|---|---|
+| Reviewed baseline | `654795661ad9f83e0ddbc20cdfc50ee01af0109e` (`develop`) |
+| Prior published baseline | `e88e6cb7cba8debce70755bc01158c2153f9f1ed` |
+| Toolchain | Go 1.26.11, `GOTOOLCHAIN=local`; pins and modules unchanged |
+| Isolated workspace | `/media/data/opencode/rbee/d02-scroll-6547956-20261214` |
+| Test count | 409 top-level tests, 312 subtests, 0 skipped |
+| Total coverage | 80.8% |
+
+### Contract
+
+- V2-only `scroll` with signed wheel detents: positive `dx` right, negative
+  `dx` left, positive `dy` down, negative `dy` up.
+- Both `dx` and `dy` are required explicitly; explicit zero is valid, both zero
+  is rejected. `abs(dx)+abs(dy)` is bounded by the configured
+  `execution.max_scroll_magnitude` and the shared 10000 hard ceiling.
+- Horizontal detents run before vertical detents, one detent per native call.
+  Each detent rechecks context and exact lease generation. The pointer does not
+  move and focus does not change.
+- Scroll costs one work unit per detent; batch cost is the sum of logical costs.
+  A `click` + `scroll(0,3)` + `click` batch costs 5 units.
+- V1 rejects `scroll` and scroll fields. Non-scroll v2 actions reject scroll
+  fields. `GET /v2/capabilities` advertises `scroll`, `scroll_unit` and
+  `max_scroll_magnitude`; older servers without those fields remain usable.
+- `api.NewScrollCommand(dx, dy)` provides explicit SDK construction.
+  `ExecuteV2`/`ExecuteBatchV2` accept it; legacy v1 helpers reject it locally.
+
+### Native and outcome behavior
+
+- The Linux X11 adapter translates API signs to X11 buttons: `+dx` button 7,
+  `-dx` button 6, `+dy` button 5, `-dy` button 4.
+- The native fixture verifies exact press/release pairs for all four directions,
+  mixed horizontal-then-vertical order, unchanged pointer position, invalid and
+  cancelled requests producing no wheel events.
+- A partial scroll is not counted as a completed logical command. Cancellation
+  or lease loss between detents stops further input and preserves the known
+  dispatched prefix; an ambiguous detent failure is classified conservatively.
+- Workflow housekeeping removes the external Go Report Card action and its
+  `goreportcard.com` egress entry while keeping all existing pinned actions,
+  permissions, build/test/vet and native jobs.
+
+### Validation executed
+
+| Command | Result |
+|---|---|
+| `go test -count=1 ./...` | pass; 409 top-level tests, 312 subtests |
+| `go test -race -count=1 ./...` | pass |
+| `CGO_ENABLED=0 go test -count=1 ./...` | pass |
+| `go vet ./...` and `CGO_ENABLED=0 go vet ./...` | pass |
+| `go test -race -count=20 -timeout=15m ./internal/executor ./internal/server ./integration ./pkg/client ./internal/ratelimit` | pass |
+| `go build ./...` and `./autobuild.sh all` | pass |
+| `go mod tidy` and `go mod verify` | no module changes; all modules verified |
+| `staticcheck ./...` | clean |
+| `shellcheck -x` over tracked scripts | clean |
+| `govulncheck ./...` | 3 known reachable standard-library findings; no new reachable finding |
+| Native X11 fixture on isolated Xvfb amd64 | pass; exact wheel press/release pairs |
+| Live v2 SDK smoke on isolated Xvfb | pass; capabilities, lease binding, scroll, replay, mixed batch, outcome, release, post-release rejection, SIGTERM 0 |
+| Workflow YAML parse | `go.yml` and `codeql.yml` valid; no Go Report Card references remain |
+
+The native fixture was run under a manually owned Xvfb because `xvfb-run` is not
+installed in the development environment; CI retains the `xvfb-run` fixture
+command. The live smoke observed seven intended button presses and exactly one
+`replayed=true` scroll log event, with no duplicate replay input.
+
+A coverage run first hit `TestDeadlineConsumedInQueue` once: the queued job
+observed parent cancellation before the child context reported
+`DeadlineExceeded`, producing `cancelled` instead of `timeout`. The test then
+passed 50 consecutive runs and the full coverage rerun passed at 80.8% (the
+first failed run reported 80.0% before aborting). This is recorded as a rare
+pre-existing timing/context-propagation flake, not a D02 scroll failure.
+
+### D02 limitations and deferred gates
+
+- GitHub CI and CodeQL for this candidate were not run; publication is pending.
+  The reported workflow `49306373743` applies to the published `6547956`
+  baseline, not this patch, and its build job failed only at the external Go
+  Report Card step (goreportcard.com unreachable).
+- Native arm64, a real VDI image, browser/DPI qualification and CROWler
+  conversion from DOM/pixel scroll semantics remain deferred to later packages.
+- A successful X11 wheel dispatch is not application acknowledgement; the
+  native adapter cannot observe whether the focused application processed it.

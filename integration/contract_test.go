@@ -779,13 +779,14 @@ func newContractServerWithExecution(t *testing.T, auth security.Authenticator, c
 		GeometryGeneration: 1,
 	})
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:    16,
-		CommandTimeout:   2 * time.Second,
-		DesktopID:        testDesktop,
-		LeaseDuration:    time.Minute,
-		CleanupTimeout:   time.Second,
-		OutcomeRetention: time.Minute,
-		OutcomeCapacity:  64,
+		QueueCapacity:      16,
+		CommandTimeout:     2 * time.Second,
+		DesktopID:          testDesktop,
+		LeaseDuration:      time.Minute,
+		CleanupTimeout:     time.Second,
+		OutcomeRetention:   time.Minute,
+		OutcomeCapacity:    64,
+		MaxScrollMagnitude: 10,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
@@ -833,6 +834,7 @@ func tokenServerConfig() serverpkg.Config {
 		MaxConcurrentRequests: 64,
 		MaxBatchCommands:      32,
 		MaxTextBytes:          8192,
+		MaxScrollMagnitude:    10,
 		CommandTimeout:        2 * time.Second,
 		AuthScheme:            "Bearer",
 		EnableV1:              true,
@@ -1135,4 +1137,76 @@ func leaseRequest(t *testing.T, method, url, body, bearer, leaseID string, tlsCo
 		t.Fatalf("read %s %s: %v", method, url, err)
 	}
 	return resp, payload
+}
+
+func TestContractV2ScrollLifecycle(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend := newContractServer(t, fixture.auth, v2ServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	base := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	capabilities, err := base.Capabilities(context.Background())
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+	if !slices.Contains(capabilities.Actions, "scroll") ||
+		capabilities.ScrollUnit != api.ScrollUnitWheelDetent || capabilities.MaxScrollMagnitude != 10 {
+		t.Fatalf("capabilities = %#v", capabilities)
+	}
+	lease, err := base.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	leased, err := base.WithLeaseBinding(lease)
+	if err != nil {
+		t.Fatalf("WithLeaseBinding: %v", err)
+	}
+	requestID := "v2-scroll-request"
+	for i := 0; i < 2; i++ {
+		result, err := leased.ExecuteV2WithRequestID(context.Background(), api.NewScrollCommand(0, 3), requestID)
+		if err != nil {
+			t.Fatalf("ExecuteV2WithRequestID attempt %d: %v", i, err)
+		}
+		if result.Outcome == nil || result.Outcome.Status != api.OutcomeStatusCompleted ||
+			result.Outcome.Total != 1 || result.Outcome.Completed != 1 {
+			t.Fatalf("result = %#v", result)
+		}
+	}
+	outcome, err := leased.Outcome(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.Status != string(api.OutcomeStatusCompleted) || outcome.Completed != 1 || outcome.Total != 1 {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+	batch := []api.Command{
+		{Action: api.ActionClick},
+		api.NewScrollCommand(0, 3),
+		{Action: api.ActionClick},
+	}
+	batchResult, err := leased.ExecuteBatchV2(context.Background(), batch)
+	if err != nil {
+		t.Fatalf("ExecuteBatchV2: %v", err)
+	}
+	if batchResult.Status != api.StatusOK || batchResult.Outcome == nil ||
+		batchResult.Outcome.Total != 3 || batchResult.Outcome.Completed != 3 {
+		t.Fatalf("batch result = %#v", batchResult)
+	}
+	if _, err := leased.ReleaseLease(context.Background(), lease.LeaseID); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	want := []desktopfake.Operation{
+		{Name: desktopfake.OpScroll, DX: 0, DY: 1},
+		{Name: desktopfake.OpScroll, DX: 0, DY: 1},
+		{Name: desktopfake.OpScroll, DX: 0, DY: 1},
+		{Name: desktopfake.OpClick, Button: desktop.ButtonLeft},
+		{Name: desktopfake.OpScroll, DX: 0, DY: 1},
+		{Name: desktopfake.OpScroll, DX: 0, DY: 1},
+		{Name: desktopfake.OpScroll, DX: 0, DY: 1},
+		{Name: desktopfake.OpClick, Button: desktop.ButtonLeft},
+	}
+	if ops := inputOperations(backend); !slices.Equal(ops, want) {
+		t.Fatalf("operations = %#v, want %#v", ops, want)
+	}
 }

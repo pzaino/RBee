@@ -28,13 +28,14 @@ import (
 
 func testExecutorConfig(capacity int, timeout time.Duration) Config {
 	return Config{
-		QueueCapacity:    capacity,
-		CommandTimeout:   timeout,
-		DesktopID:        "vdi-test",
-		LeaseDuration:    time.Minute,
-		CleanupTimeout:   time.Second,
-		OutcomeRetention: time.Minute,
-		OutcomeCapacity:  64,
+		QueueCapacity:      capacity,
+		CommandTimeout:     timeout,
+		DesktopID:          "vdi-test",
+		LeaseDuration:      time.Minute,
+		CleanupTimeout:     time.Second,
+		OutcomeRetention:   time.Minute,
+		OutcomeCapacity:    64,
+		MaxScrollMagnitude: 10,
 	}
 }
 

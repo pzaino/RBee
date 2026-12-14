@@ -1710,3 +1710,112 @@ func TestOutcomeRemainsPrincipalWideForBoundClient(t *testing.T) {
 		t.Fatalf("outcome = %#v", outcome)
 	}
 }
+
+func TestExecuteV2Scroll(t *testing.T) {
+	var received map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/commands" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok","outcome":{"status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	result, err := c.ExecuteV2(context.Background(), api.NewScrollCommand(0, 3))
+	if err != nil {
+		t.Fatalf("ExecuteV2: %v", err)
+	}
+	if result.Outcome == nil || result.Outcome.Status != api.OutcomeStatusCompleted {
+		t.Fatalf("result = %#v", result)
+	}
+	if received["action"] != "scroll" || received["dx"] != float64(0) || received["dy"] != float64(3) {
+		t.Fatalf("wire body = %#v", received)
+	}
+}
+
+func TestLegacyClientRejectsScroll(t *testing.T) {
+	c, err := New(Config{BaseURL: "http://127.0.0.1:3000"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.Execute(context.Background(), api.NewScrollCommand(0, 1)); !errors.Is(err, api.ErrUnknownAction) {
+		t.Fatalf("v1 Execute error = %v, want ErrUnknownAction", err)
+	}
+	if _, err := c.ExecuteBatch(context.Background(), []api.Command{api.NewScrollCommand(0, 1)}); !errors.Is(err, api.ErrUnknownAction) {
+		t.Fatalf("v1 ExecuteBatch error = %v, want ErrUnknownAction", err)
+	}
+}
+
+func TestScrollCapabilitiesMetadata(t *testing.T) {
+	tests := []struct {
+		name         string
+		capabilities string
+		wantErr      bool
+	}{
+		{
+			name:         "old server without scroll",
+			capabilities: `{"instance_id":"i-1","desktop_id":"d-1","api_versions":["v2"],"actions":["moveMouse","click","right_click","type","keyTap"]}`,
+		},
+		{
+			name:         "new server with scroll",
+			capabilities: `{"instance_id":"i-1","desktop_id":"d-1","api_versions":["v2"],"actions":["moveMouse","click","right_click","scroll","type","keyTap"],"scroll_unit":"wheel_detent","max_scroll_magnitude":10}`,
+		},
+		{
+			name:         "action without metadata",
+			capabilities: `{"instance_id":"i-1","desktop_id":"d-1","api_versions":["v2"],"actions":["scroll"]}`,
+			wantErr:      true,
+		},
+		{
+			name:         "metadata without action",
+			capabilities: `{"instance_id":"i-1","desktop_id":"d-1","api_versions":["v2"],"actions":["click"],"scroll_unit":"wheel_detent","max_scroll_magnitude":10}`,
+			wantErr:      true,
+		},
+		{
+			name:         "wrong unit",
+			capabilities: `{"instance_id":"i-1","desktop_id":"d-1","api_versions":["v2"],"actions":["scroll"],"scroll_unit":"pixels","max_scroll_magnitude":10}`,
+			wantErr:      true,
+		},
+		{
+			name:         "zero maximum",
+			capabilities: `{"instance_id":"i-1","desktop_id":"d-1","api_versions":["v2"],"actions":["scroll"],"scroll_unit":"wheel_detent","max_scroll_magnitude":0}`,
+			wantErr:      true,
+		},
+		{
+			name:         "over hard maximum",
+			capabilities: `{"instance_id":"i-1","desktop_id":"d-1","api_versions":["v2"],"actions":["scroll"],"scroll_unit":"wheel_detent","max_scroll_magnitude":10001}`,
+			wantErr:      true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.capabilities)
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = c.Capabilities(context.Background())
+			if tt.wantErr {
+				if !errors.Is(err, ErrProtocol) {
+					t.Fatalf("Capabilities error = %v, want ErrProtocol", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Capabilities: %v", err)
+			}
+		})
+	}
+}

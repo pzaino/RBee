@@ -99,13 +99,14 @@ var (
 
 // Config configures one executor.
 type Config struct {
-	QueueCapacity    int
-	CommandTimeout   time.Duration
-	DesktopID        string
-	LeaseDuration    time.Duration
-	CleanupTimeout   time.Duration
-	OutcomeRetention time.Duration
-	OutcomeCapacity  int
+	QueueCapacity      int
+	CommandTimeout     time.Duration
+	DesktopID          string
+	LeaseDuration      time.Duration
+	CleanupTimeout     time.Duration
+	OutcomeRetention   time.Duration
+	OutcomeCapacity    int
+	MaxScrollMagnitude int
 }
 
 // Snapshot is a point-in-time executor state for tests and diagnostics.
@@ -162,20 +163,21 @@ type Executor struct {
 	cleanupErr     error
 	cleanupJob     *job
 
-	commandTimeout   time.Duration
-	desktopID        string
-	leaseDuration    time.Duration
-	cleanupTimeout   time.Duration
-	instanceID       string
-	lease            *leaseRecord
-	leaseTimer       *time.Timer
-	leaseGeneration  uint64
-	releasedLeases   map[string]Lease
-	releasedOrder    []string
-	outcomeRetention time.Duration
-	outcomeCapacity  int
-	requests         map[requestKey]*requestRecord
-	now              func() time.Time
+	commandTimeout     time.Duration
+	desktopID          string
+	leaseDuration      time.Duration
+	cleanupTimeout     time.Duration
+	maxScrollMagnitude int
+	instanceID         string
+	lease              *leaseRecord
+	leaseTimer         *time.Timer
+	leaseGeneration    uint64
+	releasedLeases     map[string]Lease
+	releasedOrder      []string
+	outcomeRetention   time.Duration
+	outcomeCapacity    int
+	requests           map[requestKey]*requestRecord
+	now                func() time.Time
 }
 
 // New validates its dependencies and starts the serial worker.
@@ -210,20 +212,21 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 	}
 
 	e := &Executor{
-		backend:          backend,
-		queueCapacity:    cfg.QueueCapacity,
-		state:            StateStarting,
-		workerDone:       make(chan struct{}),
-		commandTimeout:   cfg.CommandTimeout,
-		desktopID:        cfg.DesktopID,
-		leaseDuration:    cfg.LeaseDuration,
-		cleanupTimeout:   cfg.CleanupTimeout,
-		instanceID:       instanceID,
-		releasedLeases:   make(map[string]Lease),
-		outcomeRetention: cfg.OutcomeRetention,
-		outcomeCapacity:  cfg.OutcomeCapacity,
-		requests:         make(map[requestKey]*requestRecord),
-		now:              time.Now,
+		backend:            backend,
+		queueCapacity:      cfg.QueueCapacity,
+		state:              StateStarting,
+		workerDone:         make(chan struct{}),
+		commandTimeout:     cfg.CommandTimeout,
+		desktopID:          cfg.DesktopID,
+		leaseDuration:      cfg.LeaseDuration,
+		cleanupTimeout:     cfg.CleanupTimeout,
+		maxScrollMagnitude: api.EffectiveScrollLimit(cfg.MaxScrollMagnitude),
+		instanceID:         instanceID,
+		releasedLeases:     make(map[string]Lease),
+		outcomeRetention:   cfg.OutcomeRetention,
+		outcomeCapacity:    cfg.OutcomeCapacity,
+		requests:           make(map[requestKey]*requestRecord),
+		now:                time.Now,
 	}
 	e.cond = sync.NewCond(&e.mu)
 	go e.worker()
@@ -934,6 +937,8 @@ func (e *Executor) executeCommand(j *job, command api.Command) (bool, error) {
 			return true, e.backend.Click(j.ctx, desktop.ButtonRight)
 		}
 		return false, e.backend.Click(j.ctx, desktop.ButtonRight)
+	case api.ActionScroll:
+		return e.executeScroll(j, command, checkJobState)
 	case api.ActionType:
 		return false, e.backend.Type(j.ctx, command.Value)
 	case api.ActionKeyTap:
@@ -941,4 +946,57 @@ func (e *Executor) executeCommand(j *job, command api.Command) (bool, error) {
 	default:
 		return false, api.ErrUnknownAction
 	}
+}
+
+// executeScroll dispatches one wheel detent per native call, horizontal then
+// vertical. Each detent is preceded by the same context/lease check used by
+// other commands; a partial scroll does not count as a completed logical
+// command.
+func (e *Executor) executeScroll(j *job, command api.Command, checkJobState func() error) (bool, error) {
+	if err := command.ValidateV2WithLimits(api.Limits{MaxScrollMagnitude: e.maxScrollMagnitude}); err != nil {
+		return false, &preDispatchError{err: err}
+	}
+	dispatched := false
+	dispatch := func(dx, dy int) error {
+		if err := checkJobState(); err != nil {
+			return &preDispatchError{err: err, afterDispatch: dispatched}
+		}
+		if err := e.backend.Scroll(j.ctx, dx, dy); err != nil {
+			if errors.Is(err, desktop.ErrInvalidInput) || errors.Is(err, desktop.ErrUnavailable) ||
+				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				// The native backend returns these only before a wheel event.
+				return &preDispatchError{err: err, afterDispatch: dispatched}
+			}
+			return err
+		}
+		dispatched = true
+		return nil
+	}
+	horizontal := detentSign(command.DX)
+	for i := 0; i < detentCount(command.DX); i++ {
+		if err := dispatch(horizontal, 0); err != nil {
+			return dispatched, err
+		}
+	}
+	vertical := detentSign(command.DY)
+	for i := 0; i < detentCount(command.DY); i++ {
+		if err := dispatch(0, vertical); err != nil {
+			return dispatched, err
+		}
+	}
+	return dispatched, nil
+}
+
+func detentCount(value int) int {
+	if value < 0 {
+		return -value
+	}
+	return value
+}
+
+func detentSign(value int) int {
+	if value < 0 {
+		return -1
+	}
+	return 1
 }

@@ -37,6 +37,7 @@ const (
 	ActionRightClick Action = "right_click"
 	ActionType       Action = "type"
 	ActionKeyTap     Action = "keyTap"
+	ActionScroll     Action = "scroll"
 )
 
 var (
@@ -54,6 +55,14 @@ var (
 	ErrGeometryRequired = errors.New("expected geometry generation required")
 )
 
+const (
+	// MaxScrollMagnitudeHardLimit is the absolute total-detent ceiling shared
+	// by configuration, API validation and the executor.
+	MaxScrollMagnitudeHardLimit = 10000
+	// ScrollUnitWheelDetent identifies the v2 scroll unit.
+	ScrollUnitWheelDetent = "wheel_detent"
+)
+
 // Limits carries deployment limits applied to a command.
 type Limits struct {
 	// MaxTextBytes bounds the UTF-8 byte length of type text. Zero disables
@@ -61,6 +70,9 @@ type Limits struct {
 	MaxTextBytes int
 	// PrintableASCII restricts type text to bytes 0x20 through 0x7e.
 	PrintableASCII bool
+	// MaxScrollMagnitude bounds abs(dx)+abs(dy) for one scroll command. Zero
+	// means the absolute hard ceiling; it never disables that ceiling.
+	MaxScrollMagnitude int
 }
 
 // Command is one desktop command request.
@@ -69,10 +81,15 @@ type Command struct {
 	Value              string  `json:"value,omitempty"`
 	X                  int     `json:"x,omitempty"`
 	Y                  int     `json:"y,omitempty"`
+	DX                 int     `json:"dx,omitempty"`
+	DY                 int     `json:"dy,omitempty"`
 	ExpectedGeneration *uint64 `json:"expected_generation,omitempty"`
 
-	hasX bool
-	hasY bool
+	hasValue bool
+	hasX     bool
+	hasY     bool
+	hasDX    bool
+	hasDY    bool
 }
 
 // MarshalJSON preserves explicit zero target coordinates, which plain
@@ -83,18 +100,46 @@ func (c Command) MarshalJSON() ([]byte, error) {
 		Value              string  `json:"value,omitempty"`
 		X                  *int    `json:"x,omitempty"`
 		Y                  *int    `json:"y,omitempty"`
+		DX                 *int    `json:"dx,omitempty"`
+		DY                 *int    `json:"dy,omitempty"`
 		ExpectedGeneration *uint64 `json:"expected_generation,omitempty"`
 	}
 	wire := wireCommand{Action: c.Action, Value: c.Value, ExpectedGeneration: c.ExpectedGeneration}
-	if c.hasX || c.X != 0 {
-		x := c.X
-		wire.X = &x
-	}
-	if c.hasY || c.Y != 0 {
-		y := c.Y
-		wire.Y = &y
+	if c.Action == ActionScroll {
+		// Scroll deltas are explicit even when zero; unused fields stay off
+		// the wire for non-scroll commands.
+		if c.hasDX || c.DX != 0 {
+			dx := c.DX
+			wire.DX = &dx
+		}
+		if c.hasDY || c.DY != 0 {
+			dy := c.DY
+			wire.DY = &dy
+		}
+	} else {
+		if c.hasX || c.X != 0 {
+			x := c.X
+			wire.X = &x
+		}
+		if c.hasY || c.Y != 0 {
+			y := c.Y
+			wire.Y = &y
+		}
 	}
 	return json.Marshal(wire)
+}
+
+// HasScrollDeltas reports whether scroll deltas were explicitly supplied.
+func (c Command) HasScrollDeltas() bool {
+	return c.hasDX && c.hasDY
+}
+
+// SetScroll marks the command as carrying explicit positive/negative deltas.
+func (c *Command) SetScroll(dx, dy int) {
+	c.DX = dx
+	c.DY = dy
+	c.hasDX = true
+	c.hasDY = true
 }
 
 // HasTarget reports whether both target coordinates were explicitly supplied.
@@ -129,6 +174,12 @@ func (c Command) ValidateV2() error {
 
 // ValidateV2WithLimits applies v2-only requirements plus deployment limits.
 func (c Command) ValidateV2WithLimits(limits Limits) error {
+	if c.Action == ActionScroll {
+		return c.validateScrollV2(limits)
+	}
+	if c.hasDX || c.hasDY || c.DX != 0 || c.DY != 0 {
+		return fmt.Errorf("%w: scroll deltas are not supported for this action", ErrInvalidParameter)
+	}
 	if c.Action == ActionMoveMouse && !c.HasTarget() {
 		return fmt.Errorf("%w: moveMouse requires explicit x and y", ErrInvalidParameter)
 	}
@@ -144,12 +195,94 @@ func (c Command) ValidateV2WithLimits(limits Limits) error {
 	return c.ValidateWithLimits(limits)
 }
 
+func (c Command) validateScrollV2(limits Limits) error {
+	if !c.hasDX || !c.hasDY {
+		return fmt.Errorf("%w: scroll requires explicit dx and dy", ErrInvalidParameter)
+	}
+	if c.hasValue || c.Value != "" {
+		return fmt.Errorf("%w: value is not supported for scroll", ErrInvalidParameter)
+	}
+	if c.hasX || c.hasY || c.X != 0 || c.Y != 0 {
+		return fmt.Errorf("%w: coordinates are not supported for scroll", ErrInvalidParameter)
+	}
+	if c.ExpectedGeneration != nil {
+		return fmt.Errorf("%w: expected_generation is not supported for scroll", ErrInvalidParameter)
+	}
+	return ValidateScrollMagnitude(c.DX, c.DY, limits.MaxScrollMagnitude)
+}
+
 // NewMoveCommand builds a v2 move with explicit coordinates and generation.
 func NewMoveCommand(x, y int, generation uint64) Command {
 	command := Command{Action: ActionMoveMouse}
 	command.SetTarget(x, y)
 	command.SetExpectedGeneration(generation)
 	return command
+}
+
+// NewScrollCommand builds a v2 wheel-detent scroll with explicit deltas.
+func NewScrollCommand(dx, dy int) Command {
+	command := Command{Action: ActionScroll}
+	command.SetScroll(dx, dy)
+	return command
+}
+
+// EffectiveScrollLimit returns the configured limit, capped by the absolute
+// hard ceiling. Zero or an oversized configured value means the hard ceiling.
+func EffectiveScrollLimit(configured int) int {
+	if configured <= 0 || configured > MaxScrollMagnitudeHardLimit {
+		return MaxScrollMagnitudeHardLimit
+	}
+	return configured
+}
+
+// ScrollMagnitude returns abs(dx)+abs(dy) without integer overflow. It rejects
+// the minimum signed integer, both-zero deltas and any total above the hard
+// ceiling.
+func ScrollMagnitude(dx, dy int) (int, error) {
+	absDX, err := absDetent(dx)
+	if err != nil {
+		return 0, err
+	}
+	absDY, err := absDetent(dy)
+	if err != nil {
+		return 0, err
+	}
+	maxInt := int(^uint(0) >> 1)
+	if absDX > maxInt-absDY {
+		return 0, fmt.Errorf("%w: scroll magnitude overflows", ErrInvalidParameter)
+	}
+	total := absDX + absDY
+	if total == 0 {
+		return 0, fmt.Errorf("%w: scroll deltas must not both be zero", ErrInvalidParameter)
+	}
+	if total > MaxScrollMagnitudeHardLimit {
+		return 0, fmt.Errorf("%w: scroll magnitude %d exceeds %d", ErrInvalidParameter, total, MaxScrollMagnitudeHardLimit)
+	}
+	return total, nil
+}
+
+// ValidateScrollMagnitude checks the positive magnitude against the effective
+// deployment limit.
+func ValidateScrollMagnitude(dx, dy, configuredLimit int) error {
+	total, err := ScrollMagnitude(dx, dy)
+	if err != nil {
+		return err
+	}
+	if limit := EffectiveScrollLimit(configuredLimit); total > limit {
+		return fmt.Errorf("%w: scroll magnitude %d exceeds %d", ErrInvalidParameter, total, limit)
+	}
+	return nil
+}
+
+func absDetent(value int) (int, error) {
+	minInt := -int(^uint(0)>>1) - 1
+	if value == minInt {
+		return 0, fmt.Errorf("%w: scroll delta is outside the supported range", ErrInvalidParameter)
+	}
+	if value < 0 {
+		return -value, nil
+	}
+	return value, nil
 }
 
 // SetTarget marks the command as carrying an explicit target coordinate.
@@ -184,6 +317,9 @@ func (c Command) ValidateWithLimits(limits Limits) error {
 	case ActionMoveMouse, ActionClick, ActionRightClick, ActionType, ActionKeyTap:
 	default:
 		return ErrUnknownAction
+	}
+	if c.hasDX || c.hasDY || c.DX != 0 || c.DY != 0 {
+		return fmt.Errorf("%w: scroll deltas are not supported for this action", ErrInvalidParameter)
 	}
 
 	switch c.Action {
@@ -324,6 +460,7 @@ func DecodeCommand(r io.Reader) (Command, error) {
 				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
 			}
 			command.Value = value
+			command.hasValue = true
 		case "x":
 			if err := json.Unmarshal(raw, &command.X); err != nil {
 				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
@@ -334,6 +471,16 @@ func DecodeCommand(r io.Reader) (Command, error) {
 				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
 			}
 			command.hasY = true
+		case "dx":
+			if err := json.Unmarshal(raw, &command.DX); err != nil {
+				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+			}
+			command.hasDX = true
+		case "dy":
+			if err := json.Unmarshal(raw, &command.DY); err != nil {
+				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+			}
+			command.hasDY = true
 		case "expected_generation":
 			var generation uint64
 			if err := json.Unmarshal(raw, &generation); err != nil {

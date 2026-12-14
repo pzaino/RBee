@@ -104,14 +104,14 @@ func TestAuthorizeActionsMapsScopes(t *testing.T) {
 	}
 
 	all := testPrincipal([]string{testDesktop}, []string{security.ScopeInputMouse, security.ScopeInputKeyboard})
-	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick, api.ActionType, api.ActionKeyTap} {
+	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick, api.ActionScroll, api.ActionType, api.ActionKeyTap} {
 		if err := authorizer.AuthorizeActions(all, action); err != nil {
 			t.Fatalf("action %q: %v", action, err)
 		}
 	}
 
 	mouseOnly := testPrincipal([]string{testDesktop}, []string{security.ScopeInputMouse})
-	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick} {
+	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick, api.ActionScroll} {
 		if err := authorizer.AuthorizeActions(mouseOnly, action); err != nil {
 			t.Fatalf("mouse action %q: %v", action, err)
 		}
@@ -123,7 +123,7 @@ func TestAuthorizeActionsMapsScopes(t *testing.T) {
 	}
 
 	keyboardOnly := testPrincipal([]string{testDesktop}, []string{security.ScopeInputKeyboard})
-	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick} {
+	for _, action := range []api.Action{api.ActionMoveMouse, api.ActionClick, api.ActionRightClick, api.ActionScroll} {
 		if err := authorizer.AuthorizeActions(keyboardOnly, action); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("mouse action %q error = %v, want ErrForbidden", action, err)
 		}
@@ -146,7 +146,7 @@ func TestAuthorizeActionsChecksWholeBatch(t *testing.T) {
 		t.Fatalf("mixed batch error = %v, want ErrForbidden", err)
 	}
 
-	if err := authorizer.AuthorizeActions(all, "moveMouse", "scroll"); !errors.Is(err, ErrUnknownAction) {
+	if err := authorizer.AuthorizeActions(all, "moveMouse", "drag"); !errors.Is(err, ErrUnknownAction) {
 		t.Fatalf("unknown batch action error = %v, want ErrUnknownAction", err)
 	}
 	if err := authorizer.AuthorizeActions(all); !errors.Is(err, ErrForbidden) {

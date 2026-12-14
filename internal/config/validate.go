@@ -18,18 +18,19 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"github.com/pzaino/RBee/pkg/api"
 )
 
 const (
-	maxHeaderBytesLimit           = 1 << 20
-	maxBodyBytesLimit       int64 = 16 << 20
-	maxConcurrentLimit            = 1024
-	maxQueueCapacity              = 1024
-	maxTextBytesLimit             = 1 << 20
-	maxBatchCommandsLimit         = 1024
-	maxOutcomeCapacity            = 1 << 20
-	maxScrollMagnitudeLimit       = 10000
-	maxRateLimit                  = 1_000_000
+	maxHeaderBytesLimit         = 1 << 20
+	maxBodyBytesLimit     int64 = 16 << 20
+	maxConcurrentLimit          = 1024
+	maxQueueCapacity            = 1024
+	maxTextBytesLimit           = 1 << 20
+	maxBatchCommandsLimit       = 1024
+	maxOutcomeCapacity          = 1 << 20
+	maxRateLimit                = 1_000_000
 )
 
 // Validate checks ranges, enumerations and cross-field constraints.
@@ -107,8 +108,8 @@ func (c Config) Validate() error {
 	if c.Execution.OutcomeCapacity < 1 || c.Execution.OutcomeCapacity > maxOutcomeCapacity {
 		return fmt.Errorf("execution.outcome_capacity must be between 1 and %d", maxOutcomeCapacity)
 	}
-	if c.Execution.MaxScrollMagnitude < 1 || c.Execution.MaxScrollMagnitude > maxScrollMagnitudeLimit {
-		return fmt.Errorf("execution.max_scroll_magnitude must be between 1 and %d", maxScrollMagnitudeLimit)
+	if c.Execution.MaxScrollMagnitude < 1 || c.Execution.MaxScrollMagnitude > api.MaxScrollMagnitudeHardLimit {
+		return fmt.Errorf("execution.max_scroll_magnitude must be between 1 and %d", api.MaxScrollMagnitudeHardLimit)
 	}
 	if c.Execution.ShutdownTimeout.Std() <= 0 {
 		return fmt.Errorf("execution.shutdown_timeout must be positive")

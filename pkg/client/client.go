@@ -769,6 +769,20 @@ func (c *Client) validateCapabilities(capabilities api.Capabilities) error {
 	if !v2 {
 		return fmt.Errorf("%w: capabilities do not advertise v2", ErrProtocol)
 	}
+	scrollAction := false
+	for _, action := range capabilities.Actions {
+		if action == "scroll" {
+			scrollAction = true
+			break
+		}
+	}
+	scrollMetadata := capabilities.ScrollUnit != "" || capabilities.MaxScrollMagnitude != 0
+	if scrollAction || scrollMetadata {
+		if !scrollAction || capabilities.ScrollUnit != api.ScrollUnitWheelDetent ||
+			capabilities.MaxScrollMagnitude < 1 || capabilities.MaxScrollMagnitude > api.MaxScrollMagnitudeHardLimit {
+			return fmt.Errorf("%w: inconsistent scroll capabilities", ErrProtocol)
+		}
+	}
 	if c.leaseInstanceID != "" && capabilities.InstanceID != c.leaseInstanceID {
 		return fmt.Errorf("%w: capabilities instance id %q, want %q", ErrProtocol, capabilities.InstanceID, c.leaseInstanceID)
 	}

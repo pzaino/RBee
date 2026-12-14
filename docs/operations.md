@@ -210,19 +210,30 @@ Defaults:
 - global rate 100 per second, burst 100;
 - pre-authentication rate 20 per second, burst 20.
 
-A single command costs one work unit and a batch costs its command count.
-`rate_limit.burst` and `rate_limit.global_burst` must be at least the largest
-batch the deployment intends to admit. A batch larger than the available burst
-is rejected with 429 as a whole. Work is charged only when the executor accepts
-the job; rejected work and replays never consume budget. Lease control and
-outcome reconciliation use a separate fixed control budget and separate handler
-concurrency so they remain available while native work is saturated.
+A non-scroll command costs one work unit and a scroll costs one unit per wheel
+detent; a batch costs the sum of its logical costs. `rate_limit.burst` and
+`rate_limit.global_burst` must be at least the largest batch cost the deployment
+intends to admit. With the default scroll cap of 10 and default batch limit of
+32, a worst-case all-scroll batch costs 320 units, while the default
+per-principal burst is 32 and the global burst is 100. Size the burst for the
+intended workload or lower `execution.max_scroll_magnitude`. A batch larger
+than the available burst is rejected with 429 as a whole and is never split
+automatically. Work is charged only when the executor accepts the job; rejected
+work and replays never consume budget. Lease control and outcome reconciliation
+use a separate fixed control budget and separate handler concurrency so they
+remain available while native work is saturated.
 
 V2 coordinate commands require `expected_generation` from
 `GET /v2/geometry`. A v2 `moveMouse` must also carry both coordinates
 explicitly. Re-read geometry before constructing moves or targeted clicks; a
 stale generation is rejected with `409 stale_geometry`. Do not guess desktop
 offsets from browser viewport coordinates.
+
+V2 `scroll` does not use `expected_generation`; it acts at the current pointer.
+Use `{"action":"scroll","dx":0,"dy":3}` for three wheel detents down. Both
+fields are required explicitly, including an explicit zero. The effective
+maximum is advertised by `GET /v2/capabilities` as `max_scroll_magnitude` with
+`scroll_unit: "wheel_detent"`. Scroll is v2-only.
 
 The outcome registry is a hard capacity bound, not an LRU cache for live work.
 Records belonging to the live lease are never expired or evicted. Size

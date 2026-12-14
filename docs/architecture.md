@@ -17,7 +17,6 @@ Non-goals in this revision:
 - Screen capture or OCR.
 - Multiple X screens or multi-monitor coordinate translation.
 - Held keys or mouse buttons.
-- Scroll actions.
 - Unicode text expansion.
 - Remote management over an untrusted network.
 - Distributed leases or cross-replica deduplication.
@@ -110,8 +109,9 @@ The executor owns:
 one queue slot but one absolute budget for all of its steps. Steps within an
 accepted batch run contiguously; another request cannot interleave between them.
 
-Before each command step, and before each native call inside a targeted click,
-the worker checks cancellation, the absolute deadline and the lease generation.
+Before each command step, and before each native call inside a targeted click or
+each wheel detent, the worker checks cancellation, the absolute deadline and the
+lease generation.
 A coordinate-dependent v2 command also checks its expected geometry generation
 through a live read on the same worker, repeats the context and lease checks
 after that blocking read, and rechecks the generation after a move before
@@ -190,8 +190,9 @@ The pre-authentication stage keys by TCP source. After syntax, authorization,
 lease-header and request-ID checks, the executor charges native work in the same
 critical section that accepts the job:
 
-- one command = one unit;
-- one batch = its command count;
+- one non-scroll command = one unit;
+- one scroll = one unit per wheel detent;
+- one batch = the sum of its logical command costs;
 - one geometry read = one unit.
 
 The charge runs after deduplication, lease, queue and capacity checks and before

@@ -71,6 +71,7 @@ type Config struct {
 	MaxConcurrentRequests int
 	MaxBatchCommands      int
 	MaxTextBytes          int
+	MaxScrollMagnitude    int
 	CommandTimeout        time.Duration
 	AuthScheme            string
 	EnableV1              bool
@@ -79,21 +80,22 @@ type Config struct {
 // Server owns the legacy HTTP routes, the injected desktop backend, the
 // admission stages and the structured logger.
 type Server struct {
-	exec             Execution
-	admission        Admission
-	logger           *slog.Logger
-	auth             security.Authenticator
-	authScheme       string
-	authorizer       *authz.Authorizer
-	maxBodyBytes     int64
-	maxBatchCommands int
-	maxTextBytes     int
-	commandTimeout   time.Duration
-	enableV1         bool
-	slots            chan struct{}
-	controlSlots     chan struct{}
-	mux              *http.ServeMux
-	handler          http.Handler
+	exec               Execution
+	admission          Admission
+	logger             *slog.Logger
+	auth               security.Authenticator
+	authScheme         string
+	authorizer         *authz.Authorizer
+	maxBodyBytes       int64
+	maxBatchCommands   int
+	maxTextBytes       int
+	maxScrollMagnitude int
+	commandTimeout     time.Duration
+	enableV1           bool
+	slots              chan struct{}
+	controlSlots       chan struct{}
+	mux                *http.ServeMux
+	handler            http.Handler
 }
 
 // New validates the injected dependencies and builds one dedicated mux.
@@ -123,6 +125,9 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 	if cfg.MaxTextBytes < 1 {
 		return nil, fmt.Errorf("max text bytes must be positive")
 	}
+	if cfg.MaxScrollMagnitude < 1 || cfg.MaxScrollMagnitude > api.MaxScrollMagnitudeHardLimit {
+		return nil, fmt.Errorf("max scroll magnitude must be between 1 and %d", api.MaxScrollMagnitudeHardLimit)
+	}
 	if cfg.CommandTimeout <= 0 {
 		return nil, fmt.Errorf("command timeout must be positive")
 	}
@@ -132,19 +137,20 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 	}
 
 	s := &Server{
-		exec:             exec,
-		admission:        admission,
-		logger:           logger,
-		auth:             auth,
-		authScheme:       cfg.AuthScheme,
-		authorizer:       authorizer,
-		maxBodyBytes:     cfg.MaxBodyBytes,
-		maxBatchCommands: cfg.MaxBatchCommands,
-		maxTextBytes:     cfg.MaxTextBytes,
-		commandTimeout:   cfg.CommandTimeout,
-		enableV1:         cfg.EnableV1,
-		slots:            make(chan struct{}, cfg.MaxConcurrentRequests),
-		controlSlots:     make(chan struct{}, cfg.MaxConcurrentRequests),
+		exec:               exec,
+		admission:          admission,
+		logger:             logger,
+		auth:               auth,
+		authScheme:         cfg.AuthScheme,
+		authorizer:         authorizer,
+		maxBodyBytes:       cfg.MaxBodyBytes,
+		maxBatchCommands:   cfg.MaxBatchCommands,
+		maxTextBytes:       cfg.MaxTextBytes,
+		maxScrollMagnitude: cfg.MaxScrollMagnitude,
+		commandTimeout:     cfg.CommandTimeout,
+		enableV1:           cfg.EnableV1,
+		slots:              make(chan struct{}, cfg.MaxConcurrentRequests),
+		controlSlots:       make(chan struct{}, cfg.MaxConcurrentRequests),
 	}
 	s.mux = http.NewServeMux()
 	if cfg.EnableV1 {
@@ -282,7 +288,7 @@ var errWorkDenied = errors.New("work admission denied")
 // principal and global budgets once the executor has accepted the job shape,
 // deduplication state, lease and queue capacity. Nothing after the charge can
 // reject the job, so an accepted charge is never leaked.
-func (s *Server) chargeWork(principalID string, denialStage *string) executor.WorkCharger {
+func (s *Server) chargeWork(principalID string, denialStage *string, deniedWork *int) executor.WorkCharger {
 	return func(work int) error {
 		if work < 1 {
 			work = 1
@@ -290,6 +296,7 @@ func (s *Server) chargeWork(principalID string, denialStage *string) executor.Wo
 		commit, _, allowed, stage := s.admission.ReserveWork(principalID, work)
 		if !allowed {
 			*denialStage = stage
+			*deniedWork = work
 			return errWorkDenied
 		}
 		commit()
@@ -453,10 +460,11 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 		}
 	}
 	var validationErr error
+	limits := api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true, MaxScrollMagnitude: s.maxScrollMagnitude}
 	if v2 {
-		validationErr = cmd.ValidateV2WithLimits(api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true})
+		validationErr = cmd.ValidateV2WithLimits(limits)
 	} else {
-		validationErr = cmd.ValidateWithLimits(api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true})
+		validationErr = cmd.ValidateWithLimits(limits)
 	}
 	if err := validationErr; err != nil {
 		if errors.Is(err, api.ErrUnknownAction) {
@@ -498,10 +506,11 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 		return
 	}
 	var deniedStage string
-	outcome, err := s.exec.SubmitLeaseRequestWithCharge(ctx, []api.Command{cmd}, principal.ID, leaseID, meta, s.chargeWork(principal.ID, &deniedStage))
+	deniedWork := 0
+	outcome, err := s.exec.SubmitLeaseRequestWithCharge(ctx, []api.Command{cmd}, principal.ID, leaseID, meta, s.chargeWork(principal.ID, &deniedStage, &deniedWork))
 	if err != nil {
 		if errors.Is(err, errWorkDenied) {
-			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", 1)
+			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 			return
 		}
 		s.writeSubmitError(w, principal.ID, meta.ID, err)
@@ -668,10 +677,11 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 		}
 	}
 	var validationErr error
+	limits := api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true, MaxScrollMagnitude: s.maxScrollMagnitude}
 	if v2 {
-		validationErr = batch.ValidateV2WithLimits(api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true})
+		validationErr = batch.ValidateV2WithLimits(limits)
 	} else {
-		validationErr = batch.ValidateWithLimits(api.Limits{MaxTextBytes: s.maxTextBytes, PrintableASCII: true})
+		validationErr = batch.ValidateWithLimits(limits)
 	}
 	if err := validationErr; err != nil {
 		if errors.Is(err, api.ErrUnknownAction) {
@@ -716,10 +726,11 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 		return
 	}
 	var deniedStage string
-	outcome, err := s.exec.SubmitLeaseRequestWithCharge(ctx, batch.Commands, principal.ID, leaseID, meta, s.chargeWork(principal.ID, &deniedStage))
+	deniedWork := 0
+	outcome, err := s.exec.SubmitLeaseRequestWithCharge(ctx, batch.Commands, principal.ID, leaseID, meta, s.chargeWork(principal.ID, &deniedStage, &deniedWork))
 	if err != nil {
 		if errors.Is(err, errWorkDenied) {
-			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", len(batch.Commands))
+			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 			return
 		}
 		s.writeSubmitError(w, principal.ID, meta.ID, err)
@@ -1024,15 +1035,17 @@ func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logger.Debug("capabilities read", "principal", principal.ID, "versions", len(versions))
 	s.writeJSON(w, http.StatusOK, api.Capabilities{
-		InstanceID:      s.exec.InstanceID(),
-		DesktopID:       s.exec.DesktopID(),
-		APIVersions:     versions,
-		Actions:         []string{"moveMouse", "click", "right_click", "type", "keyTap"},
-		PrintableASCII:  true,
-		LeaseManagement: true,
-		Idempotency:     true,
-		TargetedClick:   true,
-		LiveGeometry:    true,
+		InstanceID:         s.exec.InstanceID(),
+		DesktopID:          s.exec.DesktopID(),
+		APIVersions:        versions,
+		Actions:            []string{"moveMouse", "click", "right_click", "scroll", "type", "keyTap"},
+		PrintableASCII:     true,
+		LeaseManagement:    true,
+		Idempotency:        true,
+		TargetedClick:      true,
+		LiveGeometry:       true,
+		ScrollUnit:         api.ScrollUnitWheelDetent,
+		MaxScrollMagnitude: s.maxScrollMagnitude,
 	})
 }
 
@@ -1124,9 +1137,10 @@ func (s *Server) geometryHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var deniedStage string
-	info, err := s.exec.GeometryWithCharge(r.Context(), s.chargeWork(principal.ID, &deniedStage))
+	deniedWork := 0
+	info, err := s.exec.GeometryWithCharge(r.Context(), s.chargeWork(principal.ID, &deniedStage, &deniedWork))
 	if errors.Is(err, errWorkDenied) {
-		s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", 1)
+		s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 		return
 	}
 	if err != nil {

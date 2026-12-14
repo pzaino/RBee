@@ -61,13 +61,14 @@ func newLeaseTestServerWithConfig(t *testing.T, backend *desktopfake.Backend, au
 		GeometryGeneration: 1,
 	})
 	exec, err := executor.New(backend, executor.Config{
-		QueueCapacity:    16,
-		CommandTimeout:   2 * time.Second,
-		DesktopID:        testDesktopID,
-		LeaseDuration:    time.Minute,
-		CleanupTimeout:   time.Second,
-		OutcomeRetention: time.Minute,
-		OutcomeCapacity:  64,
+		QueueCapacity:      16,
+		CommandTimeout:     2 * time.Second,
+		DesktopID:          testDesktopID,
+		LeaseDuration:      time.Minute,
+		CleanupTimeout:     time.Second,
+		OutcomeRetention:   time.Minute,
+		OutcomeCapacity:    64,
+		MaxScrollMagnitude: cfg.MaxScrollMagnitude,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)

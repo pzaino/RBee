@@ -110,7 +110,7 @@ list. A missing grant or scope is refused with 403 before any native call.
 
 | Action | Required scope |
 |---|---|
-| `moveMouse`, `click`, `right_click` | `input.mouse` |
+| `moveMouse`, `click`, `right_click`, `scroll` | `input.mouse` |
 | `type`, `keyTap` | `input.keyboard` |
 
 `desktop.read` and `lease.manage` protect the capability and desktop lease
@@ -138,11 +138,14 @@ capacity-denied, replay and coalesced duplicate requests never consume the
 native-work budget. A rejected request receives 429 and never reaches the
 desktop backend, and an accepted charge is never leaked by a later rejection.
 
-A single command costs one work unit and a batch costs its command count, so a
-batch cannot bypass the per-principal or global budget. The principal and global
-reservations are taken together: if the global budget denies the work, the
-principal reservation is cancelled. The configured burst must cover the largest
-batch an operator intends to admit.
+A non-scroll command costs one work unit and a scroll costs one unit per wheel
+detent, so a batch costs the sum of its logical costs and cannot bypass the
+per-principal or global budget. The principal and global reservations are taken
+together: if the global budget denies the work, the principal reservation is
+cancelled. The configured burst must cover the largest batch cost an operator
+intends to admit. With the default scroll cap of 10 and batch limit of 32, a
+worst-case all-scroll batch costs 320 units; a lower configured burst
+deliberately rejects such a batch as a whole with 429.
 
 Lease acquisition, renewal, release, status, capabilities and outcome
 reconciliation use a separate bounded control budget (5/s per principal, burst

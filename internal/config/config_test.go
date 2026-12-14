@@ -132,11 +132,12 @@ func TestFileOverridesDefaults(t *testing.T) {
 func TestEnvironmentOverridesFile(t *testing.T) {
 	path := writeConfig(t, validJSON("127.0.0.2", 4000, 20, "debug"))
 	env := envMap(map[string]string{
-		"RBEE_SERVER_HOST":           "127.0.0.3",
-		"RBEE_SERVER_PORT":           "4001",
-		"RBEE_RATE_LIMIT_PER_CLIENT": "30",
-		"RBEE_RATE_LIMIT_BURST":      "30",
-		"RBEE_LOGGING_LEVEL":         "warn",
+		"RBEE_SERVER_HOST":                    "127.0.0.3",
+		"RBEE_SERVER_PORT":                    "4001",
+		"RBEE_RATE_LIMIT_PER_CLIENT":          "30",
+		"RBEE_RATE_LIMIT_BURST":               "30",
+		"RBEE_EXECUTION_MAX_SCROLL_MAGNITUDE": "7",
+		"RBEE_LOGGING_LEVEL":                  "warn",
 	})
 
 	cfg, err := Load(LoadOptions{Path: path, LookupEnv: env})
@@ -151,6 +152,9 @@ func TestEnvironmentOverridesFile(t *testing.T) {
 	}
 	if cfg.Logging.Level != "warn" {
 		t.Fatalf("logging level = %q", cfg.Logging.Level)
+	}
+	if cfg.Execution.MaxScrollMagnitude != 7 {
+		t.Fatalf("max scroll magnitude = %d, want 7", cfg.Execution.MaxScrollMagnitude)
 	}
 }
 

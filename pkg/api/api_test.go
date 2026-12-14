@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -46,12 +47,12 @@ func TestDecodeCommandAcceptsSupportedActions(t *testing.T) {
 		{
 			name: "type",
 			body: `{"action":"type","value":"hello"}`,
-			want: Command{Action: ActionType, Value: "hello"},
+			want: Command{Action: ActionType, Value: "hello", hasValue: true},
 		},
 		{
 			name: "key tap",
 			body: `{"action":"keyTap","value":"Return"}`,
-			want: Command{Action: ActionKeyTap, Value: "Return"},
+			want: Command{Action: ActionKeyTap, Value: "Return", hasValue: true},
 		},
 		{
 			name: "client field casing",
@@ -255,7 +256,7 @@ func TestDecodeBatchAcceptsCommands(t *testing.T) {
 
 	want := []Command{
 		{Action: ActionMoveMouse, X: 1, Y: 2, hasX: true, hasY: true},
-		{Action: ActionType, Value: "hi"},
+		{Action: ActionType, Value: "hi", hasValue: true},
 	}
 	if len(batch.Commands) != len(want) {
 		t.Fatalf("commands = %#v, want %#v", batch.Commands, want)
@@ -463,5 +464,162 @@ func TestBatchV2RejectsMoveWithoutCoordinates(t *testing.T) {
 	}
 	if err := batch.ValidateV2(); !errors.Is(err, ErrInvalidParameter) {
 		t.Fatalf("ValidateV2 error = %v, want ErrInvalidParameter", err)
+	}
+}
+
+func TestScrollRoundTripPreservesExplicitPresence(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  Command
+	}{
+		{name: "positive and negative", cmd: NewScrollCommand(3, -2)},
+		{name: "explicit zero x", cmd: NewScrollCommand(0, 3)},
+		{name: "explicit zero y", cmd: NewScrollCommand(-2, 0)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := json.Marshal(tt.cmd)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if !strings.Contains(string(body), `"dx":`) || !strings.Contains(string(body), `"dy":`) {
+				t.Fatalf("serialized scroll = %s, want both deltas", body)
+			}
+			decoded, err := DecodeCommand(bytes.NewReader(body))
+			if err != nil {
+				t.Fatalf("DecodeCommand: %v", err)
+			}
+			if decoded.Action != ActionScroll || !decoded.HasScrollDeltas() || decoded.DX != tt.cmd.DX || decoded.DY != tt.cmd.DY {
+				t.Fatalf("decoded = %#v", decoded)
+			}
+			if err := decoded.ValidateV2WithLimits(Limits{MaxScrollMagnitude: 10}); err != nil {
+				t.Fatalf("ValidateV2WithLimits: %v", err)
+			}
+		})
+	}
+}
+
+func TestScrollRejectsMalformedInput(t *testing.T) {
+	bodies := []string{
+		`{"action":"scroll"}`,
+		`{"action":"scroll","dx":1}`,
+		`{"action":"scroll","dy":1}`,
+		`{"action":"scroll","dx":0,"dy":0}`,
+		`{"action":"scroll","dx":null,"dy":1}`,
+		`{"action":"scroll","dx":1.0,"dy":1}`,
+		`{"action":"scroll","dx":"1","dy":1}`,
+		`{"action":"scroll","dx":true,"dy":1}`,
+		`{"action":"scroll","dx":1,"dx":2,"dy":1}`,
+		`{"action":"scroll","dx":1,"dy":1,"unknown":0}`,
+		`{"action":"scroll","dx":1,"dy":1} trailing`,
+		`{"action":"scroll","dx":1,"dy":1,"x":0}`,
+		`{"action":"scroll","dx":1,"dy":1,"y":0}`,
+		`{"action":"scroll","dx":1,"dy":1,"value":""}`,
+		`{"action":"scroll","dx":1,"dy":1,"expected_generation":0}`,
+	}
+	for _, body := range bodies {
+		command, err := DecodeCommand(strings.NewReader(body))
+		if err == nil {
+			err = command.ValidateV2WithLimits(Limits{MaxScrollMagnitude: 10})
+		}
+		if err == nil {
+			t.Fatalf("body %s was accepted", body)
+		}
+	}
+}
+
+func TestScrollMagnitudeLimitsAndOverflow(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	minInt := -maxInt - 1
+	tests := []struct {
+		name    string
+		dx, dy  int
+		limit   int
+		wantErr bool
+	}{
+		{name: "exact limit", dx: 5, dy: 0, limit: 5},
+		{name: "axis sum", dx: 4, dy: -1, limit: 5},
+		{name: "over limit", dx: 6, dy: 0, limit: 5, wantErr: true},
+		{name: "sum over limit", dx: 3, dy: 3, limit: 5, wantErr: true},
+		{name: "both zero", dx: 0, dy: 0, limit: 5, wantErr: true},
+		{name: "hard limit exact", dx: MaxScrollMagnitudeHardLimit, dy: 0, limit: 0},
+		{name: "over hard limit", dx: MaxScrollMagnitudeHardLimit + 1, dy: 0, limit: 0, wantErr: true},
+		{name: "max int", dx: 0, dy: maxInt, limit: 0, wantErr: true},
+		{name: "min int", dx: minInt, dy: 0, limit: 0, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := NewScrollCommand(tt.dx, tt.dy)
+			err := cmd.ValidateV2WithLimits(Limits{MaxScrollMagnitude: tt.limit})
+			if tt.wantErr {
+				if !errors.Is(err, ErrInvalidParameter) {
+					t.Fatalf("error = %v, want ErrInvalidParameter", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateV2WithLimits: %v", err)
+			}
+		})
+	}
+}
+
+func TestScrollFieldsRejectedOnNonScrollActions(t *testing.T) {
+	for _, action := range []Action{ActionMoveMouse, ActionClick, ActionRightClick, ActionType, ActionKeyTap} {
+		body := fmt.Sprintf(`{"action":%q,"dx":0,"dy":0}`, action)
+		command, err := DecodeCommand(strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("%s decode: %v", action, err)
+		}
+		if err := command.ValidateWithLimits(Limits{}); !errors.Is(err, ErrInvalidParameter) {
+			t.Fatalf("%s v1 validation = %v, want ErrInvalidParameter", action, err)
+		}
+		if err := command.ValidateV2WithLimits(Limits{}); !errors.Is(err, ErrInvalidParameter) {
+			t.Fatalf("%s v2 validation = %v, want ErrInvalidParameter", action, err)
+		}
+	}
+	direct := Command{Action: ActionClick, DX: 1, DY: 2}
+	if err := direct.ValidateV2(); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("direct literal validation = %v, want ErrInvalidParameter", err)
+	}
+	body, err := json.Marshal(direct)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if strings.Contains(string(body), `"dx"`) || strings.Contains(string(body), `"dy"`) {
+		t.Fatalf("non-scroll marshal emitted scroll fields: %s", body)
+	}
+}
+
+func TestScrollIsV2Only(t *testing.T) {
+	command := NewScrollCommand(1, 0)
+	if err := command.Validate(); !errors.Is(err, ErrUnknownAction) {
+		t.Fatalf("v1 validation = %v, want ErrUnknownAction", err)
+	}
+	decoded, err := DecodeCommand(strings.NewReader(`{"action":"scroll","dx":1,"dy":0}`))
+	if err != nil {
+		t.Fatalf("DecodeCommand: %v", err)
+	}
+	if err := decoded.ValidateWithLimits(Limits{}); !errors.Is(err, ErrUnknownAction) {
+		t.Fatalf("decoded v1 validation = %v, want ErrUnknownAction", err)
+	}
+}
+
+func TestScrollFingerprintTracksDeltasAndPresence(t *testing.T) {
+	base := RequestFingerprint(RequestKindV2Single, []Command{NewScrollCommand(1, 2)})
+	for _, command := range []Command{
+		NewScrollCommand(1, 3),
+		NewScrollCommand(2, 1),
+		NewScrollCommand(0, 2),
+		NewScrollCommand(-1, 2),
+	} {
+		if got := RequestFingerprint(RequestKindV2Single, []Command{command}); got == base {
+			t.Fatalf("fingerprint collision for %#v", command)
+		}
+	}
+	absent := Command{Action: ActionScroll, DX: 0, DY: 2}
+	explicit := NewScrollCommand(0, 2)
+	if RequestFingerprint(RequestKindV2Single, []Command{absent}) == RequestFingerprint(RequestKindV2Single, []Command{explicit}) {
+		t.Fatal("explicit zero presence did not affect the fingerprint")
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/pzaino/RBee/internal/desktop"
+	"github.com/pzaino/RBee/pkg/api"
 
 	"github.com/robotn/xgb"
 	"github.com/robotn/xgb/xproto"
@@ -96,10 +97,148 @@ func TestNativeX11Fixture(t *testing.T) {
 		t.Fatalf("typed text = %q, want %q", text, "hello 123")
 	}
 
+	drainEvents(conn)
+	if err := backend.Move(ctx, desktop.Point{X: 50, Y: 50}); err != nil {
+		t.Fatalf("Move before scroll: %v", err)
+	}
+	before, err := backend.Position(ctx)
+	if err != nil {
+		t.Fatalf("Position before scroll: %v", err)
+	}
+	scrollCases := []struct {
+		name string
+		dx   int
+		dy   int
+		want []wheelEvent
+	}{
+		{name: "down", dy: 1, want: wheelEvents(5, 1)},
+		{name: "up", dy: -1, want: wheelEvents(4, 1)},
+		{name: "right", dx: 1, want: wheelEvents(7, 1)},
+		{name: "left", dx: -1, want: wheelEvents(6, 1)},
+		{name: "horizontal then vertical", dx: 2, dy: -3, want: append(wheelEvents(7, 2), wheelEvents(4, 3)...)},
+		{name: "default deployment maximum", dy: 10, want: wheelEvents(5, 10)},
+	}
+	for _, tc := range scrollCases {
+		if err := backend.Scroll(ctx, tc.dx, tc.dy); err != nil {
+			t.Fatalf("Scroll %s: %v", tc.name, err)
+		}
+		if !waitForWheelEvents(conn, tc.want, 2*time.Second) {
+			t.Fatalf("Scroll %s did not produce the expected wheel press/release sequence", tc.name)
+		}
+	}
+	after, err := backend.Position(ctx)
+	if err != nil {
+		t.Fatalf("Position after scroll: %v", err)
+	}
+	if before != after {
+		t.Fatalf("scroll moved pointer from %#v to %#v", before, after)
+	}
+	if err := backend.Scroll(ctx, 0, 0); !errors.Is(err, desktop.ErrInvalidInput) {
+		t.Fatalf("Scroll(0,0) error = %v, want ErrInvalidInput", err)
+	}
+	if err := backend.Scroll(ctx, api.MaxScrollMagnitudeHardLimit+1, 0); !errors.Is(err, desktop.ErrInvalidInput) {
+		t.Fatalf("Scroll over hard limit error = %v, want ErrInvalidInput", err)
+	}
+	if hasWheelEvents(conn, 100*time.Millisecond) {
+		t.Fatal("invalid scroll produced wheel events")
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := backend.Scroll(cancelled, 0, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Scroll error = %v, want context.Canceled", err)
+	}
+	if hasWheelEvents(conn, 100*time.Millisecond) {
+		t.Fatal("cancelled scroll produced wheel events")
+	}
+
 	if err := backend.Cleanup(ctx); err != nil {
 		t.Fatalf("Cleanup: %v", err)
 	}
 	_ = window
+}
+
+type wheelEvent struct {
+	press  bool
+	button uint8
+}
+
+func wheelEvents(button uint8, count int) []wheelEvent {
+	events := make([]wheelEvent, 0, count*2)
+	for i := 0; i < count; i++ {
+		events = append(events, wheelEvent{press: true, button: button}, wheelEvent{press: false, button: button})
+	}
+	return events
+}
+
+func waitForWheelEvents(conn *xgb.Conn, want []wheelEvent, timeout time.Duration) bool {
+	got := make([]wheelEvent, 0, len(want))
+	deadline := time.Now().Add(timeout)
+	for len(got) < len(want) && time.Now().Before(deadline) {
+		event, xerr := conn.PollForEvent()
+		if xerr != nil {
+			return false
+		}
+		if event == nil {
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		switch typed := event.(type) {
+		case xproto.ButtonPressEvent:
+			got = append(got, wheelEvent{press: true, button: uint8(typed.Detail)})
+		case xproto.ButtonReleaseEvent:
+			got = append(got, wheelEvent{press: false, button: uint8(typed.Detail)})
+		}
+	}
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasWheelEvents(conn *xgb.Conn, window time.Duration) bool {
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
+		event, xerr := conn.PollForEvent()
+		if xerr != nil {
+			return false
+		}
+		if event == nil {
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		switch event.(type) {
+		case xproto.ButtonPressEvent, xproto.ButtonReleaseEvent:
+			return true
+		}
+	}
+	return false
+}
+
+func drainEvents(conn *xgb.Conn) {
+	// Give asynchronous X events from the click/key phase a short quiet window
+	// before starting the wheel assertions.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	quietSince := time.Now()
+	for time.Now().Before(deadline) {
+		event, xerr := conn.PollForEvent()
+		if xerr != nil {
+			return
+		}
+		if event == nil {
+			if time.Since(quietSince) >= 20*time.Millisecond {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+			continue
+		}
+		quietSince = time.Now()
+	}
 }
 
 func startKeyReceiver(t *testing.T) (*xgb.Conn, xproto.Window) {
@@ -120,7 +259,7 @@ func startKeyReceiver(t *testing.T) (*xgb.Conn, xproto.Window) {
 	xproto.ChangeWindowAttributes(conn, window,
 		xproto.CwBackPixel|xproto.CwEventMask,
 		[]uint32{0xffffff, xproto.EventMaskKeyPress | xproto.EventMaskButtonPress |
-			xproto.EventMaskStructureNotify | xproto.EventMaskExposure})
+			xproto.EventMaskButtonRelease | xproto.EventMaskStructureNotify | xproto.EventMaskExposure})
 	if err := xproto.MapWindowChecked(conn, window).Check(); err != nil {
 		conn.Close()
 		t.Fatalf("map window: %v", err)

@@ -116,11 +116,39 @@ func (b *Backend) Click(ctx context.Context, button desktop.Button) error {
 	return nil
 }
 
-func (b *Backend) Scroll(ctx context.Context, _, _ int) error {
+// Scroll sends signed wheel detents. API units are discrete wheel detents:
+// positive dx right, negative dx left, positive dy down, negative dy up.
+// RobotGo's X11 implementation uses the opposite sign for both axes.
+func (b *Backend) Scroll(ctx context.Context, dx, dy int) error {
+	if err := api.ValidateScrollMagnitude(dx, dy, api.MaxScrollMagnitudeHardLimit); err != nil {
+		return fmt.Errorf("%w: %v", desktop.ErrInvalidInput, err)
+	}
+	if _, err := b.refresh(ctx); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return desktop.ErrUnsupported
+	for dx != 0 || dy != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		switch {
+		case dx > 0:
+			robotgo.Scroll(-1, 0)
+			dx--
+		case dx < 0:
+			robotgo.Scroll(1, 0)
+			dx++
+		case dy > 0:
+			robotgo.Scroll(0, -1)
+			dy--
+		case dy < 0:
+			robotgo.Scroll(0, 1)
+			dy++
+		}
+	}
+	return nil
 }
 
 func (b *Backend) Type(ctx context.Context, text string) error {

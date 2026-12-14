@@ -19,6 +19,7 @@ input are not supported.
   generation fencing.
 - Bounded request-ID deduplication with authoritative outcome retention.
 - Target clicks that move and click as one logical command.
+- V2 wheel-detent scrolling with explicit signed deltas and configured limits.
 - Bearer-token, TLS bearer-token and mTLS security profiles.
 - Three-stage admission with per-principal and global work budgets.
 - Strict configuration and credential parsing, including duplicate-key rejection.
