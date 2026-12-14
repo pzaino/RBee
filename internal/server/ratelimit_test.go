@@ -433,3 +433,34 @@ func TestConcurrentReplayChargesWorkOnce(t *testing.T) {
 		t.Fatalf("backend operations = %d, want one execution for the replayed request", len(ops))
 	}
 }
+
+func TestReplayAfterNativeBudgetExhausted(t *testing.T) {
+	limits, err := ratelimit.New(ratelimit.Config{
+		PreAuthPerSecond:      rate.Limit(1_000_000),
+		PreAuthBurst:          1000,
+		PerPrincipalPerSecond: rate.Limit(0.000001),
+		PerPrincipalBurst:     1,
+		GlobalPerSecond:       rate.Limit(1_000_000),
+		GlobalBurst:           1000,
+	})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+	backend := desktopfake.New()
+	s := newTestServerWithAuth(t, backend, limits, security.AuthenticatorFunc(allowAuthenticator))
+	leaseID := testLeaseFor(t, s, "test-principal")
+
+	first := serveRequestID(t, s, http.MethodPost, "/v1/rb", `{"action":"click"}`, "token", leaseID, "replay-after-exhaustion")
+	if first.Code != http.StatusOK {
+		t.Fatalf("first status = %d, body = %s", first.Code, first.Body.String())
+	}
+	// The per-principal burst was one, so a new unique request would now be
+	// rejected. Replaying the recorded identifier must still succeed.
+	second := serveRequestID(t, s, http.MethodPost, "/v1/rb", `{"action":"click"}`, "token", leaseID, "replay-after-exhaustion")
+	if second.Code != http.StatusOK {
+		t.Fatalf("replay status = %d, body = %s, want 200", second.Code, second.Body.String())
+	}
+	if ops := inputOperations(backend); len(ops) != 1 {
+		t.Fatalf("backend operations = %d, want one replay-free execution", len(ops))
+	}
+}

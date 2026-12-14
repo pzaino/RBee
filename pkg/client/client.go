@@ -82,10 +82,13 @@ type Config struct {
 
 // Client is a typed RBee API client. It is safe for concurrent use.
 type Client struct {
-	baseURL     string
-	httpClient  *http.Client
-	bearerToken string
-	leaseID     string
+	baseURL         string
+	httpClient      *http.Client
+	bearerToken     string
+	leaseID         string
+	leaseInstanceID string
+	leaseDesktopID  string
+	leaseGeneration uint64
 }
 
 // APIError is a structured error returned by RBee. StatusCode is the HTTP
@@ -239,7 +242,7 @@ func (c *Client) ExecuteV2WithRequestID(ctx context.Context, command api.Command
 	if err := validateOutcomeFields(*result.Outcome); err != nil {
 		return api.Result{}, err
 	}
-	if err := validateOutcomeIdentity(*result.Outcome, c.leaseID, 1, requestID); err != nil {
+	if err := c.validateOutcomeIdentity(*result.Outcome, 1, requestID); err != nil {
 		return api.Result{}, err
 	}
 	if result.Outcome.Status != api.OutcomeStatusCompleted {
@@ -277,7 +280,7 @@ func (c *Client) ExecuteBatchV2WithRequestID(ctx context.Context, commands []api
 	if err := validateOutcomeFields(*result.Outcome); err != nil {
 		return api.BatchResult{}, err
 	}
-	if err := validateOutcomeIdentity(*result.Outcome, c.leaseID, len(commands), requestID); err != nil {
+	if err := c.validateOutcomeIdentity(*result.Outcome, len(commands), requestID); err != nil {
 		return api.BatchResult{}, err
 	}
 	if err := validateBatchOutcomeConsistency(result); err != nil {
@@ -365,8 +368,8 @@ func (c *Client) Geometry(ctx context.Context) (api.DesktopGeometry, error) {
 	if err := c.request(ctx, http.MethodGet, geometryPath, nil, &geometry, ""); err != nil {
 		return api.DesktopGeometry{}, err
 	}
-	if geometry.DesktopID == "" || geometry.DisplayBounds.Width <= 0 || geometry.DisplayBounds.Height <= 0 {
-		return api.DesktopGeometry{}, fmt.Errorf("%w: invalid geometry response", ErrProtocol)
+	if err := c.validateGeometry(geometry); err != nil {
+		return api.DesktopGeometry{}, err
 	}
 	return geometry, nil
 }
@@ -377,8 +380,8 @@ func (c *Client) Capabilities(ctx context.Context) (api.Capabilities, error) {
 	if err := c.request(ctx, http.MethodGet, capabilitiesPath, nil, &capabilities, ""); err != nil {
 		return api.Capabilities{}, err
 	}
-	if len(capabilities.APIVersions) == 0 || capabilities.DesktopID == "" {
-		return api.Capabilities{}, fmt.Errorf("%w: invalid capabilities response", ErrProtocol)
+	if err := c.validateCapabilities(capabilities); err != nil {
+		return api.Capabilities{}, err
 	}
 	return capabilities, nil
 }
@@ -394,7 +397,30 @@ func (c *Client) WithLease(leaseID string) (*Client, error) {
 		return nil, err
 	}
 	copy := *c
+	if copy.leaseID != leaseID {
+		// Rebinding to a different lease invalidates any descriptor identity.
+		copy.leaseInstanceID = ""
+		copy.leaseDesktopID = ""
+		copy.leaseGeneration = 0
+	}
 	copy.leaseID = leaseID
+	return &copy, nil
+}
+
+// WithLeaseBinding returns a copy bound to the full lease descriptor. The
+// lease, instance, desktop and generation are recorded so typed outcomes,
+// geometry and capabilities can be checked for a restart or cross-desktop
+// mismatch. WithLease remains available for callers that only hold the lease
+// identifier.
+func (c *Client) WithLeaseBinding(lease api.LeaseDescriptor) (*Client, error) {
+	if err := validateLeaseDescriptor(lease, lease.LeaseID, "leased"); err != nil {
+		return nil, err
+	}
+	copy := *c
+	copy.leaseID = lease.LeaseID
+	copy.leaseInstanceID = lease.InstanceID
+	copy.leaseDesktopID = lease.DesktopID
+	copy.leaseGeneration = lease.Generation
 	return &copy, nil
 }
 
@@ -447,6 +473,9 @@ func (c *Client) Outcome(ctx context.Context, requestID string) (api.RequestOutc
 	if err := validateRequestOutcome(outcome, requestID, status); err != nil {
 		return api.RequestOutcome{}, err
 	}
+	// Outcome lookup is principal-wide: the authenticated principal may
+	// reconcile a record from any lease it owned. The server enforces
+	// ownership, while command and batch responses remain lease-bound.
 	return outcome, nil
 }
 
@@ -641,7 +670,7 @@ func validateOutcomeFields(outcome api.ExecutionOutcome) error {
 		if outcome.Effect != api.OutcomeEffectDispatched {
 			return fmt.Errorf("%w: completed outcome has effect %q", ErrProtocol, outcome.Effect)
 		}
-		if outcome.Completed != outcome.Total {
+		if outcome.Total <= 0 || outcome.Completed != outcome.Total {
 			return fmt.Errorf("%w: completed outcome counts %d/%d", ErrProtocol, outcome.Completed, outcome.Total)
 		}
 		if outcome.FailedIndex != -1 {
@@ -672,17 +701,79 @@ func validateOutcomeFields(outcome api.ExecutionOutcome) error {
 	return nil
 }
 
-// validateOutcomeIdentity binds a typed outcome to the client's lease, the
-// submitted command count and the request identifier that was sent.
-func validateOutcomeIdentity(outcome api.ExecutionOutcome, leaseID string, total int, requestID string) error {
-	if outcome.LeaseID != leaseID {
-		return fmt.Errorf("%w: outcome lease id %q, want %q", ErrProtocol, outcome.LeaseID, leaseID)
+// validateOutcomeIdentity binds a typed outcome to the client's bound lease
+// identity, the submitted command count and the request identifier that was
+// sent. Instance and generation checks apply only to a descriptor-bound client.
+func (c *Client) validateOutcomeIdentity(outcome api.ExecutionOutcome, total int, requestID string) error {
+	if outcome.LeaseID != c.leaseID {
+		return fmt.Errorf("%w: outcome lease id %q, want %q", ErrProtocol, outcome.LeaseID, c.leaseID)
+	}
+	if c.leaseInstanceID != "" && outcome.InstanceID != c.leaseInstanceID {
+		return fmt.Errorf("%w: outcome instance id %q, want %q", ErrProtocol, outcome.InstanceID, c.leaseInstanceID)
+	}
+	if c.leaseGeneration != 0 && outcome.LeaseGeneration != c.leaseGeneration {
+		return fmt.Errorf("%w: outcome lease generation %d, want %d", ErrProtocol, outcome.LeaseGeneration, c.leaseGeneration)
 	}
 	if outcome.Total != total {
 		return fmt.Errorf("%w: outcome total %d, want %d", ErrProtocol, outcome.Total, total)
 	}
-	if requestID != "" && outcome.RequestID != requestID {
+	if requestID == "" {
+		if outcome.RequestID != "" {
+			return fmt.Errorf("%w: unexpected outcome request id %q", ErrProtocol, outcome.RequestID)
+		}
+	} else if outcome.RequestID != requestID {
 		return fmt.Errorf("%w: outcome request id %q, want %q", ErrProtocol, outcome.RequestID, requestID)
+	}
+	return nil
+}
+
+// validateGeometry checks the live geometry identity and bounds. A
+// descriptor-bound client also verifies the instance and desktop.
+func (c *Client) validateGeometry(geometry api.DesktopGeometry) error {
+	if geometry.DesktopID == "" || geometry.InstanceID == "" || geometry.GeometryGeneration == 0 {
+		return fmt.Errorf("%w: geometry has no instance identity", ErrProtocol)
+	}
+	if geometry.DisplayBounds.Width <= 0 || geometry.DisplayBounds.Height <= 0 {
+		return fmt.Errorf("%w: geometry bounds %dx%d", ErrProtocol, geometry.DisplayBounds.Width, geometry.DisplayBounds.Height)
+	}
+	if geometry.DisplayBounds.X < 0 || geometry.DisplayBounds.Y < 0 {
+		return fmt.Errorf("%w: geometry origin %d,%d", ErrProtocol, geometry.DisplayBounds.X, geometry.DisplayBounds.Y)
+	}
+	maxInt := int(^uint(0) >> 1)
+	if geometry.DisplayBounds.X > maxInt-geometry.DisplayBounds.Width ||
+		geometry.DisplayBounds.Y > maxInt-geometry.DisplayBounds.Height {
+		return fmt.Errorf("%w: geometry bounds overflow", ErrProtocol)
+	}
+	if c.leaseInstanceID != "" && geometry.InstanceID != c.leaseInstanceID {
+		return fmt.Errorf("%w: geometry instance id %q, want %q", ErrProtocol, geometry.InstanceID, c.leaseInstanceID)
+	}
+	if c.leaseDesktopID != "" && geometry.DesktopID != c.leaseDesktopID {
+		return fmt.Errorf("%w: geometry desktop id %q, want %q", ErrProtocol, geometry.DesktopID, c.leaseDesktopID)
+	}
+	return nil
+}
+
+// validateCapabilities checks the advertised identity and API versions. A
+// descriptor-bound client also verifies the instance and desktop.
+func (c *Client) validateCapabilities(capabilities api.Capabilities) error {
+	if capabilities.DesktopID == "" || capabilities.InstanceID == "" || len(capabilities.APIVersions) == 0 {
+		return fmt.Errorf("%w: capabilities have no instance identity", ErrProtocol)
+	}
+	v2 := false
+	for _, version := range capabilities.APIVersions {
+		if version == "v2" {
+			v2 = true
+			break
+		}
+	}
+	if !v2 {
+		return fmt.Errorf("%w: capabilities do not advertise v2", ErrProtocol)
+	}
+	if c.leaseInstanceID != "" && capabilities.InstanceID != c.leaseInstanceID {
+		return fmt.Errorf("%w: capabilities instance id %q, want %q", ErrProtocol, capabilities.InstanceID, c.leaseInstanceID)
+	}
+	if c.leaseDesktopID != "" && capabilities.DesktopID != c.leaseDesktopID {
+		return fmt.Errorf("%w: capabilities desktop id %q, want %q", ErrProtocol, capabilities.DesktopID, c.leaseDesktopID)
 	}
 	return nil
 }
@@ -694,7 +785,7 @@ func (c *Client) validateExecutionError(err error, total int, requestID string) 
 	if !errors.As(err, &apiErr) || apiErr.Outcome == nil {
 		return err
 	}
-	if identityErr := validateOutcomeIdentity(*apiErr.Outcome, c.leaseID, total, requestID); identityErr != nil {
+	if identityErr := c.validateOutcomeIdentity(*apiErr.Outcome, total, requestID); identityErr != nil {
 		return identityErr
 	}
 	return err
@@ -731,6 +822,9 @@ func validateBatchOutcomeConsistency(result api.BatchResult) error {
 		if outcome.FailedIndex != failedIndex || outcome.Completed != failedIndex {
 			return fmt.Errorf("%w: batch outcome index %d completed %d, want failed index %d", ErrProtocol, outcome.FailedIndex, outcome.Completed, failedIndex)
 		}
+		if item := result.Results[failedIndex]; item.Error == nil || item.Error.Code != outcome.ErrorCode {
+			return fmt.Errorf("%w: failed batch result code does not match outcome %q", ErrProtocol, outcome.ErrorCode)
+		}
 	}
 	return nil
 }
@@ -738,6 +832,36 @@ func validateBatchOutcomeConsistency(result api.BatchResult) error {
 func (c *Client) requireLease() error {
 	if strings.TrimSpace(c.leaseID) == "" {
 		return ErrLeaseRequired
+	}
+	return nil
+}
+
+// validateOutcomeHTTPStatus checks that a typed error outcome is paired with
+// the documented HTTP status.
+func validateOutcomeHTTPStatus(status int, outcome api.ExecutionOutcome) error {
+	if outcome.Status == api.OutcomeStatusCompleted {
+		return fmt.Errorf("%w: error envelope carries a completed outcome", ErrProtocol)
+	}
+	expected := http.StatusInternalServerError
+	switch outcome.Status {
+	case api.OutcomeStatusTimeout:
+		expected = http.StatusGatewayTimeout
+	case api.OutcomeStatusCancelled, api.OutcomeStatusUnavailable:
+		expected = http.StatusServiceUnavailable
+	case api.OutcomeStatusFailed:
+		switch outcome.ErrorCode {
+		case api.ErrorStaleGeometry, api.ErrorLeaseExpired:
+			expected = http.StatusConflict
+		case api.ErrorInvalidRequest:
+			expected = http.StatusBadRequest
+		case api.ErrorUnavailable:
+			expected = http.StatusServiceUnavailable
+		case api.ErrorExecutionTimeout:
+			expected = http.StatusGatewayTimeout
+		}
+	}
+	if status != expected {
+		return fmt.Errorf("%w: outcome %q/%q returned HTTP %d, want %d", ErrProtocol, outcome.Status, outcome.ErrorCode, status, expected)
 	}
 	return nil
 }
@@ -750,6 +874,12 @@ func newAPIError(resp *http.Response, data []byte) error {
 		if envelope.Outcome != nil {
 			if err := validateOutcomeFields(*envelope.Outcome); err != nil {
 				return fmt.Errorf("%w: invalid error outcome: %v", ErrProtocol, err)
+			}
+			if envelope.Outcome.ErrorCode != "" && envelope.Outcome.ErrorCode != envelope.Error.Code {
+				return fmt.Errorf("%w: error code %q does not match outcome %q", ErrProtocol, envelope.Error.Code, envelope.Outcome.ErrorCode)
+			}
+			if err := validateOutcomeHTTPStatus(resp.StatusCode, *envelope.Outcome); err != nil {
+				return err
 			}
 		}
 		return &APIError{

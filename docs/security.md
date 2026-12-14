@@ -343,6 +343,14 @@ permission to repeat ambiguous work.
 grant, and only exposes records owned by the authenticated principal. A record
 belonging to another principal is indistinguishable from an unknown identifier.
 
+Live-lease protection is deliberately stronger than capacity pressure: a full
+registry with no expired closed-lease record rejects a new identifier with
+`503` before execution rather than evicting protected work. Operators should
+size `execution.outcome_capacity` for the largest unique-identifier count of a
+lease, rotate long leases at safe boundaries and treat `503` as backpressure.
+The default 4096 records cover about 410 seconds at 10 unique admitted jobs per
+second. Deduplication protection must not be weakened to reclaim capacity.
+
 The registry is process-local and is not replicated or persisted. A restart
 forgets all identifiers and outcomes.
 

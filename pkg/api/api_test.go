@@ -396,3 +396,72 @@ func FuzzDecodeBatch(f *testing.F) {
 		_, _ = DecodeBatch(bytes.NewReader(data))
 	})
 }
+
+func TestV2MoveRequiresExplicitCoordinates(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{name: "both omitted", body: `{"action":"moveMouse","expected_generation":1}`, wantErr: true},
+		{name: "x only", body: `{"action":"moveMouse","x":4,"expected_generation":1}`, wantErr: true},
+		{name: "y only", body: `{"action":"moveMouse","y":5,"expected_generation":1}`, wantErr: true},
+		{name: "explicit origin", body: `{"action":"moveMouse","x":0,"y":0,"expected_generation":1}`},
+		{name: "valid target", body: `{"action":"moveMouse","x":640,"y":480,"expected_generation":1}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			command, err := DecodeCommand(strings.NewReader(tt.body))
+			if err != nil {
+				t.Fatalf("DecodeCommand: %v", err)
+			}
+			err = command.ValidateV2()
+			if tt.wantErr {
+				if !errors.Is(err, ErrInvalidParameter) {
+					t.Fatalf("ValidateV2 error = %v, want ErrInvalidParameter", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateV2: %v", err)
+			}
+		})
+	}
+}
+
+func TestV1MoveKeepsImplicitZeroCompatibility(t *testing.T) {
+	command, err := DecodeCommand(strings.NewReader(`{"action":"moveMouse"}`))
+	if err != nil {
+		t.Fatalf("DecodeCommand: %v", err)
+	}
+	if err := command.Validate(); err != nil {
+		t.Fatalf("v1 Validate: %v", err)
+	}
+	if command.HasTarget() {
+		t.Fatal("v1 move unexpectedly reported explicit coordinates")
+	}
+}
+
+func TestNewMoveCommandSerializesExplicitOrigin(t *testing.T) {
+	command := NewMoveCommand(0, 0, 7)
+	body, err := json.Marshal(command)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !strings.Contains(string(body), `"x":0`) || !strings.Contains(string(body), `"y":0`) {
+		t.Fatalf("serialized move = %s, want explicit zero coordinates", body)
+	}
+	if err := command.ValidateV2(); err != nil {
+		t.Fatalf("ValidateV2: %v", err)
+	}
+}
+
+func TestBatchV2RejectsMoveWithoutCoordinates(t *testing.T) {
+	batch, err := DecodeBatch(strings.NewReader(`{"commands":[{"action":"moveMouse","expected_generation":1}]}`))
+	if err != nil {
+		t.Fatalf("DecodeBatch: %v", err)
+	}
+	if err := batch.ValidateV2(); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("ValidateV2 error = %v, want ErrInvalidParameter", err)
+	}
+}

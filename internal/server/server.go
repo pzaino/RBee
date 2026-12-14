@@ -777,6 +777,12 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 			return
 		}
 		s.logger.Error("batch command failed", "principal", principalID, "index", failedIndex, "action", string(commands[failedIndex].Action), "request_id", requestID, "completed", outcome.Completed, "total", outcome.Total, "effect", string(outcome.Effect), "replayed", outcome.Replayed, "error_class", "execution_failed")
+		code := api.ErrorInternal
+		message := "internal error"
+		if v2 {
+			code = outcomeErrorCode(outcome)
+			message = "execution failed"
+		}
 		results := make([]api.BatchCommandResult, 0, len(commands))
 		for i := range commands {
 			switch {
@@ -786,7 +792,7 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 				results = append(results, api.BatchCommandResult{
 					Index:  i,
 					Status: api.StatusFailed,
-					Error:  &api.ErrorDetail{Code: api.ErrorInternal, Message: "internal error"},
+					Error:  &api.ErrorDetail{Code: code, Message: message},
 				})
 			default:
 				results = append(results, api.BatchCommandResult{Index: i, Status: api.StatusSkipped})

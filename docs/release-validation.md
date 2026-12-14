@@ -157,19 +157,23 @@ artifacts and local progress notes.
   `golang.org/x/image` TIFF issue fixed in `v0.38.0`. The x/image dependency was
   upgraded to `v0.38.0`; tests pass.
 - The three standard-library findings remain because the assignment pins Go
-  1.26.11. They require a maintainer decision to move to Go 1.26.12 or accept
-  the risk. The affected traces are in the loopback HTTP client/server; remote
-  exposure is refused and the service remains loopback-only.
+  1.26.11. The toolchain migration was subsequently CLOSED at Go 1.26.11 and
+  the 1.26.12 security upgrade deferred until coordinated CROWler migration
+  (see Toolchain status). The affected traces are in the loopback HTTP
+  client/server; remote exposure is refused and the service remains
+  loopback-only.
 - `shellcheck` 0.10.0 is now available under
   `/media/data/opencode/rbee/tools/bin` and reports no findings for the tracked
   shell scripts.
-- GitHub Actions were not executed from this environment. The reported push
-  workflow run was not independently confirmed.
+- GitHub Actions were not executed from this environment. Maintainer-provided
+  status reports workflow run 48981324953 succeeded for `e88e6cb`; this
+  environment did not independently retrieve that run.
 
 ## Unverified conditions and blockers
 
-- Standard-library vulnerabilities fixed only in Go 1.26.12 remain. This is a
-  release-risk decision, not a pass.
+- Standard-library vulnerabilities fixed only in Go 1.26.12 remain as an
+  OPEN/DEFERRED risk. The migration is closed at Go 1.26.11; this is not a pass
+  and not an implementation blocker for the loopback core.
 - arm64 CGO-native RobotGo/XTEST runtime and a real VDI image were not
   available. The no-CGO cross-build is not native evidence.
 - CROWler was not modified or executed against this revision.
@@ -189,11 +193,12 @@ accepted lease, executor, v2 outcome or security architecture.
 | Item | Value |
 |---|---|
 | Reviewed baseline | `f0d2546fd565c0f3f4f76455365ecb4239035333` (`develop`) |
+| Current checkout base | `e88e6cb7cba8debce70755bc01158c2153f9f1ed` (first-round remediation committed) |
 | Prior baseline | `fa8ff21cdec0de2893b55c4f1864c5617a34a6ff` |
-| Toolchain | Go 1.26.11, retained by explicit maintainer decision |
+| Toolchain | Go 1.26.11; migration CLOSED; 1.26.12 security upgrade deferred pending coordinated CROWler migration |
 | Isolated workspace | `/media/data/opencode/rbee/worktree-c01c04` |
-| Test count | 359 top-level tests, 273 subtests |
-| Total coverage | 79.4% |
+| Test count | 375 top-level tests, 292 subtests |
+| Total coverage | 80.5% |
 
 ### Findings and fixes
 
@@ -203,16 +208,18 @@ accepted lease, executor, v2 outcome or security architecture.
 | C02b late cleanup success | fixed | The cleanup context deadline is rechecked after the backend returns; a late `nil` result is treated as unconfirmed and faults the executor. `TestCleanupDeadlineRejectsLateNilReturn`. |
 | C02c post-geometry dispatch | fixed | The worker repeats the job context and lease checks after the blocking live geometry read, before any move or click. A lease lost during the read reports `not_started` with no input. `TestTargetedClickRechecksLeaseAfterGeometryRead`. |
 | C02d v2 move presence | fixed | `moveMouse` requires explicit `x` and `y` presence in v2. A bare move is rejected instead of silently moving to `0,0`; `0,0` remains valid when the fields are present. `NewMoveCommand` and `SetTarget` provide explicit construction. |
-| C03a SDK invariants | fixed | Outcomes are bound to the client lease, the submitted command count and the request identifier. Completed outcomes require `completed == total`, `failed_index == -1`, effect `dispatched` and no error code; failed outcomes require a stable code, a consistent index and a non-dispatched effect. Batch results are cross-checked against the typed outcome. |
-| C03b v1 batch errors | fixed | A v1 batch timeout, cancellation or unavailable result returns the plain error envelope and never exposes the typed v2 outcome. `TestV1BatchTimeoutErrorHasNoTypedOutcome`. |
+| C03a SDK invariants | fixed | Command and batch outcomes are bound to the client lease, the submitted command count and the request identifier. Completed outcomes require `total > 0`, `completed == total`, `failed_index == -1`, effect `dispatched` and no error code; non-completed outcomes require a stable code, a consistent index and a non-dispatched effect. `WithLeaseBinding` additionally binds the desktop, process instance and lease generation; geometry and capability responses are checked for identity, positive generation and valid bounds; error envelopes must agree with the typed outcome code and HTTP status; an unsolicited request ID is rejected. `Outcome` remains principal-wide and may reconcile a record from an earlier lease. Batch results are cross-checked against the typed outcome, including the failed command's stable code. |
+| C03b v1 batch errors | fixed | A v1 batch timeout, cancellation or unavailable result returns the plain error envelope and never exposes the typed v2 outcome. A v2 batch failure now reports the same stable code in the per-command result and the typed outcome. `TestV1BatchTimeoutErrorHasNoTypedOutcome`, `TestV2BatchStaleGeometryCarriesTypedCode`. |
 | C03c atomic admission | fixed | The work charge runs inside the executor's acceptance critical section after deduplication, lease, queue and capacity validation, immediately before enqueue. Replays, coalesced duplicates and rejected submissions never consume budget; an accepted charge cannot be leaked. Server tests cover a concurrent replay under a one-unit burst. |
-| C03d control concurrency | fixed | Lease, capability and outcome routes have a separate bounded handler-concurrency budget. Native command slots can be saturated while a control request still completes. `TestControlConcurrencySurvivesNativeSaturation`. |
+| C03d control concurrency | fixed | Lease, capability and outcome routes have a separate bounded handler-concurrency budget. Native command slots can be saturated while a control request still completes. `TestControlConcurrencySurvivesNativeSaturation`, `TestControlStatusSurvivesNativeSaturation`. |
+| C03 replay admission | fixed | Replays and coalesced duplicates never charge native work; a replay still succeeds after the per-principal burst is exhausted. `TestConcurrentReplayChargesWorkOnce`, `TestReplayAfterNativeBudgetExhausted`, executor charged-admission tests. |
 
-### C01 toolchain decision
+### Toolchain status
 
-The maintainer explicitly declined the move from Go 1.26.11 to Go 1.26.12.
-The pins in `go.mod`, both workflows and the documentation are unchanged. The
-three reachable standard-library findings therefore remain open:
+The Go toolchain migration is **CLOSED** at Go 1.26.11. The Go 1.26.12
+security upgrade is **OPEN/DEFERRED** until The CROWler is migrated. The pins
+in `go.mod`, both workflows and the documentation are unchanged. The three
+reachable standard-library findings remain documented deferred risk:
 
 - `GO-2026-7052`, fixed in Go 1.26.12;
 - `GO-2026-7051`, fixed in Go 1.26.12;
@@ -220,8 +227,8 @@ three reachable standard-library findings therefore remain open:
 
 `govulncheck` was rebuilt and run with Go 1.26.11. It reports exactly those
 three reachable findings and no reachable dependency finding; the earlier
-`golang.org/x/image` TIFF finding remains fixed by `v0.38.0`. C01 is recorded as
-**BLOCKED** by maintainer decision, not as passed.
+`golang.org/x/image` TIFF finding remains fixed by `v0.38.0`. The deferred
+security upgrade is not an implementation blocker for the loopback core.
 
 ### Validation executed at this gate
 
@@ -229,7 +236,7 @@ All commands used Go 1.26.11 unless stated otherwise.
 
 | Command | Result |
 |---|---|
-| `go test -count=1 ./...` | pass; 359 top-level tests, 273 subtests |
+| `go test -count=1 ./...` | pass; 375 top-level tests, 292 subtests |
 | `go test -race -count=1 ./...` | pass |
 | `CGO_ENABLED=0 go test -count=1 ./...` | pass |
 | `go vet ./...` and `CGO_ENABLED=0 go vet ./...` | pass |
@@ -250,16 +257,22 @@ is recorded rather than hidden.
 
 ### Patch
 
-The candidate was generated from the isolated workspace against reviewed
-baseline `f0d2546fd565c0f3f4f76455365ecb4239035333` with
-`git diff --binary --full-index --no-ext-diff`. It applied cleanly to a fresh
-clone of that revision with `git apply --check`, and the applied tree passed
-the full test, race, CGO-free, vet, staticcheck and build checks.
+The review baseline was `f0d2546fd565c0f3f4f76455365ecb4239035333`. The
+first-round lifecycle, SDK and admission remediation was committed as
+`e88e6cb7cba8debce70755bc01158c2153f9f1ed` (`fix: closed lifecycle, SDK and
+admission residuals`). This increment was generated against that current
+checkout base with `git diff --binary --full-index --no-ext-diff`. It applied
+cleanly to a fresh clone of `e88e6cb` with `git apply --check`, and the applied
+tree passed the full test, race, CGO-free, vet, staticcheck and build checks.
+The reconciled candidate is generated against `e88e6cb` after final review.
+The full-series patch against `f0d2546` remains historical reference only and
+must not be applied to `e88e6cb`.
 
 ### Remaining blockers
 
-- C01 remains blocked by the decision to retain Go 1.26.11; the three
-  standard-library findings are accepted only as a documented release risk.
+- The Go 1.26.11 advisory risk remains OPEN/DEFERRED; the 1.26.12 upgrade is
+  deferred until coordinated CROWler migration. It is a documented risk, not
+  an implementation blocker for the loopback core.
 - arm64 CGO-native input, a real VDI native fixture, CROWler integration and
   external GitHub CI were not executed in this environment.
 - Remote listeners remain refused by design.
@@ -269,6 +282,8 @@ the full test, race, CGO-free, vet, staticcheck and build checks.
 The C02/C03 lifecycle, SDK and admission findings are fixed and the regression
 matrix passes for the tested loopback amd64 environment. The protocol and SDK
 agree on lease identity, live geometry, typed reconciliation and atomic work
-admission. C01 is blocked by the maintainer's explicit decision to retain Go
-1.26.11, so the candidate is not a production release until that risk decision,
-arm64/native VDI evidence, CROWler migration and external CI are resolved.
+admission. The toolchain migration is CLOSED at Go 1.26.11 and the known
+advisory risk is OPEN/DEFERRED pending coordinated CROWler migration. The
+candidate remains a loopback-core candidate, not a production release; remote
+access stays disabled until the separate deployment gates, arm64/native VDI
+evidence, CROWler migration and external CI are resolved.

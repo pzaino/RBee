@@ -224,6 +224,19 @@ explicitly. Re-read geometry before constructing moves or targeted clicks; a
 stale generation is rejected with `409 stale_geometry`. Do not guess desktop
 offsets from browser viewport coordinates.
 
+The outcome registry is a hard capacity bound, not an LRU cache for live work.
+Records belonging to the live lease are never expired or evicted. Size
+`execution.outcome_capacity` for the maximum number of unique request
+identifiers one lease may use: with the default 4096 records and 10 unique
+admitted jobs per second, a single long lease fills the registry in roughly
+410 seconds. Long-running leases must rotate deliberately (release and
+reacquire at a safe boundary), and operators must size `outcome_capacity` and
+`outcome_retention` for the expected session. When the registry is full,
+new unique identifiers receive `503` with `Retry-After: 1` before any native
+side effect; handle that backpressure. Never disable or weaken deduplication to
+reclaim capacity. A missing or expired outcome is never proof that no input
+occurred.
+
 The client's default request timeout is 20 seconds. If command or cleanup
 budgets are increased, increase the client timeout accordingly.
 

@@ -32,7 +32,12 @@ rather than silently moving to `0,0`.
 
 V2 `click` and `right_click` with both coordinates move the pointer and then
 click at that point as one command; the move and click execute contiguously on
-the serial worker. A partial target is rejected before native input and a move
+the serial worker. The worker repeats the lease and context checks immediately
+before each native call. A release that lands after the final check but before
+the OS call cannot retroactively prevent that call; the outcome is classified
+conservatively and the release waits for the worker to return. X11 focus,
+window and resize changes between operations remain external time-of-check /
+time-of-use effects and cannot be eliminated by the service. A partial target is rejected before native input and a move
 failure prevents the click. V2 clicks without coordinates act at the current
 pointer.
 

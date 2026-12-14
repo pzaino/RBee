@@ -303,3 +303,25 @@ func TestControlConcurrencySurvivesNativeSaturation(t *testing.T) {
 		t.Fatalf("capabilities status while native slots are full = %d, want 200", rr.Code)
 	}
 }
+
+func TestControlStatusSurvivesNativeSaturation(t *testing.T) {
+	backend := desktopfake.New()
+	cfg := testServerConfig()
+	cfg.MaxConcurrentRequests = 1
+	s, err := New(newTestExecutor(t, backend), permissiveAdmission(), testLogger(), security.AuthenticatorFunc(leaseAuthenticator), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	leaseID := testLeaseFor(t, s, "lease-principal")
+
+	s.slots <- struct{}{}
+	defer func() { <-s.slots }()
+
+	req := httptest.NewRequest(http.MethodGet, "/v2/sessions/"+leaseID, nil)
+	req.Header.Set("Authorization", "Bearer token")
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("lease status while native slots are full = %d, body = %s, want 200", rr.Code, rr.Body.String())
+	}
+}

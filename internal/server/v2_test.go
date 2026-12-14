@@ -321,3 +321,36 @@ func TestV2OriginTargetedClick(t *testing.T) {
 		t.Fatalf("operations = %#v, want move to origin then click", ops)
 	}
 }
+
+func TestV2BatchStaleGeometryCarriesTypedCode(t *testing.T) {
+	backend := desktopfake.New()
+	s := newLeaseTestServerWithConfig(t, backend, security.AuthenticatorFunc(leaseAuthenticator), v2OnlyConfig())
+	lease := decodeLease(t, serveLease(t, s, http.MethodPost, "/v2/sessions", `{}`, "", ""))
+
+	body := `{"commands":[{"action":"moveMouse","x":10,"y":20,"expected_generation":2},{"action":"click"}]}`
+	rr := serveLease(t, s, http.MethodPost, "/v2/commands/batch", body, "", lease.LeaseID)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s, want 200 accepted batch", rr.Code, rr.Body.String())
+	}
+	var result api.BatchResult
+	if err := json.NewDecoder(rr.Body).Decode(&result); err != nil {
+		t.Fatalf("decode batch: %v", err)
+	}
+	if result.Status != api.StatusFailed || len(result.Results) != 2 {
+		t.Fatalf("result = %#v", result)
+	}
+	if result.Results[0].Status != api.StatusFailed || result.Results[0].Error == nil ||
+		result.Results[0].Error.Code != api.ErrorStaleGeometry {
+		t.Fatalf("failed result = %#v, want stale_geometry", result.Results[0])
+	}
+	if result.Results[1].Status != api.StatusSkipped {
+		t.Fatalf("second result = %#v, want skipped", result.Results[1])
+	}
+	if result.Outcome == nil || result.Outcome.ErrorCode != api.ErrorStaleGeometry ||
+		result.Outcome.FailedIndex != 0 || result.Outcome.Completed != 0 {
+		t.Fatalf("outcome = %#v, want stale_geometry at index 0", result.Outcome)
+	}
+	if ops := inputOperations(backend); len(ops) != 0 {
+		t.Fatalf("operations = %#v, want no input", ops)
+	}
+}

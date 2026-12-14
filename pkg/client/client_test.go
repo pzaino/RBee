@@ -1287,6 +1287,7 @@ func TestOutcomeValidationRejectsInconsistentFields(t *testing.T) {
 		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectNotStarted, Completed: 1, Total: 2, FailedIndex: 1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
 		{Status: api.OutcomeStatusFailed, Effect: api.OutcomeEffectPartial, Completed: 0, Total: 2, FailedIndex: 1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
 		{Status: api.OutcomeStatusCompleted, Effect: api.OutcomeEffectDispatched, Completed: 1, Total: 1, FailedIndex: -1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1, ErrorCode: api.ErrorInternal},
+		{Status: api.OutcomeStatusCompleted, Effect: api.OutcomeEffectDispatched, Completed: 0, Total: 0, FailedIndex: -1, InstanceID: "i-1", LeaseID: "lease-1", LeaseGeneration: 1},
 	}
 	for i, outcome := range tests {
 		if i == 0 {
@@ -1431,5 +1432,281 @@ func TestExecuteBatchV2RejectsInconsistentOutcome(t *testing.T) {
 				t.Fatalf("ExecuteBatchV2 error = %v, want ErrProtocol", err)
 			}
 		})
+	}
+}
+
+func testLeaseDescriptor() api.LeaseDescriptor {
+	return api.LeaseDescriptor{
+		LeaseID:    "lease-1",
+		DesktopID:  "desktop-1",
+		InstanceID: "instance-1",
+		Generation: 3,
+		State:      "leased",
+		ExpiresAt:  "2026-12-14T12:00:00Z",
+	}
+}
+
+func TestWithLeaseBindingValidatesDescriptor(t *testing.T) {
+	c, err := New(Config{BaseURL: "http://127.0.0.1:3000"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	bound, err := c.WithLeaseBinding(testLeaseDescriptor())
+	if err != nil {
+		t.Fatalf("WithLeaseBinding: %v", err)
+	}
+	if bound.LeaseID() != "lease-1" {
+		t.Fatalf("lease id = %q", bound.LeaseID())
+	}
+	bad := testLeaseDescriptor()
+	bad.State = "released"
+	if _, err := c.WithLeaseBinding(bad); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("released descriptor error = %v, want ErrProtocol", err)
+	}
+}
+
+func TestBoundClientRejectsOutcomeIdentityMismatch(t *testing.T) {
+	tests := []struct {
+		name    string
+		outcome string
+	}{
+		{
+			name:    "instance",
+			outcome: `{"status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"instance_id":"other-instance","lease_id":"lease-1","lease_generation":3}`,
+		},
+		{
+			name:    "generation",
+			outcome: `{"status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"instance_id":"instance-1","lease_id":"lease-1","lease_generation":4}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"status":"ok","outcome":`+tt.outcome+`}`)
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			bound, err := c.WithLeaseBinding(testLeaseDescriptor())
+			if err != nil {
+				t.Fatalf("WithLeaseBinding: %v", err)
+			}
+			if _, err := bound.ExecuteV2(context.Background(), api.Command{Action: api.ActionClick}); !errors.Is(err, ErrProtocol) {
+				t.Fatalf("ExecuteV2 error = %v, want ErrProtocol", err)
+			}
+		})
+	}
+}
+
+func TestBoundClientGeometryIdentity(t *testing.T) {
+	tests := []struct {
+		name     string
+		geometry string
+		wantErr  bool
+	}{
+		{
+			name:     "matching",
+			geometry: `{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":2}`,
+		},
+		{
+			name:     "instance",
+			geometry: `{"desktop_id":"desktop-1","instance_id":"other","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":2}`,
+			wantErr:  true,
+		},
+		{
+			name:     "desktop",
+			geometry: `{"desktop_id":"other","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":2}`,
+			wantErr:  true,
+		},
+		{
+			name:     "generation",
+			geometry: `{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":0}`,
+			wantErr:  true,
+		},
+		{
+			name:     "bounds",
+			geometry: `{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":0,"height":600},"geometry_generation":2}`,
+			wantErr:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.geometry)
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			bound, err := c.WithLeaseBinding(testLeaseDescriptor())
+			if err != nil {
+				t.Fatalf("WithLeaseBinding: %v", err)
+			}
+			_, err = bound.Geometry(context.Background())
+			if tt.wantErr {
+				if !errors.Is(err, ErrProtocol) {
+					t.Fatalf("Geometry error = %v, want ErrProtocol", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Geometry: %v", err)
+			}
+		})
+	}
+}
+
+func TestBoundClientCapabilitiesIdentity(t *testing.T) {
+	tests := []struct {
+		name         string
+		capabilities string
+		wantErr      bool
+	}{
+		{
+			name:         "matching",
+			capabilities: `{"instance_id":"instance-1","desktop_id":"desktop-1","api_versions":["v2"]}`,
+		},
+		{
+			name:         "instance",
+			capabilities: `{"instance_id":"other","desktop_id":"desktop-1","api_versions":["v2"]}`,
+			wantErr:      true,
+		},
+		{
+			name:         "desktop",
+			capabilities: `{"instance_id":"instance-1","desktop_id":"other","api_versions":["v2"]}`,
+			wantErr:      true,
+		},
+		{
+			name:         "no v2",
+			capabilities: `{"instance_id":"instance-1","desktop_id":"desktop-1","api_versions":["v1"]}`,
+			wantErr:      true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.capabilities)
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			bound, err := c.WithLeaseBinding(testLeaseDescriptor())
+			if err != nil {
+				t.Fatalf("WithLeaseBinding: %v", err)
+			}
+			_, err = bound.Capabilities(context.Background())
+			if tt.wantErr {
+				if !errors.Is(err, ErrProtocol) {
+					t.Fatalf("Capabilities error = %v, want ErrProtocol", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Capabilities: %v", err)
+			}
+		})
+	}
+}
+
+func TestOutcomeRejectsUnsolicitedRequestID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok","outcome":{"status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"request_id":"unexpected","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.ExecuteV2(context.Background(), api.Command{Action: api.ActionClick}); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("ExecuteV2 error = %v, want ErrProtocol", err)
+	}
+}
+
+func TestErrorEnvelopeRejectsInconsistentOutcome(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{
+			name:   "code mismatch",
+			status: http.StatusConflict,
+			body:   `{"error":{"code":"stale_geometry","message":"stale"},"outcome":{"status":"failed","effect":"not_started","completed":0,"total":1,"failed_index":0,"error_code":"internal_error","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`,
+		},
+		{
+			name:   "status mismatch",
+			status: http.StatusInternalServerError,
+			body:   `{"error":{"code":"stale_geometry","message":"stale"},"outcome":{"status":"failed","effect":"not_started","completed":0,"total":1,"failed_index":0,"error_code":"stale_geometry","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`,
+		},
+		{
+			name:   "completed in error",
+			status: http.StatusConflict,
+			body:   `{"error":{"code":"stale_geometry","message":"stale"},"outcome":{"status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = c.ExecuteV2(context.Background(), api.Command{Action: api.ActionClick})
+			if !errors.Is(err, ErrProtocol) {
+				t.Fatalf("ExecuteV2 error = %v, want ErrProtocol", err)
+			}
+		})
+	}
+}
+
+func TestBatchFailedResultCodeMismatch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"failed","results":[{"index":0,"status":"failed","error":{"code":"internal_error","message":"internal error"}},{"index":1,"status":"skipped"}],"outcome":{"status":"failed","effect":"not_started","completed":0,"total":2,"failed_index":0,"error_code":"stale_geometry","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := c.ExecuteBatchV2(context.Background(), []api.Command{{Action: api.ActionClick}, {Action: api.ActionClick}}); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("ExecuteBatchV2 error = %v, want ErrProtocol", err)
+	}
+}
+
+func TestOutcomeRemainsPrincipalWideForBoundClient(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"request_id":"request-old","status":"completed","effect":"dispatched","completed":1,"total":1,"failed_index":-1,"instance_id":"instance-old","lease_id":"lease-old","lease_generation":9}`)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	bound, err := c.WithLeaseBinding(testLeaseDescriptor())
+	if err != nil {
+		t.Fatalf("WithLeaseBinding: %v", err)
+	}
+	outcome, err := bound.Outcome(context.Background(), "request-old")
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.LeaseID != "lease-old" || outcome.LeaseGeneration != 9 {
+		t.Fatalf("outcome = %#v", outcome)
 	}
 }

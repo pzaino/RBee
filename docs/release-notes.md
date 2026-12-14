@@ -55,7 +55,8 @@ published artifact associated with this workspace.
 
 - `pkg/client` supports v2 lease acquisition, renewal, release, status, command,
   batch, geometry, capabilities and outcomes.
-- `WithLease` returns a bound copy without mutating shared clients.
+- `WithLease` returns a bound copy without mutating shared clients;
+  `WithLeaseBinding` additionally binds the desktop, instance and generation.
 - TLS and mTLS transports are supported.
 - The default timeout is 20 seconds.
 
@@ -117,8 +118,9 @@ work-admission rollback and keyed-limiter fail-closed behavior were hardened.
 See [release-validation.md](release-validation.md) for the finding table,
 regression matrix and unresolved conditions. In particular, the pinned Go
 1.26.11 standard library still carries three `net/http` findings fixed in Go
-1.26.12; the maintainer explicitly retained 1.26.11 at the final gate, so that
-risk remains open and C01 is blocked.
+1.26.12; the toolchain migration is CLOSED at 1.26.11 and the 1.26.12 security
+upgrade is deferred until The CROWler is migrated. The risk is documented and
+deferred, not an implementation blocker for the loopback core.
 
 ## Final gate hardening
 
@@ -133,18 +135,29 @@ findings:
   before input;
 - v2 `moveMouse` requires explicit coordinates so a bare move cannot silently
   target `0,0`;
-- typed outcomes are validated against the client lease, submitted command
-  count, request identifier, completed prefix, failed index and effect, and
-  batch results are cross-checked against the typed outcome;
-- v1 batch failures keep their plain error envelope;
+- command and batch outcomes are validated against the client lease, submitted
+  command count, request identifier, completed prefix, failed index and effect;
+  `WithLeaseBinding` adds desktop, instance and generation checks, geometry and
+  capabilities validate identity and bounds, error envelopes must agree with
+  the outcome code and HTTP status, and batch results (including the failed
+  command's stable code) are cross-checked against the typed outcome;
+  `Outcome` remains principal-wide and can reconcile a record from an earlier
+  lease;
+- v1 batch failures keep their plain error envelope while v2 batch failures
+  use the same stable code in the per-command result and the typed outcome;
 - native work is charged inside executor admission, after deduplication,
   lease, queue and capacity checks;
 - control routes have a bounded handler-concurrency budget independent of
   native command slots.
 
-The pins remain on Go 1.26.11. `staticcheck` and `shellcheck` are clean;
-`govulncheck` reports the three standard-library `net/http` findings fixed only
-in Go 1.26.12.
+The pins remain on Go 1.26.11. The toolchain migration is CLOSED; the 1.26.12
+security upgrade is deferred until coordinated CROWler migration. `staticcheck`
+and `shellcheck` are clean; `govulncheck` reports the three standard-library
+`net/http` findings fixed only in Go 1.26.12. The outcome registry is a hard
+bound: live-lease records are never
+evicted, and the default 4096 records cover roughly 410 seconds at 10 unique
+admitted jobs per second. Long leases must be rotated and capacity sized; full
+capacity is backpressure, not permission to disable deduplication.
 
 ## Known limitations
 
@@ -169,8 +182,8 @@ in Go 1.26.12.
   `409 lease_expired`.
 - The outcome registry is globally bounded rather than per-principal.
 - `staticcheck` and `shellcheck` are clean; `govulncheck` reports three
-  standard-library findings fixed only in Go 1.26.12, retained by maintainer
-  decision.
+  standard-library findings fixed only in Go 1.26.12, deferred until
+  coordinated CROWler migration.
 - GitHub CI, arm64 CGO-native input and a real VDI native fixture were not
   executed in the final validation environment.
 

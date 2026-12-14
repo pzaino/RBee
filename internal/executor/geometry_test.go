@@ -17,6 +17,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -359,6 +360,83 @@ func TestTargetedClickRechecksLeaseAfterGeometryRead(t *testing.T) {
 	}
 	if ops := inputOperations(fake); len(ops) != 0 {
 		t.Fatalf("operations = %#v, want no input after the lease was lost", ops)
+	}
+
+	exec.mu.Lock()
+	if exec.lease != nil {
+		exec.lease.State = LeaseStateLeased
+	}
+	exec.mu.Unlock()
+}
+
+type blockingInfoBackend struct {
+	*desktopfake.Backend
+	mu      sync.Mutex
+	calls   int
+	blockAt int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingInfoBackend) Info(ctx context.Context) (desktop.Info, error) {
+	b.mu.Lock()
+	b.calls++
+	call := b.calls
+	b.mu.Unlock()
+	if call == b.blockAt {
+		close(b.started)
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return desktop.Info{}, ctx.Err()
+		}
+	}
+	return b.Backend.Info(ctx)
+}
+
+func TestTargetedClickRechecksLeaseAfterSecondGeometryRead(t *testing.T) {
+	fake := desktopfake.New()
+	fake.SetInfo(testGeometry())
+	exec := newLeaseExecutor(t, fake, testExecutorConfig(2, time.Second))
+	lease, err := exec.AcquireLease("engine-a")
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	blocking := &blockingInfoBackend{
+		Backend: fake,
+		blockAt: 2,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	exec.backend = blocking
+
+	command := api.Command{Action: api.ActionClick}
+	command.SetTarget(10, 20)
+	command.SetExpectedGeneration(1)
+	done := make(chan Outcome, 1)
+	go func() {
+		outcome, submitErr := exec.SubmitLease(context.Background(), []api.Command{command}, "engine-a", lease.ID)
+		if submitErr != nil {
+			t.Errorf("SubmitLease: %v", submitErr)
+		}
+		done <- outcome
+	}()
+	waitForStarted(t, blocking.started)
+
+	exec.mu.Lock()
+	if exec.lease != nil {
+		exec.lease.State = LeaseStateReleasing
+	}
+	exec.mu.Unlock()
+	close(blocking.release)
+
+	outcome := <-done
+	if outcome.Status != StatusUnavailable || outcome.Effect != EffectPartial || outcome.Completed != 0 {
+		t.Fatalf("outcome = %#v, want unavailable/partial after the move", outcome)
+	}
+	ops := inputOperations(fake)
+	if len(ops) != 1 || ops[0].Name != desktopfake.OpMove {
+		t.Fatalf("operations = %#v, want only the move", ops)
 	}
 
 	exec.mu.Lock()

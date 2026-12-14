@@ -203,6 +203,14 @@ and result ordering follow the v1 batch contract. The batch is charged against
 the per-principal and global rate budgets as its command count, so it cannot
 bypass work admission.
 
+A v2 batch is accepted as a whole, so a command that fails after admission does
+not change the HTTP status. A stale generation fails that command with
+`stale_geometry` in its per-command result and in the overall typed outcome;
+later commands are reported as `skipped`. A single v2 stale-geometry command
+returns `409 stale_geometry` with the same typed outcome. Clients must inspect
+the per-command code and the overall outcome rather than assuming HTTP 200 means
+every command ran.
+
 ## Live geometry
 
 ```http
@@ -258,6 +266,24 @@ execution success; clients must inspect the typed outcome.
 `effect` is `dispatched`, `not_started`, `partial` or `unknown`. A non-completed
 outcome carries `error_code`. Identity fields make a missing or stale outcome
 detectable; they do not turn a missing outcome into proof of no side effect.
+
+Index and count rules:
+
+- a completed outcome has `total > 0`, `completed == total`,
+  `failed_index == -1`, effect `dispatched` and no error code;
+- a `not_started` outcome has `completed == 0`;
+- a normal worker failure, cancellation after a known prefix or timeout reports
+  `failed_index == completed`, the index of the command that did not complete;
+- a fenced or stuck native call reports `failed_index == -1` with effect
+  `unknown`, because the failing step cannot be attributed safely;
+- `partial` may have `completed == 0` when a targeted move succeeded but the
+  click was prevented; it still preserves the exact dispatched prefix.
+
+When an error envelope carries a typed outcome, its `error.code` equals the
+outcome `error_code`, and the HTTP status follows the outcome: `504` for
+`execution_timeout`, `503` for `unavailable` or cancellation, `409` for
+`stale_geometry` or `lease_expired`, `400` for `invalid_request` and `500` for
+the remaining internal failures.
 
 ## v1 command request (opt-in)
 
@@ -483,6 +509,15 @@ Client properties:
   desktop, instance, generation, state and expiry.
 - `WithLease` returns a copy of the client bound to the lease; the original is
   unchanged and remains safe for concurrent use across sessions.
+- `WithLeaseBinding` accepts the full lease descriptor and additionally records
+  the desktop, process instance and lease generation. Command and batch
+  responses must match the bound lease identity; geometry and capability
+  responses must match the bound instance and desktop. This detects a restarted
+  process or a different desktop. `Outcome` is intentionally principal-wide:
+  it validates the record's own identity and request ID but does not require
+  the record to belong to the client's current lease, so a principal can
+  reconcile a record from an earlier lease. `WithLease` remains the lighter
+  backward-compatible binding.
 - `ExecuteV2` and `ExecuteBatchV2` use the primary v2 routes and require a
   bound lease. Coordinate commands require
   `SetExpectedGeneration(geometry.GeometryGeneration)`; `moveMouse` also
@@ -496,9 +531,15 @@ Client properties:
   stable error code, a consistent failed index and an effect other than
   `dispatched`.
   Batch per-command results are cross-checked against the typed outcome before
-  they are returned.
+  they are returned; the failed command's stable code must equal the outcome
+  `error_code`. Error envelopes are also checked for code/outcome agreement and
+  the documented HTTP status mapping. A response with no submitted request ID
+  must not invent one.
 - `Geometry` reads live display bounds and generation. `Capabilities` reports
-  the enabled API versions and feature flags.
+  the enabled API versions and feature flags. Both require a non-empty
+  instance/desktop identity; geometry also requires a positive generation and
+  valid bounds, and capabilities must advertise v2. A descriptor-bound client
+  checks them against its bound identity.
 - `Execute`, `ExecuteBatch`, `ExecuteWithRequestID` and
   `ExecuteBatchWithRequestID` remain the v1 helpers and require
   `api.enable_v1=true` on the server.

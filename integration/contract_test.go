@@ -260,9 +260,9 @@ func TestContractV2ClientLeaseLifecycle(t *testing.T) {
 	if lease.LeaseID == "" || lease.DesktopID != testDesktop || lease.State != "leased" {
 		t.Fatalf("lease = %#v", lease)
 	}
-	leased, err := base.WithLease(lease.LeaseID)
+	leased, err := base.WithLeaseBinding(lease)
 	if err != nil {
-		t.Fatalf("WithLease: %v", err)
+		t.Fatalf("WithLeaseBinding: %v", err)
 	}
 
 	capabilities, err := leased.Capabilities(context.Background())
