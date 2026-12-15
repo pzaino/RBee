@@ -256,7 +256,7 @@ func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Comman
 		cancel()
 		return j.outcome, nil
 	case <-ctx.Done():
-		e.cancelQueuedOrActive(j)
+		e.cancelQueuedOrActive(j, ctx.Err())
 		<-j.done
 		cancel()
 		return j.outcome, nil

@@ -31,10 +31,43 @@ import (
 	"github.com/robotn/xgb/xproto"
 )
 
+// connEventSource adapts xgb.Conn's xgb.Error result to the standard error
+// interface used by the fixture event helpers.
+type connEventSource struct {
+	conn *xgb.Conn
+}
+
+func (s connEventSource) PollForEvent() (xgb.Event, error) {
+	event, xerr := s.conn.PollForEvent()
+	if xerr != nil {
+		return event, xerr
+	}
+	return event, nil
+}
+
 func TestNativeX11Fixture(t *testing.T) {
 	if os.Getenv("RBEE_NATIVE_X11_TEST") != "1" {
 		t.Skip("set RBEE_NATIVE_X11_TEST=1 with an isolated DISPLAY")
 	}
+
+	// Hold one authenticated test connection for the whole fixture. Xvfb
+	// without -noreset resets when its last client disconnects; production
+	// desktops keep their own clients, and CI also passes -noreset. This
+	// keeper is test-only and makes the fixture deterministic under either
+	// server mode without hiding a genuinely dead display.
+	keeper, err := xgb.NewConn()
+	if err != nil {
+		t.Fatalf("keeper X connection: %v", err)
+	}
+	if xproto.Setup(keeper) == nil {
+		keeper.Close()
+		t.Fatal("keeper X connection has no setup")
+	}
+	if _, err := xproto.GetInputFocus(keeper).Reply(); err != nil {
+		keeper.Close()
+		t.Fatalf("keeper X round trip: %v", err)
+	}
+	t.Cleanup(keeper.Close)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -73,6 +106,7 @@ func TestNativeX11Fixture(t *testing.T) {
 	}
 
 	conn, window := startKeyReceiver(t)
+	source := connEventSource{conn: conn}
 	if err := backend.Move(ctx, desktop.Point{X: 50, Y: 50}); err != nil {
 		t.Fatalf("Move into fixture: %v", err)
 	}
@@ -97,7 +131,7 @@ func TestNativeX11Fixture(t *testing.T) {
 		t.Fatalf("typed text = %q, want %q", text, "hello 123")
 	}
 
-	drainEvents(conn)
+	requireDrain(t, source, 20*time.Millisecond, 500*time.Millisecond)
 	if err := backend.Move(ctx, desktop.Point{X: 50, Y: 50}); err != nil {
 		t.Fatalf("Move before scroll: %v", err)
 	}
@@ -122,8 +156,8 @@ func TestNativeX11Fixture(t *testing.T) {
 		if err := backend.Scroll(ctx, tc.dx, tc.dy); err != nil {
 			t.Fatalf("Scroll %s: %v", tc.name, err)
 		}
-		if !waitForWheelEvents(conn, tc.want, 2*time.Second) {
-			t.Fatalf("Scroll %s did not produce the expected wheel press/release sequence", tc.name)
+		if err := verifyWheelSequence(source, tc.want, 2*time.Second, 100*time.Millisecond); err != nil {
+			t.Fatalf("Scroll %s: %v", tc.name, err)
 		}
 	}
 	after, err := backend.Position(ctx)
@@ -133,14 +167,22 @@ func TestNativeX11Fixture(t *testing.T) {
 	if before != after {
 		t.Fatalf("scroll moved pointer from %#v to %#v", before, after)
 	}
+	focus, err := xproto.GetInputFocus(conn).Reply()
+	if err != nil {
+		t.Fatalf("focus after scroll: %v", err)
+	}
+	if focus.Focus != window {
+		t.Fatalf("scroll changed focus from %#v to %#v", window, focus.Focus)
+	}
 	if err := backend.Scroll(ctx, 0, 0); !errors.Is(err, desktop.ErrInvalidInput) {
 		t.Fatalf("Scroll(0,0) error = %v, want ErrInvalidInput", err)
 	}
 	if err := backend.Scroll(ctx, api.MaxScrollMagnitudeHardLimit+1, 0); !errors.Is(err, desktop.ErrInvalidInput) {
 		t.Fatalf("Scroll over hard limit error = %v, want ErrInvalidInput", err)
 	}
-	if hasWheelEvents(conn, 100*time.Millisecond) {
-		t.Fatal("invalid scroll produced wheel events")
+	assertReceiverAlive(t, conn, window)
+	if err := expectNoButtonEvents(source, 100*time.Millisecond); err != nil {
+		t.Fatalf("invalid scroll: %v", err)
 	}
 
 	cancelled, cancel := context.WithCancel(ctx)
@@ -148,96 +190,13 @@ func TestNativeX11Fixture(t *testing.T) {
 	if err := backend.Scroll(cancelled, 0, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled Scroll error = %v, want context.Canceled", err)
 	}
-	if hasWheelEvents(conn, 100*time.Millisecond) {
-		t.Fatal("cancelled scroll produced wheel events")
+	assertReceiverAlive(t, conn, window)
+	if err := expectNoButtonEvents(source, 100*time.Millisecond); err != nil {
+		t.Fatalf("cancelled scroll: %v", err)
 	}
 
 	if err := backend.Cleanup(ctx); err != nil {
 		t.Fatalf("Cleanup: %v", err)
-	}
-	_ = window
-}
-
-type wheelEvent struct {
-	press  bool
-	button uint8
-}
-
-func wheelEvents(button uint8, count int) []wheelEvent {
-	events := make([]wheelEvent, 0, count*2)
-	for i := 0; i < count; i++ {
-		events = append(events, wheelEvent{press: true, button: button}, wheelEvent{press: false, button: button})
-	}
-	return events
-}
-
-func waitForWheelEvents(conn *xgb.Conn, want []wheelEvent, timeout time.Duration) bool {
-	got := make([]wheelEvent, 0, len(want))
-	deadline := time.Now().Add(timeout)
-	for len(got) < len(want) && time.Now().Before(deadline) {
-		event, xerr := conn.PollForEvent()
-		if xerr != nil {
-			return false
-		}
-		if event == nil {
-			time.Sleep(2 * time.Millisecond)
-			continue
-		}
-		switch typed := event.(type) {
-		case xproto.ButtonPressEvent:
-			got = append(got, wheelEvent{press: true, button: uint8(typed.Detail)})
-		case xproto.ButtonReleaseEvent:
-			got = append(got, wheelEvent{press: false, button: uint8(typed.Detail)})
-		}
-	}
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func hasWheelEvents(conn *xgb.Conn, window time.Duration) bool {
-	deadline := time.Now().Add(window)
-	for time.Now().Before(deadline) {
-		event, xerr := conn.PollForEvent()
-		if xerr != nil {
-			return false
-		}
-		if event == nil {
-			time.Sleep(2 * time.Millisecond)
-			continue
-		}
-		switch event.(type) {
-		case xproto.ButtonPressEvent, xproto.ButtonReleaseEvent:
-			return true
-		}
-	}
-	return false
-}
-
-func drainEvents(conn *xgb.Conn) {
-	// Give asynchronous X events from the click/key phase a short quiet window
-	// before starting the wheel assertions.
-	deadline := time.Now().Add(500 * time.Millisecond)
-	quietSince := time.Now()
-	for time.Now().Before(deadline) {
-		event, xerr := conn.PollForEvent()
-		if xerr != nil {
-			return
-		}
-		if event == nil {
-			if time.Since(quietSince) >= 20*time.Millisecond {
-				return
-			}
-			time.Sleep(2 * time.Millisecond)
-			continue
-		}
-		quietSince = time.Now()
 	}
 }
 
@@ -249,17 +208,28 @@ func startKeyReceiver(t *testing.T) (*xgb.Conn, xproto.Window) {
 		t.Fatalf("X connection: %v", err)
 	}
 	setup := xproto.Setup(conn)
+	if setup == nil {
+		conn.Close()
+		t.Fatal("X connection has no setup")
+	}
 	screen := setup.DefaultScreen(conn)
 	window, err := xproto.NewWindowId(conn)
 	if err != nil {
+		conn.Close()
 		t.Fatalf("new window id: %v", err)
 	}
-	xproto.CreateWindow(conn, screen.RootDepth, window, screen.Root,
-		0, 0, 500, 400, 0, xproto.WindowClassInputOutput, screen.RootVisual, 0, []uint32{})
-	xproto.ChangeWindowAttributes(conn, window,
-		xproto.CwBackPixel|xproto.CwEventMask,
-		[]uint32{0xffffff, xproto.EventMaskKeyPress | xproto.EventMaskButtonPress |
-			xproto.EventMaskButtonRelease | xproto.EventMaskStructureNotify | xproto.EventMaskExposure})
+	if err := xproto.CreateWindowChecked(conn, screen.RootDepth, window, screen.Root,
+		0, 0, 500, 400, 0, xproto.WindowClassInputOutput, screen.RootVisual, 0, []uint32{}).Check(); err != nil {
+		conn.Close()
+		t.Fatalf("create fixture window: %v", err)
+	}
+	mask := uint32(xproto.EventMaskKeyPress | xproto.EventMaskButtonPress |
+		xproto.EventMaskButtonRelease | xproto.EventMaskStructureNotify | xproto.EventMaskExposure)
+	if err := xproto.ChangeWindowAttributesChecked(conn, window,
+		xproto.CwBackPixel|xproto.CwEventMask, []uint32{0xffffff, mask}).Check(); err != nil {
+		conn.Close()
+		t.Fatalf("configure fixture window: %v", err)
+	}
 	if err := xproto.MapWindowChecked(conn, window).Check(); err != nil {
 		conn.Close()
 		t.Fatalf("map window: %v", err)
@@ -268,8 +238,35 @@ func startKeyReceiver(t *testing.T) (*xgb.Conn, xproto.Window) {
 		conn.Close()
 		t.Fatalf("focus window: %v", err)
 	}
+	focus, err := xproto.GetInputFocus(conn).Reply()
+	if err != nil {
+		conn.Close()
+		t.Fatalf("verify focus: %v", err)
+	}
+	if focus.Focus != window {
+		conn.Close()
+		t.Fatalf("focus = %#v, want %#v", focus.Focus, window)
+	}
 	t.Cleanup(conn.Close)
 	return conn, window
+}
+
+func assertReceiverAlive(t *testing.T, conn *xgb.Conn, window xproto.Window) {
+	t.Helper()
+	geometry, err := xproto.GetGeometry(conn, xproto.Drawable(window)).Reply()
+	if err != nil {
+		t.Fatalf("fixture window geometry check: %v", err)
+	}
+	if geometry.Width == 0 || geometry.Height == 0 {
+		t.Fatalf("fixture window has empty geometry %dx%d", geometry.Width, geometry.Height)
+	}
+}
+
+func requireDrain(t *testing.T, src eventSource, quiet, maxWait time.Duration) {
+	t.Helper()
+	if err := drainEventSource(src, quiet, maxWait); err != nil {
+		t.Fatalf("drain fixture events: %v", err)
+	}
 }
 
 func waitForButtonPress(t *testing.T, conn *xgb.Conn, timeout time.Duration) bool {

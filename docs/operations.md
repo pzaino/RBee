@@ -130,6 +130,14 @@ RBee must run with:
 The service probes the display before readiness. A nonempty `DISPLAY` alone is
 not sufficient.
 
+The isolated X server is owned by the VDI lifecycle and must remain ready for
+the service lifetime. A genuine server reset, death or lost display invalidates
+the desktop session; RBee does not reconnect or unfence it, and a supervisor
+must reset the isolated display or VDI before reuse. Bare Xvfb resets when its
+last client disconnects, so native-test fixtures use `-noreset -nolisten tcp`
+with a private Xauthority and a test-only keeper connection; that fixture
+lifecycle is not a production keepalive.
+
 ## Start and readiness
 
 ```sh

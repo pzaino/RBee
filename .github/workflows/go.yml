@@ -108,4 +108,4 @@ jobs:
         test "$(go env GOVERSION)" = "go1.26.11"
 
     - name: Native X11 fixture
-      run: xvfb-run -a -s "-screen 0 800x600x24" go test -count=1 -tags nativex11 -run TestNativeX11Fixture -v ./internal/desktop/native
+      run: xvfb-run -a -s "-screen 0 800x600x24 -noreset -nolisten tcp" go test -count=1 -tags nativex11 -run TestNativeX11Fixture -v ./internal/desktop/native

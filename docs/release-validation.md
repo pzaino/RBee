@@ -374,3 +374,149 @@ pre-existing timing/context-propagation flake, not a D02 scroll failure.
   conversion from DOM/pixel scroll semantics remain deferred to later packages.
 - A successful X11 wheel dispatch is not application acknowledgement; the
   native adapter cannot observe whether the focused application processed it.
+
+## D02-R native X11 validation closure
+
+This section records the closure of the native X11 test lifecycle after the
+published D02 increment failed its external native job. Earlier C01-C04, D00
+and D02 sections remain historical evidence.
+
+| Item | Value |
+|---|---|
+| Reviewed baseline | `4b2d2ea9dd428dca6218c8e64df962e7da8e7574` (`develop`, `improved native mouse scrolling`) |
+| Previous baseline | `654795661ad9f83e0ddbc20cdfc50ee01af0109e` |
+| Toolchain | Go 1.26.11, `GOTOOLCHAIN=local`; pins and modules unchanged |
+| Isolated workspace | `/media/data/opencode/rbee/d02r-scroll-4b2d2ea-20261215` |
+| Test count | 417 top-level tests, 314 subtests, 0 skipped |
+| Total coverage | 80.9% |
+
+### External failure evidence
+
+GitHub Actions run `49408041929` for `4b2d2ea` had overall failure:
+
+- `build` job `152075447617` completed successfully (toolchain, modules, build,
+  full tests, race, CGO-free, vet; Go Report Card and its egress entry were
+  absent).
+- `native-x11` job `152075447105` failed in `Native X11 fixture` at line 53 of
+  `native_x11_test.go`: `Move: desktop unavailable: read unix
+  @->/tmp/.X11-unix/X99: read: connection reset by peer`, immediately after a
+  successful `Info`. The failure was the first `Move`, not a wheel-direction,
+  event-count, admission, SDK or scrolling assertion.
+
+### Controlled reproduction and diagnosis
+
+All local reproduction used fresh, owned, authenticated Xvfb instances with
+isolated Xauthority files and `-nolisten tcp`; the host `DISPLAY` was untouched.
+`xvfb-run` is not installed in this environment, so the exact CI command was
+reproduced with an equivalent manual Xvfb and a compiled test binary, plus
+direct `go test` invocations.
+
+| Experiment | Runs | Failures | Failure stage / observation |
+|---|---:|---:|---|
+| Plain fresh Xvfb (no `-noreset`), compiled fixture | 20 | 15 | 13 display-reset/auth failures ending in SIGSEGV; 2 `Move: desktop unavailable: EOF` at line 53. Failed Xvfb logs showed 3 XKEYBOARD initialisations (server resets) versus 1 in passes. |
+| Plain fresh Xvfb, exact `go test` invocation | 5 | 4 | SIGSEGV after `XOpenDisplay` failure during reset; 1 pass. |
+| Fresh Xvfb with `-noreset` | 20 | 0 | All passed; `XKEYBOARD` count 1. |
+| Plain fresh Xvfb with persistent test keeper connection | 20 | 0 | All passed; keeper held the server alive. |
+| Revised fixture, fresh plain Xvfb | 20 | 0 | Keeper connection holds the server; all passed. |
+| Revised fixture, fresh `-noreset` Xvfb | 20 | 0 | All passed. |
+| Revised fixture, 20 repeats on one `-noreset` server | 1 server / 20 runs | 0 | All passed; root child windows 0 before and after; `XKEYBOARD` count 1. |
+| Revised exact `go test` with `-noreset -nolisten tcp` | 3 | 0 | All passed. |
+
+**Root cause (high confidence):** Xvfb without `-noreset` resets when its last
+client disconnects. The fixture's `Info` probe opens and closes an XGB
+connection; with no other client, that disconnect starts a server reset. The
+subsequent `Move` connection (or RobotGo's Xlib `XOpenDisplay`) then races the
+reset and receives a connection reset/EOF or fails authentication, producing the
+observed failure or a RobotGo main-display null dereference. The failed Xvfb
+logs' repeated XKEYBOARD startups and the `-noreset`/keeper experiments support
+this; no scroll implementation defect was found.
+
+The reset race also exposes a pre-existing RobotGo limitation: if `XOpenDisplay`
+fails after the XGB probe succeeded, RobotGo's null `mainDisplay` dereference
+signals SIGSEGV. The fixture correction prevents that reset race. Production VDI
+supervision must keep the owned X server ready; a genuine display loss before
+dispatch remains a typed `unavailable` failure and faults the executor.
+
+### Correction and rejected alternatives
+
+- **Test fixture:** hold a test-only authenticated XGB keeper connection opened
+  before the first `Info` for the whole fixture lifetime; verify keeper setup and
+  a synchronous round trip; close on cleanup. The keeper does not hide a dead
+  display: a failed connection or round trip fails the test.
+- **Fixture setup:** use checked X11 requests for window creation, attributes,
+  mapping and focus; verify the focus reply; fail and close the connection on
+  partial setup.
+- **Event assertions:** move wheel-event helpers to an untagged test helper file
+  with a narrow event-source interface. Polling errors are errors, never
+  "no event"; positive waits require the exact press/release order and a bounded
+  quiet interval with no extra button events; negative checks require a live
+  receiver and report poll failures; draining reports poll errors and bounded
+  non-quiet failure. Deterministic fake-event tests cover each case.
+- **CI/workflow:** add `-noreset -nolisten tcp` to the `xvfb-run` native job
+  arguments. Keep the mandatory native job, all pinned actions, permissions,
+  toolchain checks and egress policies; do not restore Go Report Card.
+- **Documentation:** update the manual fixture command to use the same isolation
+  flags and private Xauthority assumptions, and document that the production
+  isolated X server is owned by the VDI lifecycle and must stay ready for the
+  service lifetime. RBee never reconnects or unfences a lost display.
+
+Rejected: blind retries or longer sleeps (mask timing without removing reset),
+`continue-on-error` or removing the native job (weakens the gate),
+`-ac`/X TCP exposure (security regression), a permanent production keepalive
+connection (unnecessary for the demonstrated test lifecycle), and suppressing
+poll errors or SIGSEGV (hides real failure).
+
+### Queue deadline observation
+
+The previously documented rare `TestDeadlineConsumedInQueue` discrepancy was
+investigated separately. It did not reproduce in 50 plain or 50 race targeted
+attempts, 100 targeted coverage attempts, or 20 full-package coverage attempts,
+but reproduced once under `go test -race -cover -count=10
+./internal/executor`: the queued job observed parent cancellation before its
+child context reported `DeadlineExceeded`, publishing `cancelled` instead of
+`timeout`.
+
+The cancellation path now passes the caller's context error into the queued-job
+classification; the caller's cause is authoritative when the parent is already
+done, with the job context as fallback. This preserves the absolute deadline,
+no-dispatch and immutable terminal outcome invariants. A deterministic
+regression `TestQueuedCancellationUsesCallerDeadlineCause` covers both deadline
+and explicit cancellation with a nil child error. After the fix:
+`-race -cover -count=10 ./internal/executor` and 50 targeted attempts passed.
+
+### Validation executed at this gate
+
+| Command | Result |
+|---|---|
+| `go test -count=1 ./...` | pass; 417 top-level tests, 314 subtests, 0 skipped |
+| `go test -race -count=1 ./...` | pass |
+| `CGO_ENABLED=0 go test -count=1 ./...` | pass |
+| `go vet ./...` and `CGO_ENABLED=0 go vet ./...` | pass |
+| `go test -race -count=20 -timeout=15m ./internal/executor ./internal/server ./integration ./pkg/client ./internal/ratelimit` | pass |
+| `go test -race -cover -count=10 ./internal/executor` | pass |
+| `go test -count=50 -timeout=10m -run '^TestDeadlineConsumedInQueue$' ./internal/executor` | pass |
+| `go build ./...` and `./autobuild.sh all` | pass |
+| `go mod tidy` and `go mod verify` | no module changes; all modules verified |
+| Coverage | 80.9% total |
+| `staticcheck ./...` | clean |
+| `shellcheck -x` over tracked scripts | clean |
+| `govulncheck ./...` | exit 3; only the three known deferred standard-library findings |
+| Native fixture (revised) fresh `-noreset`/plain and same-server repetitions | pass (20/20, 20/20, 20 same-server, 3 exact) |
+| Controlled display loss (owned Xvfb killed before a new scroll) | post-loss command 503 `unavailable`, health 200, ready 503, new lease 503, no false success; SIGTERM exit 1 because cleanup was unconfirmed, requiring supervisor reset |
+| Live v2 SDK smoke | pass; capabilities, lease binding, geometry, scroll, replay, mixed batch, outcome, release, post-release, SIGTERM 0; 7 button presses and one replay log event |
+
+### Remaining limitations
+
+- GitHub CI for this unpublished candidate is pending; R16 remains PENDING until
+  the maintainer publishes and the reviewer confirms both `build` and
+  `native-x11` on the exact successor commit.
+- `xvfb-run` is unavailable locally; the equivalent manual authenticated Xvfb
+  was used and CI retains the `xvfb-run` job.
+- The reset-race SIGSEGV from RobotGo when `XOpenDisplay` fails after a
+  successful XGB probe is a pre-existing library limitation; it is avoided in
+  tests by the keeper/`-noreset` lifecycle and is not treated as scroll success.
+  Controlled loss before dispatch fails closed as above. A mid-CGO display kill
+  may terminate the process and requires supervisor reset; no recovery or retry
+  is added.
+- Native arm64, real VDI/browser/DPI and CROWler conversion remain deferred to
+  later packages. Known Go 1.26.11 advisory risk remains OPEN/DEFERRED.

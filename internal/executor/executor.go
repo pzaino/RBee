@@ -262,7 +262,7 @@ func (e *Executor) Probe(ctx context.Context) error {
 		}
 		return ErrUnavailable
 	case <-ctx.Done():
-		e.cancelQueuedOrActive(j)
+		e.cancelQueuedOrActive(j, ctx.Err())
 		return ctx.Err()
 	}
 }
@@ -327,7 +327,7 @@ func (e *Executor) runGeometryJob(ctx context.Context, charge WorkCharger) (desk
 		}
 		return desktop.Info{}, geometryError(j.outcome, jobCtx)
 	case <-jobCtx.Done():
-		e.cancelQueuedOrActive(j)
+		e.cancelQueuedOrActive(j, jobCtx.Err())
 		<-j.done
 		cancel()
 		if j.outcome.Status == StatusCompleted {
@@ -371,7 +371,7 @@ func (e *Executor) SubmitLeaseRequestWithCharge(ctx context.Context, commands []
 	return e.submitLeaseRequest(ctx, commands, principalID, leaseID, meta, charge)
 }
 
-func (e *Executor) cancelQueuedOrActive(j *job) {
+func (e *Executor) cancelQueuedOrActive(j *job, cause error) {
 	e.mu.Lock()
 	if j.committed {
 		e.mu.Unlock()
@@ -381,8 +381,15 @@ func (e *Executor) cancelQueuedOrActive(j *job) {
 		if e.removeQueuedLocked(j) {
 			j.cancelled = true
 			e.cond.Broadcast()
+			// The caller's context is authoritative when it is already done:
+			// a child job context may not have observed parent cancellation
+			// yet. Fall back to the job context when no cause is supplied.
+			jobErr := j.ctx.Err()
+			if cause == nil {
+				cause = jobErr
+			}
 			status := StatusCancelled
-			if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
+			if errors.Is(cause, context.DeadlineExceeded) || errors.Is(jobErr, context.DeadlineExceeded) {
 				status = StatusTimeout
 			}
 			outcome := Outcome{
@@ -390,7 +397,7 @@ func (e *Executor) cancelQueuedOrActive(j *job) {
 				Effect:      EffectNotStarted,
 				Total:       len(j.commands),
 				FailedIndex: -1,
-				Err:         j.ctx.Err(),
+				Err:         cause,
 			}
 			e.commitJobLocked(j, outcome)
 			e.mu.Unlock()

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -654,4 +655,40 @@ func waitForState(t *testing.T, exec *Executor, want State) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("state = %q, want %q", exec.Snapshot().State, want)
+}
+
+func TestQueuedCancellationUsesCallerDeadlineCause(t *testing.T) {
+	tests := []struct {
+		name       string
+		cause      error
+		wantStatus Status
+	}{
+		{name: "deadline", cause: context.DeadlineExceeded, wantStatus: StatusTimeout},
+		{name: "cancelled", cause: context.Canceled, wantStatus: StatusCancelled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The job context intentionally has no error yet: this models the
+			// parent-cancellation propagation window that the caller's cause
+			// must classify deterministically.
+			j := &job{
+				ctx:      context.Background(),
+				commands: []api.Command{{Action: api.ActionClick}},
+				done:     make(chan struct{}),
+			}
+			exec := &Executor{queue: []*job{j}}
+			exec.cond = sync.NewCond(&exec.mu)
+			exec.cancelQueuedOrActive(j, tt.cause)
+			if !j.committed {
+				t.Fatal("queued job was not committed")
+			}
+			if j.outcome.Status != tt.wantStatus || j.outcome.Effect != EffectNotStarted ||
+				j.outcome.Err != tt.cause {
+				t.Fatalf("outcome = %#v, want status %q effect not_started err %v", j.outcome, tt.wantStatus, tt.cause)
+			}
+			if len(exec.queue) != 0 {
+				t.Fatalf("queue = %#v, want empty", exec.queue)
+			}
+		})
+	}
 }

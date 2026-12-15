@@ -157,11 +157,27 @@ requires the supervisor to reset the isolated display or VDI before reuse.
 Native tests are opt-in and build-tagged to avoid input on a developer desktop:
 
 ```sh
-Xvfb :99 -screen 0 800x600x24 &
-DISPLAY=:99 RBEE_NATIVE_X11_TEST=1 \
-  go test -tags nativex11 -run TestNativeX11Fixture -v ./internal/desktop/native
+xvfb-run -a -s '-screen 0 800x600x24 -noreset -nolisten tcp' \
+  env RBEE_NATIVE_X11_TEST=1 \
+  go test -count=1 -tags nativex11 -run '^TestNativeX11Fixture$' -v ./internal/desktop/native
 ```
 
-The fixture creates and focuses its own X11 window, verifies pointer movement
-and clicks, and checks exact ASCII text and Enter delivery. It does not use a
-user's active desktop.
+`xvfb-run` creates a private Xauthority file for the display and does not expose
+an X TCP listener. `-noreset` prevents a bare Xvfb from resetting when its last
+client disconnects; the fixture also holds a test-only authenticated keeper
+connection for its lifetime, so it remains deterministic even if a developer
+runs it against a fresh Xvfb without that server flag. A manually started Xvfb
+must use the same `-noreset -nolisten tcp` flags and an authenticated
+`XAUTHORITY`.
+
+The fixture creates and focuses its own X11 window, verifies pointer movement,
+clicks, exact ASCII text and Enter delivery, and wheel press/release pairs for
+all four scroll directions. Negative and cancelled-input checks require a live
+receiver, and polling/transport errors fail the test rather than counting as
+silence. It does not use a user's active desktop.
+
+The isolated X server used by a deployed RBee instance is owned by the VDI
+lifecycle and must remain ready for the service lifetime. A genuine server
+reset, death or lost display invalidates the desktop session; RBee does not
+reconnect, unfence or substitute a display, and the supervisor must reset the
+isolated display or VDI before reuse.
