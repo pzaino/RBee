@@ -65,12 +65,21 @@ the executor's serial worker.
 | `internal/security` | Profiles, credential parsing, token and mTLS authentication |
 | `internal/authz` | Desktop grants and action scopes |
 | `internal/ratelimit` | Pre-auth, per-principal and global work admission |
-| `internal/config` | Strict typed configuration and validation |
+| `internal/config` | Strict typed configuration, timeout/connection validation and shared host policy application |
+| `internal/netpolicy` | Shared loopback/future-private bind-address policy for intended and actual listeners |
 | `internal/strictjson` | Duplicate-key-safe JSON for configuration and credentials |
 | `pkg/api` | Wire types, strict command decoding, focus observation type and request fingerprints |
 | `pkg/client` | v1/v2 HTTP client, lease lifecycle, TLS/mTLS, focus observation and outcome queries |
 
 ## Request pipeline
+
+Before any HTTP middleware, the raw TCP listener reserves one of the bounded
+`server.max_connections` slots before accepting from the OS backlog, wraps the
+connection so closure releases exactly once, and is then wrapped by TLS for
+TLS profiles. The TLS handshake and HTTP request phases are bounded by the
+configured timeouts; excess clients wait in the kernel backlog rather than
+spawning goroutines. Shutdown closes new/handshaking/idle sockets, the listener
+and blocked waiters while draining active handlers.
 
 For a management route, the HTTP server applies:
 
@@ -236,9 +245,12 @@ an ambiguous stuck native call faults the executor, clears focus state and
 rejects new work. There is no automatic unfencing.
 
 On `SIGINT` or `SIGTERM`, readiness is cleared, admission stops, queued jobs are
-cancelled, HTTP handlers drain, and the executor waits for native quiescence.
-Only then does cleanup run under its own deadline. Unconfirmed quiescence exits
-non-zero and requires supervisor recovery or display reset.
+cancelled, new/idle/handshaking sockets and the listener are closed while
+blocked accepts/waiters wake, active HTTP handlers drain within the shutdown
+budget, and the executor waits for native quiescence. Only then does cleanup
+run under its own deadline; cleanup never overlaps native work and a stuck CGO
+call is not forcibly interrupted. Unconfirmed quiescence exits non-zero and
+requires supervisor recovery or display reset.
 
 ## State and persistence
 
@@ -259,12 +271,12 @@ restart-based.
 
 | Boundary | Control |
 |---|---|
-| Management client to HTTP | Authentication profile, desktop/action authorization, lease ownership, request IDs, rate/work admission |
-| Browser page to management port | Loopback-only listener, no CORS enablement, credentials never placed in page context |
+| Management client to HTTP | Bounded accepted TCP connections, TLS minimum-version policy, authentication profile, desktop/action authorization, lease ownership, request IDs, rate/work admission |
+| Browser page to management port | Loopback-only listener, no CORS enablement, credentials never placed in page context; SDK supplied HTTPClient/transport is a trusted boundary |
 | RBee to X11 | One isolated display per service, XTEST input, supervisor fencing |
 | VDI supervisor to RBee | Readiness, fault state, exit status, graceful shutdown |
-| Credential files | Restricted permissions, strict parsing, token digests rather than tokens |
-| Logs | Fixed-field audit events; no payloads, focus tokens, raw window IDs, credentials or raw backend errors |
+| Credential files | Restricted permissions, descriptor `fstat` validation, bounded reads, strict parsing, token digests rather than tokens |
+| Logs | Fixed-field audit events; no payloads, focus tokens, raw window IDs, bearer/private-key material, typed text or raw backend errors |
 
 X11 has no per-client input isolation. Any process on the same display can
 inject input or observe geometry. The desktop isolation boundary is therefore
@@ -276,4 +288,6 @@ New native operations must be added to the `desktop.Backend` interface and the
 serial executor path. New HTTP actions must go through the shared API decoder,
 authorization scope map, work admission and executor submission. New persistent
 state would require an explicit design for generation fencing and recovery;
-the current architecture deliberately has none.
+the current architecture deliberately has none. The shipped CLI remains
+loopback-only; the shared bind policy documents future private-address
+validation without enabling remote startup.

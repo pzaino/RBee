@@ -296,7 +296,7 @@ func (a *MTLSAuthenticator) Authenticate(r *http.Request) (Principal, error) {
 }
 
 func readCredentialsFile(path string) ([]byte, error) {
-	data, err := readSecretFile(path, "credentials", true)
+	data, err := readSecretFileLimited(path, "credentials", true, maxCredentialsFileBytes)
 	if err != nil {
 		return nil, err
 	}

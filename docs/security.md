@@ -3,6 +3,11 @@
 RBee selects one explicit security profile from `security.mode`. The service
 fails startup if the selected profile's required files are missing, empty, not
 regular files, or, for credential files, accessible by group or other users.
+Secret and key material is opened through a non-blocking Linux descriptor
+(`O_NONBLOCK|O_CLOEXEC|O_NOCTTY`) and the same opened descriptor is validated
+with `fstat` before reading, preventing a regular-file path swap to a FIFO from
+blocking startup. Other platforms fail closed for security-sensitive secret
+reads rather than claiming equivalent guarantees.
 
 ## Profiles
 
@@ -12,17 +17,37 @@ regular files, or, for credential files, accessible by group or other users.
 | `tls_token` | TLS 1.2 or newer | Bearer token from the credentials file |
 | `mtls` | TLS | client certificate from the configured CA |
 
-`local_token` is never accepted on a non-loopback listener. `tls_token` and
-`mtls` require TLS. In this revision, remote listeners are refused at startup
-until the remaining hardening work is complete; mTLS is accepted on loopback
-with verified client certificates.
+`local_token` is never accepted on a non-loopback listener and requires
+plaintext HTTP on loopback. `tls_token` and `mtls` require TLS with minimum
+version 1.2 and normal TLS 1.3 preference; the shipped CLI refuses
+`server.allow_remote=true`, so mTLS is currently accepted on loopback with
+verified client certificates.
 
 ## Listener checks
 
-Loopback is determined from the actual bound listener address, not from the
-request `Host` header or forwarding headers. A wildcard or non-loopback address
-requires `server.allow_remote=true` and TLS. A `local_token` listener must be
-loopback.
+The intended bind host is validated before any socket is opened, then the
+actual bound TCP address is validated; a failure closes the listener before a
+worker or service becomes reachable. Loopback is determined from the validated
+address, not from the request `Host` header or forwarding headers.
+
+The shared bind policy accepts loopback IPv4/IPv6 literals (including
+canonicalised IPv4-mapped loopback) and `localhost`. The future private
+management path accepts only explicit numeric IPv4 RFC1918 or IPv6 ULA literals
+when `server.allow_remote=true` and TLS is enabled. Wildcard/unspecified
+(`0.0.0.0`, `::`), broadcast, multicast, link-local (including IPv6 zone-bearing
+addresses), public non-private addresses, DNS hostnames and arbitrary port
+strings are rejected even if `allow_remote` is true. There is no silent
+fallback to loopback, no remote bypass flag, environment escape hatch or
+exported test-only production enablement constructor; test-owned private
+listeners are created only in isolated test harnesses after internal
+validation. Note that private addressing is a defence-in-depth network
+constraint, not authentication.
+
+TLS configuration, trust roots, credentials and the certificate/key pair are
+validated before the listener opens. Trust-root verification, certificate
+expiry, EKU and hostname/SAN checks are enforced by TLS and the client; the
+server cannot assert that its own certificate SAN matches every client URL, so
+SDK server verification is authoritative on each connection.
 
 ## Credential file
 
@@ -66,10 +91,16 @@ Rules:
   and `input.keyboard`;
 - the file must be restricted from group and other users (`0600` or stricter on
   Unix-like systems);
-- files over 1 MiB are rejected;
-- the opened descriptor, not only its path, is checked for regular-file type,
-  size and permissions. Trusted secret-manager symlinks are allowed, but the
-  resolved descriptor must satisfy the same rules.
+- files over 1 MiB are rejected (the smaller credential limit is enforced
+  before reading, including if a file grows after `fstat`; certificate, key and
+  CA material retains the 4 MiB limit);
+- the same opened descriptor, not only its path, is checked for regular-file
+  type, size and permissions via `fstat` before any read. A FIFO, directory,
+  socket, device, dangling symlink or path swapped after pre-stat is rejected;
+- trusted secret-manager symlinks to regular restricted files are allowed under
+  the documented assumption that provisioning paths and parent directories are
+  trusted and read-only; a privileged hostile administrator is outside RBee's
+  guarantee.
 
 Only the SHA-256 digest of a bearer token is stored. Bearer tokens must be at
 least 32 bytes. Generate a token with a cryptographic random source and compute
@@ -85,7 +116,11 @@ it in configuration, command-line flags, browser page context or logs.
 
 TLS private key files must also be regular, non-empty, bounded and restricted
 from group/other users on Unix-like systems. Certificate, key and CA files are
-read through validated descriptors before parsing; PEM material is size-bounded.
+read through the same validated descriptors before parsing; PEM material is
+size-bounded. Public certificate/CA permissions remain separate from the
+private-key and credential permission rules. Ordinary regular files on network
+filesystems remain subject to filesystem availability; provisioning should use
+trusted local mounts. Rotation remains restart-based.
 
 Duplicate `Authorization`, `X-RBee-Lease-ID` or `X-RBee-Request-ID` headers are
 rejected rather than selecting one value. This prevents ambiguous identity or
@@ -99,7 +134,10 @@ command route. Missing, malformed or unknown credentials receive 401 with
 never echo the token. Command requests require a JSON media type with no charset
 or UTF-8; other content types receive 415 before decoding.
 
-Health endpoints stay public and never call the native backend.
+Health endpoints (`GET`/`HEAD /healthz` and `/readyz`) are intentionally
+unauthenticated liveness/readiness probes. They return an empty body, expose no
+desktop/credential/outcome details and never call the native backend; they
+still remain on the private management listener surface.
 
 ## Authorization
 
@@ -167,6 +205,14 @@ behind a trusted proxy. Keyed limiter state is held in memory and bounded to
 reaches capacity, so source churn cannot grow it without limit. Health probes
 are exempt from all three stages.
 
+`server.max_connections` bounds accepted TCP sockets independently of rate
+budgets and `server.max_concurrent_requests`: it counts handshaking, idle,
+active and slow sockets from accept through closure. Native and control handler
+slots remain separate; control operations progress on an existing
+authenticated connection while native slots are occupied, but a fully saturated
+TCP connection limit is distinct from handler saturation and can block new
+connections until a slot is released.
+
 ## Audit events
 
 Security-relevant events are emitted as structured records with fixed field
@@ -197,8 +243,22 @@ is read-only and rejects any query string or request body with
 that cannot acquire a slot is shed with 503 and `Retry-After: 1` instead of
 queueing. Health probes do not consume command slots.
 
-Both limits are applied after authentication and rate admission, so
-unauthenticated or rate-limited traffic cannot occupy command capacity.
+`server.max_connections` (default 128, legal range 1..4096) bounds accepted TCP
+connections before TLS wrapping and before HTTP handler goroutines. Excess
+clients remain in the OS accept backlog rather than allocating server
+goroutines; the OS backlog is not an application queue. A connection holds one
+slot across TLS handshake, keepalive, requests and closure, and closure is
+idempotent. Go 1.26.11 bounds TLS handshakes by the minimum positive of
+`read_header_timeout`, `read_timeout` and `write_timeout`; slow headers,
+oversized headers/body, slow bodies and idle keepalives are bounded by the
+existing timeouts and limits. Shutdown closes new/idle/handshaking sockets,
+wakes accept/capacity waiters, and drains active handlers/native work within
+the configured budgets without forcibly interrupting a CGO call.
+
+Body/header/concurrency limits are applied after authentication and rate
+admission; connection admission applies before TLS/HTTP and is intentionally a
+pre-authentication bound. Malformed, unauthenticated, forbidden, wrong-desktop
+or oversized requests never consume authenticated work or reach native input.
 
 Type text is additionally bounded by `execution.max_text_bytes`. This Linux X11
 backend accepts printable ASCII only; other characters are rejected before any
@@ -426,13 +486,20 @@ cancellation retains its typed outcome.
   grants, input scopes and lease ownership. The capability, geometry, focus and
   outcome routes enforce `desktop.read`; lease routes enforce `lease.manage`.
 - Focus tokens are process-local, not persisted and not replicated. They are
-  observation preconditions rather than authentication, and unchanged X11 state
-  keeps the same token until an observed tuple change or process restart.
+  returned only to authorised `desktop.read` focus clients and are never
+  logged. They are observation preconditions rather than authentication, and
+  unchanged X11 state keeps the same token until an observed tuple change or
+  process restart.
 - Focus observation is bounded to the current root and input focus. It does not
   expose window titles, URLs, selection, enumeration or raw window identifiers.
+  Focus guards verify the observed focused window/token; they do not validate
+  that a pointer target belongs to the focused window and do not guarantee that
+  a specific application or browser receives or acts on input.
 - Batch execution is sequential and stops at the first execution failure;
   earlier commands are not rolled back and remaining commands are skipped.
-- Remote access is refused at startup; mTLS is currently loopback-only.
+- Remote access is refused at startup by the shipped CLI; mTLS is currently
+  loopback-only. Future private-network activation requires a separately
+  reviewed CLI/policy change, network deployment review and later gates.
 - Leases are process-local and do not survive restart. A restart creates a new
   instance ID and begins a new lease generation.
 - Request-ID deduplication is opt-in and process-local. Records of the live
@@ -462,12 +529,16 @@ cancellation retains its typed outcome.
 - `pkg/client` refuses plaintext non-loopback URLs and `InsecureSkipVerify`.
   Internally built transports bypass environment HTTP proxies and do not follow
   redirects; a supplied HTTP client is copied and its redirect policy is
-  overridden without mutating the caller's value. A supplied transport remains a
-  trusted infrastructure boundary.
+  overridden without mutating the caller's value. A supplied HTTP client or
+  RoundTripper remains a trusted infrastructure boundary that can bypass the
+  internal transport's proxy, redirect and TLS-configuration assurances; the
+  management path must use the secure default or an independently verified
+  equivalent, and credentials are never attached to proxy or redirect targets.
 - `pkg/client` supports v2 lease acquisition, renewal, release, status, command
   and batch submission, geometry, focus observation and capabilities.
   `WithLease` returns a bound copy rather than mutating a shared client. It does
   not renew leases automatically; callers must renew before expiry or handle
   `409 lease_expired`.
 - The service must remain loopback-only and is not a production security
-  boundary until the remaining hardening work is complete.
+  boundary or a network-accessible desktop controller until a separately
+  reviewed remote activation and later deployment gates are complete.

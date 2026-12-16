@@ -406,8 +406,17 @@ func TestNewAuthenticator(t *testing.T) {
 func TestValidateBind(t *testing.T) {
 	loopback := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3000}
 	ipv6Loopback := &net.TCPAddr{IP: net.ParseIP("::1"), Port: 3000}
+	mappedLoopback := &net.TCPAddr{IP: net.ParseIP("::ffff:127.0.0.1"), Port: 3000}
 	wildcard := &net.TCPAddr{IP: net.ParseIP("0.0.0.0"), Port: 3000}
-	remote := &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 3000}
+	ipv6Wildcard := &net.TCPAddr{IP: net.ParseIP("::"), Port: 3000}
+	private := &net.TCPAddr{IP: net.ParseIP("192.168.10.10"), Port: 3000}
+	mappedPrivate := &net.TCPAddr{IP: net.ParseIP("::ffff:10.0.0.1"), Port: 3000}
+	ula := &net.TCPAddr{IP: net.ParseIP("fd00::1"), Port: 3000}
+	public := &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 3000}
+	multicast := &net.TCPAddr{IP: net.ParseIP("224.0.0.1"), Port: 3000}
+	linkLocal := &net.TCPAddr{IP: net.ParseIP("169.254.1.1"), Port: 3000}
+	broadcast := &net.TCPAddr{IP: net.ParseIP("255.255.255.255"), Port: 3000}
+	zone := &net.TCPAddr{IP: net.ParseIP("fd00::1"), Zone: "eth0", Port: 3000}
 
 	tests := []struct {
 		name        string
@@ -419,16 +428,28 @@ func TestValidateBind(t *testing.T) {
 	}{
 		{name: "local loopback", profile: Profile{Mode: ModeLocalToken}, addr: loopback, ok: true},
 		{name: "local ipv6 loopback", profile: Profile{Mode: ModeLocalToken}, addr: ipv6Loopback, ok: true},
+		{name: "local mapped loopback", profile: Profile{Mode: ModeLocalToken}, addr: mappedLoopback, ok: true},
 		{name: "local wildcard", profile: Profile{Mode: ModeLocalToken}, allowRemote: true, addr: wildcard, tlsEnabled: true},
+		{name: "local with tls", profile: Profile{Mode: ModeLocalToken}, addr: loopback, tlsEnabled: true},
+		{name: "local with allow remote", profile: Profile{Mode: ModeLocalToken}, allowRemote: true, addr: loopback},
 		{name: "tls loopback", profile: Profile{Mode: ModeTLSToken}, addr: loopback, tlsEnabled: true, ok: true},
 		{name: "tls loopback without tls", profile: Profile{Mode: ModeTLSToken}, addr: loopback},
-		{name: "tls remote without opt in", profile: Profile{Mode: ModeTLSToken}, addr: remote, tlsEnabled: true},
-		{name: "tls remote without tls", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: remote},
-		{name: "tls remote", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: remote, tlsEnabled: true, ok: true},
-		{name: "mtls remote", profile: Profile{Mode: ModeMTLS}, allowRemote: true, addr: remote, tlsEnabled: true, ok: true},
+		{name: "tls wildcard", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: wildcard, tlsEnabled: true},
+		{name: "tls wildcard ipv6", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: ipv6Wildcard, tlsEnabled: true},
+		{name: "tls remote without opt in", profile: Profile{Mode: ModeTLSToken}, addr: private, tlsEnabled: true},
+		{name: "tls remote without tls", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: private},
+		{name: "tls private", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: private, tlsEnabled: true, ok: true},
+		{name: "tls mapped private", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: mappedPrivate, tlsEnabled: true, ok: true},
+		{name: "mtls ula", profile: Profile{Mode: ModeMTLS}, allowRemote: true, addr: ula, tlsEnabled: true, ok: true},
+		{name: "tls public", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: public, tlsEnabled: true},
+		{name: "tls multicast", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: multicast, tlsEnabled: true},
+		{name: "tls link local", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: linkLocal, tlsEnabled: true},
+		{name: "tls broadcast", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: broadcast, tlsEnabled: true},
+		{name: "tls zone", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, addr: zone, tlsEnabled: true},
+		{name: "unknown mode", profile: Profile{Mode: "bogus"}, addr: loopback, tlsEnabled: true},
 		{name: "non tcp", profile: Profile{Mode: ModeTLSToken}, addr: &net.UnixAddr{Name: "test", Net: "unix"}, tlsEnabled: true},
+		{name: "nil addr", profile: Profile{Mode: ModeTLSToken}, addr: nil, tlsEnabled: true},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := ValidateBind(tt.profile, tt.allowRemote, tt.addr, tt.tlsEnabled)
@@ -437,6 +458,43 @@ func TestValidateBind(t *testing.T) {
 			}
 			if !tt.ok && err == nil {
 				t.Fatal("ValidateBind unexpectedly succeeded")
+			}
+		})
+	}
+}
+
+func TestValidateBindTarget(t *testing.T) {
+	tests := []struct {
+		name        string
+		profile     Profile
+		allowRemote bool
+		host        string
+		tlsEnabled  bool
+		ok          bool
+	}{
+		{name: "loopback", profile: Profile{Mode: ModeTLSToken}, host: "127.0.0.1", tlsEnabled: true, ok: true},
+		{name: "ipv6 loopback", profile: Profile{Mode: ModeTLSToken}, host: "::1", tlsEnabled: true, ok: true},
+		{name: "localhost", profile: Profile{Mode: ModeLocalToken}, host: "localhost", ok: true},
+		{name: "mapped loopback", profile: Profile{Mode: ModeTLSToken}, host: "::ffff:127.0.0.1", tlsEnabled: true, ok: true},
+		{name: "private ipv4", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, host: "192.168.1.10", tlsEnabled: true, ok: true},
+		{name: "mapped private", profile: Profile{Mode: ModeMTLS}, allowRemote: true, host: "::ffff:10.0.0.1", tlsEnabled: true, ok: true},
+		{name: "private ula", profile: Profile{Mode: ModeMTLS}, allowRemote: true, host: "fd00::1", tlsEnabled: true, ok: true},
+		{name: "dns hostname", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, host: "vdi.example.com", tlsEnabled: true},
+		{name: "wildcard", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, host: "0.0.0.0", tlsEnabled: true},
+		{name: "public", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, host: "8.8.8.8", tlsEnabled: true},
+		{name: "multicast", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, host: "224.0.0.1", tlsEnabled: true},
+		{name: "link local zone", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, host: "fe80::1%eth0", tlsEnabled: true},
+		{name: "private without remote", profile: Profile{Mode: ModeTLSToken}, host: "10.0.0.1", tlsEnabled: true},
+		{name: "private without tls", profile: Profile{Mode: ModeTLSToken}, allowRemote: true, host: "10.0.0.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateBindTarget(tt.profile, tt.allowRemote, tt.host, tt.tlsEnabled)
+			if tt.ok && err != nil {
+				t.Fatalf("ValidateBindTarget: %v", err)
+			}
+			if !tt.ok && err == nil {
+				t.Fatal("ValidateBindTarget unexpectedly succeeded")
 			}
 		})
 	}

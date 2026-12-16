@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/pzaino/RBee/internal/config"
@@ -85,9 +86,62 @@ func mtlsConfigForCertificate(certificate tls.Certificate, clientCAs *x509.CertP
 	return cfg
 }
 
+type connStateTracker struct {
+	mu      sync.Mutex
+	closing bool
+	states  map[net.Conn]http.ConnState
+}
+
+func newConnStateTracker() *connStateTracker {
+	return &connStateTracker{states: make(map[net.Conn]http.ConnState)}
+}
+
+func (t *connStateTracker) onState(conn net.Conn, state http.ConnState) {
+	t.mu.Lock()
+	switch state {
+	case http.StateClosed, http.StateHijacked:
+		delete(t.states, conn)
+		t.mu.Unlock()
+		return
+	case http.StateNew, http.StateIdle:
+		if t.closing {
+			t.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		t.states[conn] = state
+	case http.StateActive:
+		t.states[conn] = state
+	}
+	t.mu.Unlock()
+}
+
+func (t *connStateTracker) closeNewAndIdle() {
+	t.mu.Lock()
+	t.closing = true
+	toClose := make([]net.Conn, 0)
+	for conn, state := range t.states {
+		if state == http.StateNew || state == http.StateIdle {
+			toClose = append(toClose, conn)
+		}
+	}
+	t.mu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
+}
+
 func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConfig *tls.Config, shutdownTimeout, cleanupTimeout time.Duration, coordinator shutdownCoordinator, logger *slog.Logger) error {
 	if tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
+	}
+	tracker := newConnStateTracker()
+	previousConnState := srv.ConnState
+	srv.ConnState = func(conn net.Conn, state http.ConnState) {
+		tracker.onState(conn, state)
+		if previousConnState != nil {
+			previousConnState(conn, state)
+		}
 	}
 
 	serveErr := make(chan error, 1)
@@ -100,6 +154,8 @@ func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConf
 		if coordinator != nil {
 			coordinator.BeginShutdown()
 		}
+		tracker.closeNewAndIdle()
+		_ = srv.Close()
 		waitErr := waitCoordinator(coordinator, shutdownTimeout)
 		cleanupErr := waitErr
 		if waitErr == nil {
@@ -113,6 +169,7 @@ func serve(ctx context.Context, srv *http.Server, listener net.Listener, tlsConf
 		if coordinator != nil {
 			coordinator.BeginShutdown()
 		}
+		tracker.closeNewAndIdle()
 		logger.Info("Shutting down server")
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)

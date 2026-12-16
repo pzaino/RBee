@@ -16,9 +16,10 @@ package config
 
 import (
 	"fmt"
-	"net"
 	"strings"
 
+	"github.com/pzaino/RBee/internal/executor"
+	"github.com/pzaino/RBee/internal/netpolicy"
 	"github.com/pzaino/RBee/pkg/api"
 )
 
@@ -26,6 +27,7 @@ const (
 	maxHeaderBytesLimit         = 1 << 20
 	maxBodyBytesLimit     int64 = 16 << 20
 	maxConcurrentLimit          = 1024
+	maxConnectionsLimit         = 4096
 	maxQueueCapacity            = 1024
 	maxTextBytesLimit           = 1 << 20
 	maxBatchCommandsLimit       = 1024
@@ -61,6 +63,9 @@ func (c Config) Validate() error {
 	}
 	if c.Server.MaxConcurrentRequests < 1 || c.Server.MaxConcurrentRequests > maxConcurrentLimit {
 		return fmt.Errorf("server.max_concurrent_requests must be between 1 and %d", maxConcurrentLimit)
+	}
+	if c.Server.MaxConnections < 1 || c.Server.MaxConnections > maxConnectionsLimit {
+		return fmt.Errorf("server.max_connections must be between 1 and %d", maxConnectionsLimit)
 	}
 
 	switch c.Security.Mode {
@@ -124,8 +129,17 @@ func (c Config) Validate() error {
 	if c.Server.WriteTimeout.Std() <= c.Execution.MaxCommandTimeout.Std() {
 		return fmt.Errorf("server.write_timeout must exceed execution.max_command_timeout")
 	}
-	if c.Server.WriteTimeout.Std() < c.Server.ReadTimeout.Std()+c.Execution.MaxCommandTimeout.Std() {
+	if c.Server.WriteTimeout.Std() < c.Server.ReadTimeout.Std() ||
+		c.Server.WriteTimeout.Std()-c.Server.ReadTimeout.Std() < c.Execution.MaxCommandTimeout.Std() {
 		return fmt.Errorf("server.write_timeout must cover server.read_timeout plus execution.max_command_timeout")
+	}
+	releaseBudget, ok := executor.LeaseReleaseBudget(c.Execution.CommandTimeout.Std(), c.Execution.CleanupTimeout.Std())
+	if !ok {
+		return fmt.Errorf("execution.command_timeout plus execution.cleanup_timeout exceeds the supported duration")
+	}
+	if c.Server.WriteTimeout.Std() < c.Server.ReadTimeout.Std() ||
+		c.Server.WriteTimeout.Std()-c.Server.ReadTimeout.Std() < releaseBudget {
+		return fmt.Errorf("server.write_timeout must cover server.read_timeout plus the lease release budget of %s", releaseBudget)
 	}
 	if c.Execution.LeaseDuration.Std() <= c.Execution.MaxCommandTimeout.Std() {
 		return fmt.Errorf("execution.lease_duration must exceed execution.max_command_timeout")
@@ -162,26 +176,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("logging.format must be json or text")
 	}
 
-	loopback := isLoopbackHost(c.Server.Host)
-	if !loopback && !c.Server.AllowRemote {
-		return fmt.Errorf("server.host %q requires server.allow_remote", c.Server.Host)
+	tlsEnabled := c.Security.Mode != "local_token"
+	if err := netpolicy.ValidateHost(c.Security.Mode, c.Server.AllowRemote, c.Server.Host, tlsEnabled); err != nil {
+		return err
 	}
-	if c.Server.AllowRemote && c.Security.Mode == "local_token" {
-		return fmt.Errorf("security.mode local_token cannot be combined with server.allow_remote")
-	}
-	if !loopback && c.Security.Mode == "local_token" {
-		return fmt.Errorf("security.mode local_token requires a loopback server.host")
-	}
-
 	return nil
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
 }

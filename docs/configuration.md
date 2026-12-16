@@ -34,10 +34,15 @@ values. Malformed ports, rates, durations and unknown `-sslmode` values are
 startup errors. Secrets and token material are never accepted as command-line
 values; use restricted credential files.
 
-In this revision, `server.allow_remote=true` is refused at startup. Token
-authentication is enforced for the command route; the credentials file
-must exist, be non-empty and not be accessible by group or other users. mTLS
-verifies client certificates against `ca_file` and maps their fingerprints
+In this revision, `server.allow_remote=true` is refused at startup by the
+shipped CLI. The shared bind policy validates loopback literals/`localhost`, or
+an explicit numeric private IPv4 RFC1918/IPv6 ULA literal with
+`allow_remote=true` and TLS for a separately reviewed future activation. It
+rejects DNS hostnames, wildcard/unspecified, public, multicast, broadcast and
+link-local or zone-bearing addresses; the shipped CLI still refuses remote
+opt-in. Token authentication is enforced for the command route; the credentials
+file must exist, be non-empty and not be accessible by group or other users.
+mTLS verifies client certificates against `ca_file` and maps their fingerprints
 through the `certificates` section of `credentials_file`. Desktop grants and
 action scopes are enforced for the command route: the configured `desktop.id`
 must be granted to the principal, mouse actions require `input.mouse`, and
@@ -75,6 +80,7 @@ The configuration file is a single JSON object.
 | `server.max_header_bytes` | `16384` |
 | `server.max_body_bytes` | `65536` |
 | `server.max_concurrent_requests` | `64` |
+| `server.max_connections` | `128` |
 | `security.mode` | `tls_token` |
 | `security.cert_file`, `key_file`, `ca_file`, `credentials_file` | empty |
 | `desktop.id` | empty |
@@ -121,6 +127,7 @@ registers the legacy `/v1/rb` and `/v1/rb/batch` routes. With the default
 | `RBEE_SERVER_MAX_HEADER_BYTES` | `server.max_header_bytes` |
 | `RBEE_SERVER_MAX_BODY_BYTES` | `server.max_body_bytes` |
 | `RBEE_SERVER_MAX_CONCURRENT_REQUESTS` | `server.max_concurrent_requests` |
+| `RBEE_SERVER_MAX_CONNECTIONS` | `server.max_connections` |
 | `RBEE_SECURITY_MODE` | `security.mode` |
 | `RBEE_SECURITY_CERT_FILE` | `security.cert_file` |
 | `RBEE_SECURITY_KEY_FILE` | `security.key_file` |
@@ -151,18 +158,51 @@ registers the legacy `/v1/rb` and `/v1/rb/batch` routes. With the default
 ## Server lifecycle
 
 The configured read-header, read, write and idle timeouts and
-`server.max_header_bytes` are applied to the HTTP server. TLS certificate and
-key loading and listener binding are completed before the startup message is
-emitted.
+`server.max_header_bytes` are applied to the HTTP server. The intended bind
+host is validated before any socket is opened; TLS certificate, private key, CA
+and credential loading and listener binding are completed before the startup
+message is emitted. Invalid configuration, credentials, trust roots or TLS key
+pairs fail before a listener is reachable.
+
+`server.max_connections` bounds accepted TCP sockets (default 128, legal range
+`1..4096`), including handshaking, idle keepalive, active and slow connections.
+It is separate from `server.max_concurrent_requests`, which bounds HTTP handlers
+in flight. The raw TCP listener reserves a connection slot before `Accept` and
+is wrapped before TLS; excess clients wait in the operating-system accept
+backlog rather than allocating goroutines. A slot is held until the connection
+is closed (including TLS handshake failure, client EOF, transport error,
+server shutdown and repeated Close). The OS backlog size is kernel-dependent
+and is not a second application queue.
+
+Go HTTP/1.1 is the negotiated protocol for this `tls.NewListener` + `Serve`
+path because the server does not advertise HTTP/2 ALPN. Go 1.26.11 applies a
+TLS handshake deadline equal to the minimum positive of `read_header_timeout`,
+`read_timeout` and `write_timeout`; all three are required to be positive, so
+stalled handshakes are bounded without a separate setting. Request headers are
+bounded by `read_header_timeout`/`max_header_bytes`, the whole request read by
+`read_timeout`, response delivery by `write_timeout`, and idle keepalive by
+`idle_timeout`.
+
+The configured timeouts include the detached lease-release upper bound:
+`execution.command_timeout + execution.cleanup_timeout + 100ms` cancellation
+grace. Validation uses checked duration arithmetic and requires
+`server.write_timeout` to cover both `server.read_timeout +
+execution.max_command_timeout` and `server.read_timeout + lease release upper
+bound`. HTTP delivery timeouts are not execution outcomes: an accepted command
+or idempotent request remains authoritative even if the client loses the
+response; reconcile through the request outcome or lease state rather than
+automatically retrying ambiguous work.
 
 `SIGINT` and `SIGTERM` request shutdown. Readiness is cleared and executor
-admission stops, queued jobs are cancelled, and in-flight HTTP handlers are
-drained up to `execution.shutdown_timeout`. The serial native worker must then
-terminate before cleanup runs with the independent `execution.cleanup_timeout`.
-Cleanup is skipped when native quiescence cannot be confirmed. Successful drain
-and cleanup exit with status 0; a shutdown, native-drain or cleanup failure
-exits non-zero. An ambiguous stuck native call requires supervisor recovery or
-display reset before reuse.
+admission stops, queued jobs are cancelled, and idle or new/handshaking
+connections are closed while in-flight HTTP handlers are drained up to
+`execution.shutdown_timeout`; the listener closes, wakes blocked accepts and
+capacity waiters, and releases underlying sockets. The serial native worker
+must then terminate before cleanup runs with the independent
+`execution.cleanup_timeout`. Cleanup is skipped when native quiescence cannot be
+confirmed. Successful drain and cleanup exit with status 0; a shutdown,
+native-drain or cleanup failure exits non-zero. An ambiguous stuck native call
+requires supervisor recovery or display reset before reuse.
 
 ## Execution boundary
 
@@ -305,6 +345,7 @@ The loader rejects:
 - header limits outside `1..1MiB`;
 - body limits outside `1..16MiB`;
 - concurrent-request limits outside `1..1024`;
+- connection limits outside `1..4096`;
 - queue capacities outside `1..1024`;
 - text limits outside `1..1MiB`;
 - batch limits outside `1..1024`;
@@ -318,10 +359,15 @@ The loader rejects:
 - `server.write_timeout` not greater than `execution.max_command_timeout`;
 - `server.write_timeout` smaller than `server.read_timeout` plus
   `execution.max_command_timeout` (insufficient response headroom);
+- `server.write_timeout` smaller than `server.read_timeout` plus the lease
+  release budget (`execution.command_timeout + execution.cleanup_timeout +
+  100ms`), or duration arithmetic overflow;
 - `execution.lease_duration` not greater than `execution.max_command_timeout`;
 - `execution.shutdown_timeout` not greater than `execution.cleanup_timeout`;
 - a non-loopback bind without `server.allow_remote`;
-- `local_token` combined with `server.allow_remote` or a non-loopback bind.
+- a wildcard/unspecified, public, multicast, broadcast, link-local,
+  zone-bearing or DNS hostname for the future private management path;
+- `local_token` combined with `server.allow_remote`, TLS or a non-loopback bind.
 
 `security.mode` accepts `tls_token`, `mtls` or `local_token`.
 

@@ -557,8 +557,9 @@ earlier C01–C04, D00, D02 or D02-R evidence.
   Unchanged observations retain the token; any observed state, window, bounds or
   generation change invalidates old tokens, including A→B→A. The executor keeps
   only the single current observation tuple, clears it on fault and keeps no
-  token registry or historical window IDs. Tokens and raw window IDs are never
-  returned to HTTP clients or logged.
+  token registry or historical window IDs. Focus tokens are returned only to
+  authorised `desktop.read` focus clients and are never logged; raw window IDs
+  are neither returned nor logged.
 - Optional `expected_focus` guards are v2-only on `type`, `keyTap`, `click` and
   `right_click`, with a 64-character lowercase hexadecimal token shape. They are
   rejected on `moveMouse`, `scroll`, v1, unsupported backends and malformed
@@ -638,3 +639,195 @@ was performed; the original checkout remained unmodified at the baseline.
   focus and never exposes titles, URLs, selection or window enumeration.
 - A mid-CGO display kill remains able to terminate the process and requires
   supervisor reset; no production reconnect or keepalive is added.
+
+## D04 private management transport and security hardening
+
+This section records the bounded TCP admission, validated future private bind
+policy, descriptor-safe secret loading, lifecycle integration and isolated
+end-to-end TLS/mTLS qualification on top of the published D03 baseline. It does
+not alter the earlier C01–C04, D00, D02, D02-R or D03 evidence. The shipped CLI
+still refuses `server.allow_remote=true`; this is not remote activation.
+
+| Item | Value |
+|---|---|
+| Reviewed baseline | `bfd9ecbdda52bfbdf90a36a035614845e4f09d4a` (`develop`) |
+| Baseline CI | GitHub Actions run `49882661791` completed `success` on `bfd9ecb`: `build` job `153722173253` and `native-x11` job `153722173953` both `success` |
+| Toolchain | Go 1.26.11, `GOTOOLCHAIN=local`; RobotGo v0.110.8, XGB v0.10.0, x/image v0.38.0; no new dependencies |
+| Isolated workspace | `/media/data/opencode/rbee/d04-bfd9ecb-20261216` |
+| Ordinary test count | 490 top-level tests, 454 subtests, 1 conditional skip in the default loopback run (the private-namespace test is executed separately below) |
+| Ordinary coverage | 78.5% total statements (tagged native fixture coverage is separate; default native package 9.9%) |
+
+### Implementation summary
+
+- `internal/netpolicy` is the shared intended/actual bind policy. Loopback
+  IPv4/IPv6 (including canonicalised IPv4-mapped forms) and `localhost` are
+  accepted for loopback operation. Non-loopback listeners require
+  `server.allow_remote=true`, TLS, and an explicit numeric RFC1918 IPv4 or IPv6
+  ULA literal; wildcard/unspecified, broadcast, multicast, link-local/IPv6
+  zone-bearing, public non-private and DNS hostnames are rejected. Unknown modes
+  are rejected independently; `local_token` requires loopback plaintext and
+  cannot be combined with `allow_remote`.
+- `security.ValidateBindTarget` validates the intended host before any socket;
+  `security.ValidateBind` verifies the actual bound TCP address and closes the
+  listener on mismatch. The shipped CLI keeps `startupPolicyError` refusing
+  `server.allow_remote=true` for all profiles/config/env/flag paths; no bypass
+  flag, environment escape hatch, hidden build tag or production constructor was
+  added.
+- `server.max_connections` (`RBEE_SERVER_MAX_CONNECTIONS`, default 128, range
+  1..4096) is validated with checked config/env parsing and added to the example
+  config. The raw TCP listener (`cmd/rbee/listener.go`) reserves one slot before
+  `Accept`, wraps connections before TLS, releases exactly once on
+  Close/Accept-error/TLS failure/shutdown, wakes blocked accept/capacity waiters
+  on Close and keeps excess clients in the OS backlog without waiter goroutines.
+  Handler concurrency, native queue and TLS/HTTP limits remain separate.
+- Go 1.26.11 `http.Server` through `tls.NewListener` + `Serve` negotiates
+  HTTP/1.1 with empty ALPN (no HTTP/2 advertisement) and bounds TLS handshakes by
+  the minimum positive of `ReadHeaderTimeout`, `ReadTimeout` and `WriteTimeout`.
+  The existing timeout constraints were kept with checked duration arithmetic,
+  and `server.write_timeout` now also covers `server.read_timeout +` the
+  detached lease-release upper bound `execution.command_timeout +
+  execution.cleanup_timeout + 100ms` cancellation grace.
+- `serve` tracks HTTP connection state: on shutdown it closes new/handshaking
+  and idle sockets, closes the listener (waking blocked accepts/waiters), drains
+  active handlers/native work within budget and never forcibly interrupts a CGO
+  call. Cleanup remains after native quiescence with its independent deadline.
+- Startup now validates remote-refusal policy, credentials, authentication and
+  TLS material before creating the serial worker/listener, validates intended
+  host before bind, verifies actual bind and closes on failure; listener accept
+  errors release reserved slots.
+- `internal/security` opens secret/private-key material on Linux with
+  `O_NONBLOCK|O_CLOEXEC|O_NOCTTY` and validates the same opened descriptor via
+  `fstat` before bounded reads (1 MiB credentials, 4 MiB certificate/key/CA,
+  including files growing after stat). FIFOs, symlinks to FIFOs, directories,
+  sockets, devices, dangling symlinks and pre-stat-to-open path swaps are
+  rejected promptly; trusted secret-manager symlinks to restricted regular files
+  continue to work. Non-Linux secret reads fail closed. No production secret
+  content is printed or logged.
+- The SDK remains on its secure default direct transport (no environment proxy,
+  no redirects, TLS verification enforced, plaintext only loopback). A
+  caller-supplied `HTTPClient`/RoundTripper is documented as a trusted boundary
+  that can bypass those internal assurances; migration/operations guidance
+  requires the secure default or an independently verified equivalent for
+  management traffic.
+
+### Test-case matrix
+
+| ID | Result | Evidence |
+|---|---|---|
+| T01 | PASS | Baseline `bfd9ecb` clean; run `49882661791` both jobs `success`; Go 1.26.11; isolated clone from baseline with no historical patch reapplied. |
+| T02 | PASS | `TestD04ShippedCLIRefusesRemoteForAllProfilesAndPaths`; live shipped binary `run-cli-checks.sh` config/env/flag paths for `local_token`, `tls_token`, `mtls` exit 1 with selected port closed. |
+| T03 | PASS | `TestDefaults`, `TestMaxConnectionsDefaultsAndPrecedence`, `TestEnvironmentErrors` overflow, validation cases zero/negative/4097; example config loads with 128. |
+| T04 | PASS | `internal/netpolicy` `TestValidateHostPolicy`/`TestValidateTCPAddrPolicy`; `security` `TestValidateBind`/`TestValidateBindTarget`; config validation matrix covers loopback IPv4/IPv6/mapped, RFC1918, ULA, wildcard, public, multicast, broadcast, link-local/zone, invalid mode and TLS false. |
+| T05 | PASS | `TestD04ListenBoundRejectsMismatchAndClosesListener`: intended DNS rejected before listen; mismatched wildcard actual listener rejected and closed. `TestValidateHostPolicy` rejects DNS/wildcard. |
+| T06 | PASS | `TestD04TLSAndMTLSHandshakeMatrix/tls_token`, `/wrong_san_server`, `/expired_server_cert`; wrong CA, plaintext-to-TLS and remote plaintext SDK refusal; `TestD04ProtocolNegotiationStaysHTTP11`. |
+| T07 | PASS | `TestD04TLSAndMTLSHandshakeMatrix/mtls`: mapped cert works; absent/untrusted/expired/wrong-EKU fail at handshake; unmapped cert reaches HTTP 401 and bearer fallback is rejected; zero native input on denials. Existing mTLS integration tests also pass. |
+| T08 | PASS | `TestD04LoadTLSConfigRejectsBadMaterialsAndRedactsMarker`; existing profile/credential tests; live `t08-*` shipped-binary checks for missing/malformed/FIFO credentials, missing/mismatched/malformed key, empty/malformed CA, bad key mode all exit 1 with port closed and no key/CA marker leaked. |
+| T09 | PASS | Existing `pkg/client` tests `TestNewRejectsInvalidConfig`, `TestInternalTransportDisablesProxy`, `TestExecuteRejectsRedirectWithoutFollowing`, `TestProvidedHTTPClientRedirectsAreDisabled`, `TestNewTLSConfig`, `TestExecuteWithTLSConfig`, `TestMTLSClientPresentsCertificate`; new private plaintext SDK refusal assertions. |
+| T10 | PASS | `TestD04TLSAndMTLSHandshakeMatrix/tls_token` keyboard-only principal 403 before click; `TestD04TwoDesktopsIsolationAndContention` wrong desktop 403 before backend input; existing authorization/forwarded-header tests pass. |
+| T11 | PASS | `TestD04BoundedListenerCapsAcceptedConnections` and `TestD04ConnectionCapWithLoopbackTLSAndMTLSProfiles`: max 2, third TCP connect entered OS backlog while accepted=2 active=2 handler max=2, no waiter goroutine growth; only accepted after slot release. |
+| T12 | PASS | `TestD04TLSHandshakeTimeoutAndInvalidHandshakesReleaseSlot`: stalled ClientHello closed by Go handshake deadline (short test config), repeated invalid handshakes release single slot, subsequent valid TLS works; `TestD04BoundedListenerCloseAcceptErrorsAndIdempotentRelease` covers repeated Close/idempotency. |
+| T13 | PASS | `TestD04SlowHeadersBodyOversizedHeaderAndIdleKeepalive`, `TestD04OversizedBodyAndHeaderOverTLSAreBounded`, plus existing declared/streamed/trailing body limit tests; slow header/body, 431 header and 413 body release slots and subsequent valid client works. |
+| T14 | PASS | `TestD04PersistentConnectionCountsOnceAndLeaksNoSlot` (3 keepalive requests accepted=1 active=1; abrupt reset releases); `TestD04RepeatedListenerShutdownNoDescriptorOrGoroutineLeak` 20 cycles fds 7→7, goroutines 2→2; protocol remains HTTP/1.1. |
+| T15 | PASS | `TestD04BoundedListenerCloseAcceptErrorsAndIdempotentRelease` (capacity waiter woken, blocked inner Accept woken, accept error reservation released, no polling); `TestD04ListenBoundRejectsMismatchAndClosesListener`; existing `TestServeReturnsServeError`. |
+| T16 | PASS | `TestD04ShutdownWithIdleAndHandshakingSockets` (2/2 slots idle+handshaking closed promptly, events begin/wait/cleanup, cleanup context valid); `TestD04ShutdownDrainsActiveHandlerWithoutClosingItEarly`; 20-cycle repeat. |
+| T17 | PASS | Existing `TestShutdownCancelsActiveCooperativeJob`, `TestShutdownDrainsQueueAndCleanupRunsLast`, `TestNonCooperativeCleanupFailsReleaseClosed`, `TestShutdownDuringCleanupDoesNotStartSecondCleanup`, `TestConcurrentReleaseCleanupFailureIsConsistent`, `TestCleanupDeadlineRejectsLateNilReturn`, `TestReleaseWaitsForCleanupBeforeNewOwner` all pass and remain fenced/serialised. |
+| T18 | PASS | `TestD04ControlLivenessUnderNativeSaturationAndTCPExhaustion`: control succeeds on established authenticated TLS connection with native handler slot occupied; new connection times out while TCP cap 2/2 saturated and succeeds after slot release. Existing control-budget tests pass. |
+| T19 | PASS | `TestSecretFileRejectsFIFOWithBoundedSubprocess` direct FIFO and symlink-to-FIFO children exit quickly with non-regular rejection, never block/kill; `TestSecretFileDescriptorValidationAfterPreStatReplacement` proves pre-stat regular then swap to FIFO is rejected via fstat; live FIFO credentials startup check. |
+| T20 | PASS | `TestSecretFileRejectsNonRegularEmptyOverlargeAndPermissions` (directory, Unix socket, `/dev/null` symlink/device, dangling symlink, empty, sparse 1 MiB+1, permissions); `TestSecretFileTrustedRegularSymlinkWorks`; `TestSecretFileGrowAfterStatIsBounded`. |
+| T21 | PASS | Existing token/mTLS credentials/digest/duplicate-key tests and `TestLoadTokenAuthenticatorFileErrors`; `TestNewTLSConfig` malformed/missing cert/key/CA; new `TestD04LoadTLSConfig...` mismatched key pair/malformed PEM/bad CA; bounded reads retain semantics. |
+| T22 | PASS | `TestD04TwoDesktopsIsolationAndContention`: distinct desktop/instance IDs, two engines contend on `vdi-a` (409 lease_conflict), engine1 operates `vdi-b` independently while A is leased, wrong desktop 403 and foreign lease 409 with zero cross-desktop native input. |
+| T23 | PASS (isolated netns) | `TestD04PrivateNetworkTransportOutsideLoopback` executed inside `unshare -Urn` with dummy interface `10.77.0.1/24` and `fd77::1/64`: `tls_token` and `mtls` both pass over RFC1918 IPv4 and IPv6 ULA with no host port mapping or public ingress, ephemeral PKI/credentials, fake desktop and owned teardown. Reproducer script: `/media/data/opencode/rbee/evidence/d04/final-validation/run-private-network.sh`; log `private-network.log`. |
+| T24 | PASS | `TestD04TransportFocusGeometryGuardsScrollAndWorkCosts`: TLS end-to-end capabilities/focus/geometry, guarded type cost 2, stale focus 409 no input, targeted guarded click cost 3, scroll cost 2/detents, oversized scroll 400 no charge/input, mixed batch click+scroll+guarded type cost 4 and order, v1 disabled 404. |
+| T25 | PASS | `TestD04ResponseLossReplayConflictAndCoalescing`: raw authenticated request response dropped after native start, outcome reconciled and SDK replay returns completed with exactly one click and one charge; different body/lease conflicts; two concurrent duplicates coalesce to one click/charge. Existing replay/expiry/conflict tests pass. |
+| T26 | PASS | `TestD04RestartInvalidatesIdentityLeaseFocusTokenAndOutcome`: restarted instance ID differs, old outcome 404 without auto-retry/input, old bound client identity protocol error, old lease rejected 409, old focus token stale_focus 409 before input, fresh focus token token differs and guard works. |
+| T27 | PASS | `TestD04LogsRedactBearerFocusTextWindowIDAndKeyMarkers` with JSON debug logs and dummy markers: no valid/wrong bearer, focus token, typed text, raw window ID, lease ID or private-key marker in logs; audit/debug events still emitted. |
+| T28 | PASS | Exact `go test -count=1 -tags nativex11 -run '^TestNativeX11(Focus)?Fixture$' -v ./internal/desktop/native` under owned authenticated Xvfb `-noreset -nolisten tcp` passed both fixtures without changing keeper/strict assertions. Log `native/exact-go-test.log`. |
+| T29 | PASS | Full/race/CGO-free/vet/build/autobuild/module verify/repeated race20/staticcheck/shellcheck pass; Windows amd64 and linux/arm64 no-CGO cross-builds pass; 20-cycle listener shutdown fds 7→7 goroutines 2→2; race20 pass. |
+| T30 | PASS | One incremental patch generated against `bfd9ecb`, applied with `git apply --check`/`git apply` to a fresh baseline clone; file hashes match; applied tree passes full/race/CGO-free/vet/build/module verify. Existing CI YAML retained and YAML-parsed valid. |
+
+### Validation executed
+
+All commands used Go 1.26.11 with `GOTOOLCHAIN=local` in the isolated workspace:
+
+| Command | Result |
+|---|---|
+| `go version` and `go env GOVERSION GOOS GOARCH CGO_ENABLED` | `go1.26.11 linux amd64 1` |
+| `git diff --check` and `gofmt -l cmd internal pkg integration` | clean |
+| `go mod tidy` and `go mod verify` | no module changes; all modules verified |
+| `go test -count=1 -v ./...` | pass; 490 top-level tests, 454 subtests, 1 conditional skip (private-netns gated) |
+| `go test -race -count=1 ./...` | pass |
+| `CGO_ENABLED=0 go test -count=1 ./...` | pass |
+| `go vet ./...` and `CGO_ENABLED=0 go vet ./...` | pass |
+| `go test -race -count=20 -timeout=15m ./cmd/rbee ./internal/security ./internal/executor ./internal/server ./integration ./pkg/client ./internal/ratelimit` | pass |
+| `go build ./...`, `./autobuild.sh all`, Windows amd64 CGO=0 and linux/arm64 CGO=0 builds | pass |
+| `go test -count=1 -coverprofile=... ./...` | pass; 78.5% total statements |
+| `staticcheck ./...` | clean (staticcheck 2025.1.1 / 0.6.1) |
+| `shellcheck -x` tracked scripts | clean (0.10.0) |
+| `govulncheck ./...` | exit 3; only known deferred standard-library findings `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`; no new reachable finding (govulncheck v1.1.4) |
+| Live isolated private-network qualification | pass; tls_token + mTLS over `10.77.0.1` and `fd77::1` inside `unshare -Urn` |
+| Native fixture invocation | pass; both fixtures under owned authenticated Xvfb |
+| Shipped binary CLI/startup checks | pass; 9 remote-refusal cases, 9 startup-material failure cases with closed ports, redaction, valid startup/health/SIGTERM exit 0 |
+
+Measured listener/shutdown evidence:
+- connection cap test: third TCP connect succeeded in the OS backlog while
+  `accepted=2`, `active=2`, handler peak `max=2`; third handler started only
+  after slot release;
+- 20-cycle shutdown repetitions: file descriptors `7` before/after, goroutines
+  `2` before/after;
+- lease-release validation formula: `command_timeout + cleanup_timeout + 100ms`
+  (default 15.1s), checked against write timeout with overflow rejection;
+- Go TLS handshake bound verified as minimum positive of
+  `ReadHeaderTimeout/ReadTimeout/WriteTimeout` (short test config released
+  stalled handshake and invalid handshakes).
+
+### Recorded validation first-attempt failures
+
+The following failures occurred during development/validation and were fixed
+and rerun; none were suppressed:
+- Initial D04 transport test run had harness/expectation defects: raw TLS test
+  helper omitted `ServerName`; oversized-header test payload was below Go's 4 KiB
+  header slack; wrong-SAN/expired checks counted the startup probe `Info`
+  operation as native input; old bound-client restart check targeted the stopped
+  server URL; TCP-cap test counted the health connection in cumulative accepted
+  count; timed-out third client needed idle-connection cleanup before asserting
+  release. Tests were corrected and rerun; production code did not need a fix
+  from these failures.
+- First final-matrix rerun failed `TestD04BoundedListenerCapsAcceptedConnections`
+  (and the same ordering assumption in the profile-cap test under race/coverage)
+  because two concurrent handlers can start in either order; tests now compare
+  the started-ID set. Full matrix rerun passed cleanly.
+- No production implementation defect was found by these test failures; the
+  final candidate and applied-tree matrix are green.
+
+### Patch and applied-tree validation
+
+The increment was generated from the isolated workspace against
+`bfd9ecbdda52bfbdf90a36a035614845e4f09d4a` with
+`git diff --binary --full-index --no-ext-diff`, including new policy, listener,
+test and documentation files. It includes no secrets, logs, binaries or
+temporary files. It was validated with `git apply --check` and applied to a
+fresh clone of that baseline; the applied tree's changed-file hashes match the
+isolated workspace and it passed full, race, CGO-free, vet, build, module
+verification and the relevant new D04 tests. No commit, tag, push or publication
+was performed; the original checkout remained unmodified at the baseline.
+
+### Limitations and deferred gates
+
+- External CI and CodeQL for this successor candidate remain PENDING until the
+  maintainer publishes; run `49882661791` applies to baseline `bfd9ecb`, not
+  this patch. GitHub build and native-X11 jobs must pass on the successor before
+  D05.
+- Production remote access remains prohibited. The shared future private-bind
+  policy and isolated netns qualification do not enable remote listeners; the
+  shipped CLI still refuses `server.allow_remote=true` and later activation
+  requires separate review/approval and deployment gates.
+- `xvfb-run` was unavailable locally; the documented equivalent owned
+  authenticated Xvfb with `-noreset -nolisten tcp` was used. CI retains its
+  `xvfb-run` job and existing mandatory checks.
+- Native arm64 CGO input, real VDI/browser/DPI qualification, CROWler changes
+  and D05+ work were not executed. Known Go 1.26.11 advisories remain
+  OPEN/DEFERRED. Only HTTP/1.1 is negotiated on TLS in this revision; no
+  HTTP/2 feature was added.
+- Private-network qualification used a test-owned user/network namespace with a
+  dummy private interface and no host port mapping or public ingress; it is a
+  development qualification, not a production deployment approval.

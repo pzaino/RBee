@@ -363,7 +363,27 @@ func (e *Executor) failLeaseLocked(state LeaseState) {
 }
 
 func (e *Executor) releaseBudget() time.Duration {
-	return e.commandTimeout + e.cleanupTimeout + cancelGrace
+	budget, ok := LeaseReleaseBudget(e.commandTimeout, e.cleanupTimeout)
+	if !ok {
+		return time.Duration(1<<63 - 1)
+	}
+	return budget
+}
+
+// LeaseReleaseBudget returns the upper bound for a detached lease release:
+// the active command timeout plus the cleanup timeout and cancellation grace.
+// The boolean is false when the sum would overflow.
+func LeaseReleaseBudget(commandTimeout, cleanupTimeout time.Duration) (time.Duration, bool) {
+	const maxDuration = time.Duration(1<<63 - 1)
+	if commandTimeout < 0 || cleanupTimeout < 0 ||
+		commandTimeout > maxDuration-cleanupTimeout {
+		return 0, false
+	}
+	sum := commandTimeout + cleanupTimeout
+	if sum > maxDuration-CancellationGrace {
+		return 0, false
+	}
+	return sum + CancellationGrace, true
 }
 
 func (e *Executor) retainLeaseLocked(lease Lease) {

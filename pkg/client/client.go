@@ -71,7 +71,9 @@ type Config struct {
 	// LeaseID is sent as X-RBee-Lease-ID for command and batch requests.
 	LeaseID string
 	// HTTPClient, when set, is used as-is and owns transport and TLS policy.
-	// It cannot be combined with TLSConfig or Timeout.
+	// It is a trusted infrastructure boundary and can bypass the internal
+	// transport's proxy, redirect and TLS configuration assurances. It cannot
+	// be combined with TLSConfig or Timeout.
 	HTTPClient *http.Client
 	// TLSConfig is cloned into a dedicated transport. It can carry a custom
 	// CA pool and client certificate for mTLS.

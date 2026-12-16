@@ -88,6 +88,7 @@ type ServerConfig struct {
 	MaxHeaderBytes        int      `json:"max_header_bytes" env:"RBEE_SERVER_MAX_HEADER_BYTES"`
 	MaxBodyBytes          int64    `json:"max_body_bytes" env:"RBEE_SERVER_MAX_BODY_BYTES"`
 	MaxConcurrentRequests int      `json:"max_concurrent_requests" env:"RBEE_SERVER_MAX_CONCURRENT_REQUESTS"`
+	MaxConnections        int      `json:"max_connections" env:"RBEE_SERVER_MAX_CONNECTIONS"`
 }
 
 // SecurityConfig controls authentication and TLS credentials.
@@ -155,6 +156,7 @@ func Default() Config {
 			MaxHeaderBytes:        16 << 10,
 			MaxBodyBytes:          64 << 10,
 			MaxConcurrentRequests: 64,
+			MaxConnections:        128,
 		},
 		Security: SecurityConfig{Mode: "tls_token"},
 		Execution: ExecutionConfig{

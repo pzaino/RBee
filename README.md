@@ -23,6 +23,8 @@ input are not supported.
 - V2 wheel-detent scrolling with explicit signed deltas and configured limits.
 - Optional v2 focus guards on `type`, `keyTap`, `click` and `right_click` using
   process-local observed focus tokens.
+- Bounded TCP connection admission (`server.max_connections`) separate from
+  HTTP handler concurrency, with TLS handshake and shutdown socket discipline.
 - Bearer-token, TLS bearer-token and mTLS security profiles.
 - Three-stage admission with per-principal and global work budgets.
 - Strict configuration and credential parsing, including duplicate-key rejection.
@@ -144,7 +146,10 @@ xvfb-run -a -s '-screen 0 800x600x24 -noreset -nolisten tcp' \
 ## Security status
 
 RBee refuses remote listeners in this revision. It is intended to run on
-loopback behind a trusted VDI supervisor. Leases, credentials and outcomes are
+loopback behind a trusted VDI supervisor. Bounded accepted connections, TLS
+minimum-version enforcement, credential descriptor validation and
+unauthenticated empty health probes are covered in
+[docs/security.md](docs/security.md), with known limitations and deferred
+remote-activation requirements. Leases, request outcomes and focus tokens are
 process-local; a restart clears them. Do not expose the management port to an
-untrusted network. See [docs/security.md](docs/security.md) for the threat model,
-credential rules, audit policy and known limitations.
+untrusted network.

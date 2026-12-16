@@ -87,9 +87,15 @@ Defaults fill the remaining fields. Validation is strict: unknown fields,
 duplicate keys, malformed durations, inconsistent limits and non-loopback binds
 fail startup.
 
-Remote listeners are refused in this revision. `security.mode` may be
-`local_token`, `tls_token` or `mtls`; the latter two still require a loopback
-listener until remote enablement is explicitly designed and reviewed.
+Remote listeners are refused in this revision by the shipped CLI.
+`security.mode` may be `local_token`, `tls_token` or `mtls`; the latter two
+still require a loopback listener until remote enablement is explicitly
+designed and reviewed. The shared bind policy already rejects wildcard, public,
+multicast, broadcast, link-local/zone-bearing and DNS hosts and (for a
+separately reviewed future private management path) accepts only explicit
+numeric RFC1918 IPv4 or IPv6 ULA literals with `allow_remote=true` and TLS.
+That future policy is not an activation switch; the CLI still refuses
+`server.allow_remote=true` for all profiles, config/env/flag paths.
 
 ## Credentials
 
@@ -145,30 +151,39 @@ DISPLAY=:99 XAUTHORITY=/run/rbee/Xauthority \
   /opt/rbee/bin/rbee -config /etc/rbee/config.json
 ```
 
-The process emits a structured startup event only after configuration,
-credentials, TLS material, the listener and the desktop probe have succeeded.
-Supervisors should wait for `/readyz`:
+The process validates configuration, remote-refusal policy, credentials,
+authentication mode and TLS material before creating the serial executor or
+opening a listener; listener address policy is checked before bind and the
+actual bound address is verified after bind (closing the listener on failure).
+It emits a structured startup event only after configuration, credentials, TLS
+material, the listener and the desktop probe have succeeded. Supervisors
+should wait for `/readyz`:
 
 ```sh
 until curl -fsS http://127.0.0.1:3000/readyz >/dev/null; do sleep 0.2; done
 ```
 
 `/healthz` reports process liveness. `/readyz` returns 503 while unready or
-faulted. Both accept `GET` and `HEAD`.
+faulted. Both accept `GET` and `HEAD`; they are intentionally unauthenticated,
+return an empty body, expose no privileged output and never call the native
+backend. Keep the management port private regardless.
 
 ## Shutdown
 
 Send `SIGTERM` or `SIGINT`. RBee:
 
 1. clears readiness and stops admission;
-2. cancels queued jobs;
-3. drains HTTP work;
+2. cancels queued jobs and closes new/handshaking/idle sockets while closing the
+   listener and waking blocked accepts/capacity waiters;
+3. drains active HTTP handlers and native work within the bounded shutdown
+   budget (idle keepalive connections do not hold the drain open);
 4. waits for native quiescence;
 5. runs cleanup under `execution.cleanup_timeout`;
 6. exits 0 only if drain and cleanup are confirmed.
 
 A non-zero exit after shutdown means the display may still have unresolved native
-work. Reset the isolated X server or VDI before reuse.
+work. Reset the isolated X server or VDI before reuse. The shutdown observer
+never forcibly frees a native slot while a CGO call may still be running.
 
 ## Fault handling
 
@@ -214,6 +229,7 @@ revision. Collect logs through the supervisor or platform logging layer.
 
 Defaults:
 
+- max accepted connections 128 (range 1..4096);
 - queue capacity 16;
 - command timeout 10 seconds;
 - lease duration 60 seconds;
@@ -221,6 +237,27 @@ Defaults:
 - per-client rate 10 per second, burst 32;
 - global rate 100 per second, burst 100;
 - pre-authentication rate 20 per second, burst 20.
+
+`server.max_connections` counts accepted TCP sockets (TLS handshaking, idle
+keepalive, active and slow) separately from `server.max_concurrent_requests`
+handlers and native queue slots. Excess clients stay in the kernel backlog;
+there is no goroutine per waiting client and no per-IP connection map. Existing
+`read_header_timeout`/`read_timeout`/`write_timeout`/`idle_timeout` bound slow
+headers/bodies and idle keepalives; on Go 1.26.11 the TLS handshake deadline is
+the minimum positive of `read_header_timeout`, `read_timeout` and
+`write_timeout` (default 5s). Connection saturation can block new TCP
+connections, while control operations remain usable on an existing
+authenticated connection when only native handler slots are saturated.
+
+The lease-release upper bound is `execution.command_timeout +
+execution.cleanup_timeout + 100ms` cancellation grace (default 15.1s).
+Configuration validation uses checked duration arithmetic and requires
+`server.write_timeout` to cover both `server.read_timeout +
+execution.max_command_timeout` and `server.read_timeout + lease release upper
+bound`; defaults (read 10s, max command 30s, release 15.1s, write 45s) remain
+coherent. HTTP timeouts govern delivery only, not authoritative execution:
+losing a response does not prove no native side effect occurred; reconcile via
+request outcomes/lease status and never automatically retry ambiguous work.
 
 A non-scroll command costs one work unit and a scroll costs one unit per wheel
 detent; a batch costs the sum of its logical costs. A v2 focus guard adds one
@@ -264,11 +301,15 @@ V2 `type`, `keyTap`, `click` and `right_click` may carry `expected_focus` from a
 native call and again before the click of a targeted `click`/`right_click`. A
 mismatch returns `stale_focus`: HTTP 409 for a single command, or a failed batch
 item with the suffix skipped, preserving `not_started` or the known `partial`
-prefix. There is no automatic retry. Tokens are process-local and invalidated by
-any observed focus, window, bounds or display-generation change; do not treat a
-missing or stale token as permission to repeat ambiguous work. Capabilities
-advertise `focus_observation` and `focus_guard`; `moveMouse`, `scroll`, v1
-commands and backends without focus support reject guards.
+prefix. There is no automatic retry. Focus tokens are returned only to
+authorised focus clients, are process-local and are invalidated by any observed
+focus, window, bounds or display-generation change; do not treat a missing or
+stale token as permission to repeat ambiguous work. Focus checks verify the
+observed focused window token; they do not validate that a pointer target
+belongs to the focused window and do not guarantee delivery to a particular
+application or browser. Capabilities advertise `focus_observation` and
+`focus_guard`; `moveMouse`, `scroll`, v1 commands and backends without focus
+support reject guards.
 
 The outcome registry is a hard capacity bound, not an LRU cache for live work.
 Records belonging to the live lease are never expired or evicted. Size
@@ -334,3 +375,4 @@ The downstream CROWler/VDI changes are summarized in
 | `400 invalid_request` on v2 move | `moveMouse` omitted one coordinate; use `SetTarget` or `NewMoveCommand` |
 | `400 invalid_request` on `/v2/focus` | Query string or body supplied; use a plain bodyless `GET` (other methods return 405) |
 | Focus token rejected or missing | Focus changed or state is `none`/`unknown`; re-read `GET /v2/focus` and verify capabilities |
+| New clients stall while existing connections work | `server.max_connections` saturated by idle/slow/handshaking sockets or OS backlog; close idle clients or size the cap/timeouts |

@@ -47,6 +47,19 @@ func newLeaseExecutor(t *testing.T, backend desktop.Backend, cfg Config) *Execut
 	return exec
 }
 
+func TestLeaseReleaseBudgetUpperBound(t *testing.T) {
+	budget, ok := LeaseReleaseBudget(10*time.Second, 5*time.Second)
+	if !ok || budget != 15*time.Second+CancellationGrace {
+		t.Fatalf("LeaseReleaseBudget = %s, %v; want 15s+grace", budget, ok)
+	}
+	if _, ok := LeaseReleaseBudget(-time.Second, time.Second); ok {
+		t.Fatal("LeaseReleaseBudget accepted negative command timeout")
+	}
+	if _, ok := LeaseReleaseBudget(time.Duration(1<<63-1), time.Second); ok {
+		t.Fatal("LeaseReleaseBudget failed to reject overflow")
+	}
+}
+
 func TestLeaseAcquireRenewReleaseAndReacquire(t *testing.T) {
 	backend := desktopfake.New()
 	backend.SetInfo(testGeometry())

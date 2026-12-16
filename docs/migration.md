@@ -61,6 +61,30 @@ Notes:
   consumer that has not moved to v2.
 - `rate_limit.burst` now defaults to 32 so a full default batch can be admitted.
   Set it at least as large as any batch the deployment will submit.
+- `server.max_connections` is an additive setting with default 128 (range
+  1..4096). Existing configs that omit it keep the safe default; tiny embedded
+  tests or constrained deployments may lower it explicitly. It bounds accepted
+  TCP sockets, including idle/handshaking sockets, separately from handler
+  concurrency.
+- Timeout validation now uses checked arithmetic and also requires
+  `server.write_timeout` to cover `server.read_timeout` plus the lease-release
+  upper bound (`execution.command_timeout + execution.cleanup_timeout +
+  100ms`). Defaults remain coherent; unusually large cleanup/command budgets
+  may need a larger `write_timeout`.
+- Configuration and credential loading open secret/key files with a
+  non-blocking Linux descriptor and validate the opened descriptor via `fstat`
+  before reading. FIFOs/directories/sockets/devices are rejected promptly;
+  trusted secret-manager symlinks to restricted regular files remain supported
+  under trusted provisioning-parent assumptions. Non-Linux secret reads fail
+  closed.
+- The shipped CLI still refuses `server.allow_remote=true` for all profiles.
+  The shared future-private bind policy validates explicit numeric RFC1918/IPv6
+  ULA hosts with `allow_remote=true` and TLS, rejecting wildcards, public,
+  broadcast, multicast, link-local/zone and DNS hosts. Remote activation is a
+  separate reviewed change, not part of this release.
+- If using `pkg/client`, the secure internal transport remains the default;
+  a caller-supplied `HTTPClient`/RoundTripper is trusted infrastructure and can
+  bypass its proxy, redirect and TLS assurances.
 - Duplicate JSON keys, excessive nesting, unknown fields and trailing documents
   are rejected in configuration and credentials.
 
@@ -195,10 +219,13 @@ valid). `none` and `unknown` omit both fields. Raw window identifiers and titles
 are never returned.
 
 Copy `focus_token` into `expected_focus` on a v2 `type`, `keyTap`, `click` or
-`right_click` only while that observation still applies. The token changes when
-the observed state, window, focused bounds or display generation changes and is
-cleared on restart; it is not authentication. Display loss faults the executor,
-and timeout or cancellation keeps its typed unavailable/execution-timeout path.
+`right_click` only while that observation still applies. Focus tokens are
+returned only to authorised focus clients and are never logged. The token
+changes when the observed state, window, focused bounds or display generation
+changes and is cleared on restart; it is not authentication and does not
+validate that a pointer target belongs to the focused window or guarantee
+delivery to a browser. Display loss faults the executor, and timeout or
+cancellation keeps its typed unavailable/execution-timeout path.
 
 ### 7. Handle outcomes
 

@@ -118,7 +118,12 @@ Display loss faults through the unavailable path, and timeout or cancellation
 retains its typed outcome. `moveMouse`, `scroll`, v1 commands and backends
 without `FocusObserver` reject `expected_focus`. A guarded command costs its
 normal logical work plus one unit for a single-step action or two units for a
-targeted `click`/`right_click`.
+targeted `click`/`right_click`. Focus tokens are returned only to authorised
+focus clients and are never logged. A focus guard checks the observed focused
+window/token; it does not validate that a pointer target belongs to the focused
+window, and a successful dispatch does not guarantee delivery to a browser or
+other specific application (the existing focus TOCTOU and RobotGo mid-CGO
+display-loss limitations remain).
 
 ## Text and keys
 

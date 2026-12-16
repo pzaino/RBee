@@ -197,13 +197,17 @@ effect `not_started`; a failure after an earlier dispatch reports `partial`.
 There is no automatic retry or fallback.
 
 A token is a process-local observation precondition, not authentication or a
-permanent window identity. Unchanged observations keep the same token; any
-observed state, window, focused bounds or display-generation change invalidates
-older tokens. A token from another process, a restarted instance, or a stale
-observation is rejected. `expected_focus` is v2-only: `moveMouse`, `scroll`, all
-v1 commands and deployments whose backend does not advertise `focus_guard`
-reject it with `400 invalid_request`. Display loss, timeout and cancellation
-retain their `unavailable`/`execution_timeout` paths.
+permanent window identity. Focus tokens are returned only to authorised
+`desktop.read` focus clients and are never logged. Unchanged observations keep
+the same token; any observed state, window, focused bounds or display-generation
+change invalidates older tokens. A token from another process, a restarted
+instance, or a stale observation is rejected. Focus guards verify the observed
+focused window/token; they do not validate that a pointer target belongs to the
+focused window and do not guarantee that an application or browser receives or
+acts on input. `expected_focus` is v2-only: `moveMouse`, `scroll`, all v1
+commands and deployments whose backend does not advertise `focus_guard` reject
+it with `400 invalid_request`. Display loss, timeout and cancellation retain
+their `unavailable`/`execution_timeout` paths.
 
 A guarded command adds guard work units to its logical cost: one for a
 single-step command and two for a targeted `click` or `right_click` (checked
@@ -681,6 +685,11 @@ Client properties:
   `ExecuteBatchWithRequestID` remain the v1 helpers and require
   `api.enable_v1=true` on the server.
 - Plaintext HTTP is accepted only on loopback, with or without a token.
+  Supplying a custom `HTTPClient`/RoundTripper is a trusted infrastructure
+  boundary that can bypass the internal transport's proxy, redirect and TLS
+  assurances; management callers must use the secure default or an
+  independently verified equivalent. Credentials are never attached to proxy or
+  redirect targets.
 - Redirects are disabled even when a caller supplies an HTTP client; the
   caller's client value is copied and not mutated.
 - Internally constructed transports do not use environment HTTP proxies.
@@ -704,6 +713,9 @@ Client properties:
 
 `GET` and `HEAD` are accepted on `/healthz` and `/readyz`. Successful probes
 return an empty body. `readyz` returns 503 while the service is not ready.
+These probes are intentionally unauthenticated liveness/readiness endpoints on
+the private management listener; they expose no privileged output and never
+call the native desktop.
 
 ## Compatibility
 

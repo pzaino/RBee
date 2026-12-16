@@ -50,7 +50,10 @@ const (
 	StatusUnavailable Status = "unavailable"
 )
 
-const cancelGrace = 100 * time.Millisecond
+// CancellationGrace bounds cooperative cancellation of an active native call.
+const CancellationGrace = 100 * time.Millisecond
+
+const cancelGrace = CancellationGrace
 
 // Effect classifies whether native side effects may have occurred.
 type Effect string

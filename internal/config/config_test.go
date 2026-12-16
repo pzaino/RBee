@@ -77,6 +77,9 @@ func TestDefaults(t *testing.T) {
 	if cfg.Server.Host != "127.0.0.1" || cfg.Server.Port != 3000 {
 		t.Fatalf("server defaults = %s:%d", cfg.Server.Host, cfg.Server.Port)
 	}
+	if cfg.Server.MaxConnections != 128 {
+		t.Fatalf("server.max_connections default = %d, want 128", cfg.Server.MaxConnections)
+	}
 	if cfg.Security.Mode != "tls_token" {
 		t.Fatalf("security mode = %q", cfg.Security.Mode)
 	}
@@ -305,6 +308,9 @@ func TestEnvironmentErrors(t *testing.T) {
 		{name: "boolean", env: map[string]string{"RBEE_SERVER_ALLOW_REMOTE": "maybe"}, want: "RBEE_SERVER_ALLOW_REMOTE"},
 		{name: "duration", env: map[string]string{"RBEE_SERVER_READ_TIMEOUT": "soon"}, want: "RBEE_SERVER_READ_TIMEOUT"},
 		{name: "int64", env: map[string]string{"RBEE_SERVER_MAX_BODY_BYTES": "big"}, want: "RBEE_SERVER_MAX_BODY_BYTES"},
+		{name: "max connections overflow", env: map[string]string{"RBEE_SERVER_MAX_CONNECTIONS": "999999999999999999999999"}, want: "RBEE_SERVER_MAX_CONNECTIONS"},
+		{name: "max connections zero", env: map[string]string{"RBEE_SERVER_MAX_CONNECTIONS": "0"}, want: "max_connections"},
+		{name: "max connections too large", env: map[string]string{"RBEE_SERVER_MAX_CONNECTIONS": "4097"}, want: "max_connections"},
 	}
 
 	for _, tt := range tests {
@@ -386,6 +392,41 @@ func checkEnvTags(t *testing.T, typ reflect.Type) {
 	}
 }
 
+func TestMaxConnectionsDefaultsAndPrecedence(t *testing.T) {
+	// Omission keeps the safe default.
+	path := writeConfig(t, validJSON("127.0.0.1", 3000, 10, "info"))
+	cfg, err := Load(LoadOptions{Path: path, LookupEnv: noEnv})
+	if err != nil {
+		t.Fatalf("Load omitted: %v", err)
+	}
+	if cfg.Server.MaxConnections != 128 {
+		t.Fatalf("omitted max_connections = %d, want 128", cfg.Server.MaxConnections)
+	}
+
+	path = writeConfig(t, `{
+		"server": {"host": "127.0.0.1", "port": 3000, "max_connections": 7},
+		"security": {"mode": "local_token", "credentials_file": "/run/rbee/credentials"},
+		"desktop": {"id": "test-vdi"}
+	}`)
+	cfg, err = Load(LoadOptions{Path: path, LookupEnv: noEnv})
+	if err != nil {
+		t.Fatalf("Load file value: %v", err)
+	}
+	if cfg.Server.MaxConnections != 7 {
+		t.Fatalf("file max_connections = %d, want 7", cfg.Server.MaxConnections)
+	}
+
+	cfg, err = Load(LoadOptions{Path: path, LookupEnv: envMap(map[string]string{
+		"RBEE_SERVER_MAX_CONNECTIONS": "9",
+	})})
+	if err != nil {
+		t.Fatalf("Load env value: %v", err)
+	}
+	if cfg.Server.MaxConnections != 9 {
+		t.Fatalf("env max_connections = %d, want 9", cfg.Server.MaxConnections)
+	}
+}
+
 func TestExampleConfig(t *testing.T) {
 	path := filepath.Join("..", "..", "configs", "rbee.example.json")
 	cfg, err := Load(LoadOptions{Path: path, LookupEnv: noEnv})
@@ -400,5 +441,8 @@ func TestExampleConfig(t *testing.T) {
 	}
 	if cfg.Security.Mode != "tls_token" {
 		t.Fatalf("example security mode = %q", cfg.Security.Mode)
+	}
+	if cfg.Server.MaxConnections != 128 {
+		t.Fatalf("example max_connections = %d, want 128", cfg.Server.MaxConnections)
 	}
 }

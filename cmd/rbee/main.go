@@ -19,7 +19,6 @@ import (
 	"flag"
 	"log"
 	"log/slog"
-	"net"
 	"os"
 	"os/signal"
 
@@ -57,16 +56,20 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := startupPolicyError(cfg); err != nil {
+		fatal("Refusing to start", err)
+	}
 	profile, err := security.LoadProfile(cfg.Security)
 	if err != nil {
 		fatal("Invalid security profile", err)
 	}
-	if err := startupPolicyError(cfg); err != nil {
-		fatal("Refusing to start", err)
-	}
 	authenticator, err := security.NewAuthenticator(profile)
 	if err != nil {
 		fatal("Failed to initialise authentication", err)
+	}
+	tlsConfig, err := loadTLSConfig(cfg.Security)
+	if err != nil {
+		fatal("Failed to configure TLS", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
@@ -130,19 +133,8 @@ func main() {
 		fatal("Failed to initialise API", err)
 	}
 
-	tlsConfig, err := loadTLSConfig(cfg.Security)
+	listener, err := openListener(cfg, profile, tlsConfig != nil)
 	if err != nil {
-		shutdownExecutor(exec, cfg, logger)
-		fatal("Failed to configure TLS", err)
-	}
-
-	listener, err := net.Listen("tcp", listenAddress(cfg.Server.Host, cfg.Server.Port))
-	if err != nil {
-		shutdownExecutor(exec, cfg, logger)
-		fatal("Failed to listen", err)
-	}
-	if err := security.ValidateBind(profile, cfg.Server.AllowRemote, listener.Addr(), tlsConfig != nil); err != nil {
-		_ = listener.Close()
 		shutdownExecutor(exec, cfg, logger)
 		fatal("Unsafe listener", err)
 	}

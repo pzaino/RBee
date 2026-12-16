@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/pzaino/RBee/internal/config"
+	"github.com/pzaino/RBee/internal/netpolicy"
 )
 
 const maxSecretFileBytes = 4 << 20
@@ -110,29 +111,22 @@ func NewAuthenticator(profile Profile) (Authenticator, error) {
 }
 
 // ValidateBind checks the actual listener address, not a request Host header.
-// A wildcard or remote address requires explicit remote opt-in and TLS.
+// Loopback is always allowed for TLS profiles and local_token; the future
+// private management path accepts only explicit RFC1918 IPv4 or IPv6 ULA
+// addresses with allowRemote and TLS. Wildcard, public, multicast, broadcast
+// and link-local addresses are rejected.
 func ValidateBind(profile Profile, allowRemote bool, addr net.Addr, tlsEnabled bool) error {
 	tcpAddr, ok := addr.(*net.TCPAddr)
-	if !ok || tcpAddr.IP == nil {
+	if !ok {
 		return fmt.Errorf("listener address %v is not a usable TCP address", addr)
 	}
+	return netpolicy.ValidateTCPAddr(string(profile.Mode), allowRemote, tcpAddr, tlsEnabled)
+}
 
-	loopback := tcpAddr.IP.IsLoopback()
-	if profile.Mode == ModeLocalToken && !loopback {
-		return fmt.Errorf("local_token requires a loopback listener, got %s", tcpAddr.String())
-	}
-	if profile.Mode != ModeLocalToken && !tlsEnabled {
-		return fmt.Errorf("security mode %s requires TLS", profile.Mode)
-	}
-	if !loopback {
-		if !allowRemote {
-			return fmt.Errorf("listener %s is not loopback; server.allow_remote is required", tcpAddr.String())
-		}
-		if !tlsEnabled {
-			return fmt.Errorf("listener %s is not loopback and requires TLS", tcpAddr.String())
-		}
-	}
-	return nil
+// ValidateBindTarget validates the intended bind host before any socket is
+// opened. Remote operation requires an explicit numeric private address.
+func ValidateBindTarget(profile Profile, allowRemote bool, host string, tlsEnabled bool) error {
+	return netpolicy.ValidateHost(string(profile.Mode), allowRemote, host, tlsEnabled)
 }
 
 func requireFile(path, label string) error {
@@ -186,8 +180,20 @@ func requirePrivateKeyFile(path string) error {
 	return nil
 }
 
+// openSecretFile and secretAfterStatHook are unexported seams used by tests to
+// exercise descriptor validation after a pre-stat replacement and a file that
+// grows after fstat. Production always uses the platform safe open.
+var (
+	openSecretFile      = openSecretFilePlatform
+	secretAfterStatHook func()
+)
+
 func readSecretFile(path, label string, private bool) ([]byte, error) {
-	file, err := os.Open(path)
+	return readSecretFileLimited(path, label, private, maxSecretFileBytes)
+}
+
+func readSecretFileLimited(path, label string, private bool, maxBytes int64) ([]byte, error) {
+	file, err := openSecretFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s file %q: %w", label, path, err)
 	}
@@ -202,18 +208,21 @@ func readSecretFile(path, label string, private bool) ([]byte, error) {
 	if info.Size() == 0 {
 		return nil, fmt.Errorf("%s file %q is empty", label, path)
 	}
-	if info.Size() > maxSecretFileBytes {
-		return nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxSecretFileBytes)
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxBytes)
 	}
 	if private && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("%s file %q must not be accessible by group or other users", label, path)
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maxSecretFileBytes+1))
+	if secretAfterStatHook != nil {
+		secretAfterStatHook()
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read %s file %q: %w", label, path, err)
 	}
-	if len(data) > maxSecretFileBytes {
-		return nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxSecretFileBytes)
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxBytes)
 	}
 	return data, nil
 }

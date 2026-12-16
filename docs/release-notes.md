@@ -65,9 +65,16 @@ published artifact associated with this workspace.
 - Three-stage admission with work-weighted per-principal/global budgets.
 - Strict configuration and credential JSON, including duplicate-key rejection
   and depth limits.
-- Bounded structured audit events with fixed fields and no payload logging; focus
-  tokens and raw X11 window identifiers are never logged or returned.
-- Loopback-only startup policy in this revision.
+- Bounded structured audit events with fixed fields and no payload logging;
+  focus tokens are returned only to authorised focus clients and never logged,
+  raw X11 window identifiers are neither returned nor logged, and typed text,
+  bearer tokens and private-key material are never logged.
+- Bounded accepted TCP connections (`server.max_connections`, default 128),
+  TLS handshake/read/write/idle timeout discipline, descriptor-validated secret
+  file opening and shutdown cleanup of idle/handshaking sockets.
+- Loopback-only startup policy in this revision; the shared future private-bind
+  policy validates explicit private literals but is not a remote activation
+  switch.
 
 ### Client
 
@@ -119,8 +126,18 @@ published artifact associated with this workspace.
   failed item and skips the suffix.
 - `GET /v2/focus` requires `desktop.read`, rejects query strings and bodies, does
   not require a lease and consumes one native work unit. Focus tokens are
+  returned only to authorised focus clients and never logged; they are
   process-local, invalidated by observed focus/bounds/window/generation changes
-  and cleared by restart or fault.
+  and cleared by restart or fault. Focus guards do not validate that a pointer
+  target belongs to the focused window or guarantee delivery to a browser.
+- `server.max_connections` defaults to 128 and bounds accepted TCP sockets
+  including TLS handshake, idle and slow connections, independently of handler
+  concurrency. The shipped CLI still rejects `server.allow_remote=true`; future
+  private-network bind policy accepts only explicit private numeric literals
+  with TLS and rejects wildcard/public/multicast/link-local/DNS hosts.
+- Secret and private-key file loading uses a non-blocking Linux descriptor and
+  validates the same opened descriptor via `fstat` before bounded reads; FIFOs
+  and path swaps cannot block startup. Non-Linux secret reads fail closed.
 - V2 responses carry a typed outcome with lease/instance identity and stable
   error codes. Clients must inspect it rather than assuming 2xx means success.
 - Request-ID records are bound to the originating lease; live-lease records are
@@ -220,13 +237,23 @@ capacity is backpressure, not permission to disable deduplication.
   observer; it cannot be forcibly stopped by Go/CGO.
 - External display resize/focus changes between OS operations cannot be
   eliminated even with generation checks or focus guards; do not guess
-  browser-to-desktop coordinate offsets.
-- Focus observation is bounded to one root and input focus. It does not return
-  window titles, URLs, selection, enumeration or raw window identifiers, and
-  does not implement window move/resize commands, focus stealing or monitoring.
+  browser-to-desktop coordinate offsets. Focus checks do not validate that a
+  pointer target belongs to the focused window or guarantee delivery to a
+  browser or other specific application.
+- Focus observation is bounded to one root and input focus. It returns focus
+  tokens only to authorised focus clients and never logs them; it does not
+  return window titles, URLs, selection, enumeration or raw window identifiers,
+  and does not implement window move/resize commands, focus stealing or
+  monitoring.
 - Focus tokens are process-local observation preconditions, not authentication
   or persistent window identities. They are cleared by restart or fault and are
   not valid across processes or instances.
+- The TLS listener negotiates HTTP/1.1 on this revision (no HTTP/2 ALPN
+  advertisement); connection-handshake bounds rely on Go 1.26.11's
+  `ReadHeaderTimeout`/`ReadTimeout`/`WriteTimeout` minimum.
+- Non-Linux platforms fail closed for security-sensitive secret-file opens;
+  the supported runtime remains Linux X11. Bounded accepted sockets and private
+  bind policy do not enable remote access; the shipped CLI still refuses it.
 - Audit records go to the process logger only; there is no tamper-evident or
   remote audit sink.
 - Client renewal is explicit; callers must renew before expiry or handle
@@ -255,7 +282,9 @@ capacity is backpressure, not permission to disable deduplication.
 7. Start the service under a supervisor that observes readiness and exit status.
 8. Verify `/readyz`, lease acquisition, geometry, focus capabilities and a
    non-destructive command before resuming automation.
-9. On any fault or non-quiescent shutdown, reset the display/VDI before reuse.
+9. Size `server.max_connections` and `server.write_timeout` for the deployment;
+   keep secret files on trusted local restricted paths.
+10. On any fault or non-quiescent shutdown, reset the display/VDI before reuse.
 
 ## Documentation
 
