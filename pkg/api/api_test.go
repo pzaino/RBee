@@ -16,6 +16,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -621,5 +622,187 @@ func TestScrollFingerprintTracksDeltasAndPresence(t *testing.T) {
 	explicit := NewScrollCommand(0, 2)
 	if RequestFingerprint(RequestKindV2Single, []Command{absent}) == RequestFingerprint(RequestKindV2Single, []Command{explicit}) {
 		t.Fatal("explicit zero presence did not affect the fingerprint")
+	}
+}
+
+func testFocusToken() string {
+	return strings.Repeat("ab", 32)
+}
+
+func TestExpectedFocusWireValidationAndRoundTrip(t *testing.T) {
+	token := testFocusToken()
+	valid := []string{
+		`{"action":"type","value":"hello","expected_focus":"` + token + `"}`,
+		`{"action":"keyTap","value":"Return","expected_focus":"` + token + `"}`,
+		`{"action":"click","expected_focus":"` + token + `"}`,
+		`{"action":"right_click","expected_focus":"` + token + `"}`,
+		`{"action":"click","x":10,"y":20,"expected_generation":1,"expected_focus":"` + token + `"}`,
+	}
+	for _, body := range valid {
+		command, err := DecodeCommand(strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("DecodeCommand(%s): %v", body, err)
+		}
+		if !command.HasExpectedFocus() || command.ExpectedFocus != token {
+			t.Fatalf("expected focus not decoded: %#v", command)
+		}
+		if err := command.ValidateV2WithLimits(Limits{}); err != nil {
+			t.Fatalf("ValidateV2WithLimits(%s): %v", body, err)
+		}
+		encoded, err := json.Marshal(command)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if !strings.Contains(string(encoded), `"expected_focus":"`+token+`"`) {
+			t.Fatalf("serialized guard missing: %s", encoded)
+		}
+		round, err := DecodeCommand(bytes.NewReader(encoded))
+		if err != nil || round.ExpectedFocus != token || !round.HasExpectedFocus() {
+			t.Fatalf("round trip = %#v, %v", round, err)
+		}
+	}
+
+	invalid := []string{
+		`{"action":"click","expected_focus":""}`,
+		`{"action":"click","expected_focus":null}`,
+		`{"action":"click","expected_focus":123}`,
+		`{"action":"click","expected_focus":"` + strings.ToUpper(token) + `"}`,
+		`{"action":"click","expected_focus":"` + token[:63] + `"}`,
+		`{"action":"click","expected_focus":"` + token + `a"}`,
+		`{"action":"click","expected_focus":"` + strings.Repeat("g", 64) + `"}`,
+		`{"action":"click","expected_focus":" ` + token[1:] + `"}`,
+		`{"action":"click","expected_focus":"` + token + `","Expected_Focus":"` + token + `"}`,
+		`{"action":"moveMouse","x":1,"y":2,"expected_generation":1,"expected_focus":"` + token + `"}`,
+		`{"action":"scroll","dx":0,"dy":1,"expected_focus":"` + token + `"}`,
+		`{"action":"click","expected_focus":"` + token + `","unknown":1}`,
+	}
+	for _, body := range invalid {
+		command, err := DecodeCommand(strings.NewReader(body))
+		if err == nil {
+			err = command.ValidateV2WithLimits(Limits{MaxScrollMagnitude: 10})
+		}
+		if err == nil {
+			t.Fatalf("body %s was accepted", body)
+		}
+	}
+
+	literal := Command{Action: ActionType, Value: "hi", ExpectedFocus: token}
+	if !literal.HasExpectedFocus() {
+		t.Fatal("non-empty public ExpectedFocus literal not recognized")
+	}
+	if err := literal.ValidateV2(); err != nil {
+		t.Fatalf("literal ValidateV2: %v", err)
+	}
+	encoded, err := json.Marshal(literal)
+	if err != nil {
+		t.Fatalf("Marshal literal: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"expected_focus":"`+token+`"`) {
+		t.Fatalf("literal guard omitted: %s", encoded)
+	}
+	constructed := Command{Action: ActionType, Value: "hi"}
+	constructed.SetExpectedFocus(token)
+	if !constructed.HasExpectedFocus() || constructed.ExpectedFocus != token {
+		t.Fatalf("SetExpectedFocus = %#v", constructed)
+	}
+}
+
+func TestV1RejectsExpectedFocusAndPreservesRawCoordinates(t *testing.T) {
+	token := testFocusToken()
+	guarded := Command{Action: ActionClick}
+	guarded.SetExpectedFocus(token)
+	if err := guarded.Validate(); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("v1 guarded click error = %v, want ErrInvalidParameter", err)
+	}
+	if err := (Command{Action: ActionType, Value: "hi", ExpectedFocus: token}).Validate(); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("v1 guarded type error = %v, want ErrInvalidParameter", err)
+	}
+	// V1 keeps historical raw coordinate tolerance.
+	if err := (Command{Action: ActionClick, X: 5, Y: 6}).Validate(); err != nil {
+		t.Fatalf("v1 click raw coordinates: %v", err)
+	}
+	if err := (Command{Action: ActionType, Value: "hi", X: 5}).Validate(); err != nil {
+		t.Fatalf("v1 type raw coordinates: %v", err)
+	}
+}
+
+func TestV2RejectsRawCoordinatesWithoutExplicitPresence(t *testing.T) {
+	click := Command{Action: ActionClick, X: 5}
+	if err := click.ValidateV2(); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("click raw X error = %v, want ErrInvalidParameter", err)
+	}
+	right := Command{Action: ActionRightClick, X: 1, Y: 2}
+	if err := right.ValidateV2(); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("right click raw XY error = %v, want ErrInvalidParameter", err)
+	}
+	typed := Command{Action: ActionType, Value: "hi", X: 5}
+	if err := typed.ValidateV2(); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("type raw X error = %v, want ErrInvalidParameter", err)
+	}
+	key := Command{Action: ActionKeyTap, Value: "a", Y: 2}
+	if err := key.ValidateV2(); !errors.Is(err, ErrInvalidParameter) {
+		t.Fatalf("keyTap raw Y error = %v, want ErrInvalidParameter", err)
+	}
+	if err := (Command{Action: ActionClick}).ValidateV2(); err != nil {
+		t.Fatalf("ordinary current-pointer click rejected: %v", err)
+	}
+	targeted := Command{Action: ActionClick}
+	targeted.SetTarget(1, 2)
+	targeted.SetExpectedGeneration(1)
+	if err := targeted.ValidateV2(); err != nil {
+		t.Fatalf("explicit targeted click rejected: %v", err)
+	}
+}
+
+func TestExpectedFocusFingerprintPreservesLegacyAndSeparatesTokens(t *testing.T) {
+	legacy := []struct {
+		name string
+		kind string
+		cmds []Command
+		want string
+	}{
+		{name: "click", kind: RequestKindV2Single, cmds: []Command{{Action: ActionClick}}, want: "47a96e6f94f863d0095f1fd24b6489f004476140f7231c99fdf0675324157131"},
+		{name: "scroll", kind: RequestKindV2Single, cmds: []Command{NewScrollCommand(0, 3)}, want: "84ab44f9b61942b5948f6df894651a7680a8489833c4f9a4d423527dd58768f7"},
+		{name: "move", kind: RequestKindV2Single, cmds: []Command{NewMoveCommand(640, 480, 2)}, want: "f397ef25a910fd6d6fa0e25f0ea1956dfba8718ceca91cd95f0b3ef29e48283e"},
+		{name: "batch", kind: RequestKindV2Batch, cmds: []Command{{Action: ActionClick}, NewScrollCommand(0, 3)}, want: "9b720d39ece79d97b8128a94877d8b61f21434b2474ddeaa6156e3cff9db57eb"},
+	}
+	for _, tt := range legacy {
+		sum := RequestFingerprint(tt.kind, tt.cmds)
+		if got := hex.EncodeToString(sum[:]); got != tt.want {
+			t.Fatalf("legacy %s fingerprint = %s, want %s", tt.name, got, tt.want)
+		}
+	}
+	tokenA := testFocusToken()
+	tokenB := strings.Repeat("cd", 32)
+	guarded := Command{Action: ActionClick}
+	guarded.SetExpectedFocus(tokenA)
+	base := RequestFingerprint(RequestKindV2Single, []Command{guarded})
+	if hex.EncodeToString(base[:]) == legacy[0].want {
+		t.Fatal("guarded fingerprint did not differ from unguarded")
+	}
+	again := RequestFingerprint(RequestKindV2Single, []Command{guarded})
+	if base != again {
+		t.Fatal("same guarded command fingerprint changed")
+	}
+	other := Command{Action: ActionClick}
+	other.SetExpectedFocus(tokenB)
+	if RequestFingerprint(RequestKindV2Single, []Command{other}) == base {
+		t.Fatal("different focus token produced same fingerprint")
+	}
+}
+
+func TestFocusObservationRejectsNullOptionalFields(t *testing.T) {
+	knownWithToken := `{"desktop_id":"d","instance_id":"i","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"known","focus_token":null,"focused_window_bounds":{"x":1,"y":2,"width":3,"height":4}}`
+	var obs FocusObservation
+	if err := json.Unmarshal([]byte(knownWithToken), &obs); err == nil {
+		t.Fatal("explicit null focus_token was accepted")
+	}
+	knownWithBounds := `{"desktop_id":"d","instance_id":"i","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"known","focus_token":"` + testFocusToken() + `","focused_window_bounds":null}`
+	if err := json.Unmarshal([]byte(knownWithBounds), &obs); err == nil {
+		t.Fatal("explicit null focused_window_bounds was accepted")
+	}
+	none := `{"desktop_id":"d","instance_id":"i","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"none"}`
+	if err := json.Unmarshal([]byte(none), &obs); err != nil {
+		t.Fatalf("valid none observation rejected: %v", err)
 	}
 }

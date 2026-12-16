@@ -15,8 +15,10 @@
 package api
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -119,6 +121,12 @@ func RequestFingerprint(kind string, commands []Command) [32]byte {
 			binary.BigEndian.PutUint64(buffer[:], uint64(int64(command.DY)))
 			_, _ = hash.Write(buffer[:])
 		}
+		// Append expected-focus state only for guarded commands, preserving the
+		// historical encoding of all unguarded commands including scroll.
+		if command.HasExpectedFocus() {
+			_, _ = hash.Write([]byte{2})
+			writeBytes(hash, []byte(command.ExpectedFocus))
+		}
 	}
 
 	var result [32]byte
@@ -160,6 +168,8 @@ type Capabilities struct {
 	LiveGeometry       bool     `json:"live_geometry"`
 	ScrollUnit         string   `json:"scroll_unit,omitempty"`
 	MaxScrollMagnitude int      `json:"max_scroll_magnitude,omitempty"`
+	FocusObservation   bool     `json:"focus_observation,omitempty"`
+	FocusGuard         bool     `json:"focus_guard,omitempty"`
 }
 
 // Rect is a screen-space rectangle.
@@ -176,6 +186,52 @@ type DesktopGeometry struct {
 	InstanceID         string `json:"instance_id"`
 	DisplayBounds      Rect   `json:"display_bounds"`
 	GeometryGeneration uint64 `json:"geometry_generation"`
+}
+
+const (
+	// FocusStateKnown means a real viewable client window has X11 focus.
+	FocusStateKnown = "known"
+	// FocusStateNone means X11 explicitly reports input focus None.
+	FocusStateNone = "none"
+	// FocusStateUnknown means focus cannot be represented as a known client.
+	FocusStateUnknown = "unknown"
+	// FocusTokenLength is the fixed lowercase hexadecimal focus token length.
+	FocusTokenLength = 64
+)
+
+// FocusObservation is the read-only GET /v2/focus response. FocusToken and
+// FocusedWindowBounds are present only for FocusState known. Tokens are
+// process-local observation preconditions, not authentication or a permanent
+// window identity.
+type FocusObservation struct {
+	DesktopID           string  `json:"desktop_id"`
+	InstanceID          string  `json:"instance_id"`
+	DisplayBounds       Rect    `json:"display_bounds"`
+	GeometryGeneration  uint64  `json:"geometry_generation"`
+	FocusState          string  `json:"focus_state"`
+	FocusToken          *string `json:"focus_token,omitempty"`
+	FocusedWindowBounds *Rect   `json:"focused_window_bounds,omitempty"`
+}
+
+// UnmarshalJSON rejects explicit null for optional focus fields, which the wire
+// contract requires to be omitted rather than null.
+func (f *FocusObservation) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for _, key := range []string{"focus_token", "focused_window_bounds"} {
+		if value, ok := raw[key]; ok && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return fmt.Errorf("%s must be omitted, not null", key)
+		}
+	}
+	type alias FocusObservation
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*f = FocusObservation(decoded)
+	return nil
 }
 
 // RequestOutcome is the authoritative recorded outcome of one accepted

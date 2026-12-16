@@ -84,12 +84,14 @@ type Command struct {
 	DX                 int     `json:"dx,omitempty"`
 	DY                 int     `json:"dy,omitempty"`
 	ExpectedGeneration *uint64 `json:"expected_generation,omitempty"`
+	ExpectedFocus      string  `json:"expected_focus,omitempty"`
 
-	hasValue bool
-	hasX     bool
-	hasY     bool
-	hasDX    bool
-	hasDY    bool
+	hasValue         bool
+	hasX             bool
+	hasY             bool
+	hasDX            bool
+	hasDY            bool
+	hasExpectedFocus bool
 }
 
 // MarshalJSON preserves explicit zero target coordinates, which plain
@@ -103,8 +105,13 @@ func (c Command) MarshalJSON() ([]byte, error) {
 		DX                 *int    `json:"dx,omitempty"`
 		DY                 *int    `json:"dy,omitempty"`
 		ExpectedGeneration *uint64 `json:"expected_generation,omitempty"`
+		ExpectedFocus      *string `json:"expected_focus,omitempty"`
 	}
 	wire := wireCommand{Action: c.Action, Value: c.Value, ExpectedGeneration: c.ExpectedGeneration}
+	if c.hasExpectedFocus || c.ExpectedFocus != "" {
+		token := c.ExpectedFocus
+		wire.ExpectedFocus = &token
+	}
 	if c.Action == ActionScroll {
 		// Scroll deltas are explicit even when zero; unused fields stay off
 		// the wire for non-scroll commands.
@@ -132,6 +139,33 @@ func (c Command) MarshalJSON() ([]byte, error) {
 // HasScrollDeltas reports whether scroll deltas were explicitly supplied.
 func (c Command) HasScrollDeltas() bool {
 	return c.hasDX && c.hasDY
+}
+
+// HasExpectedFocus reports whether an expected-focus guard was supplied.
+func (c Command) HasExpectedFocus() bool {
+	return c.hasExpectedFocus || c.ExpectedFocus != ""
+}
+
+// SetExpectedFocus attaches an observed focus token as a pre-dispatch guard.
+func (c *Command) SetExpectedFocus(token string) {
+	c.ExpectedFocus = token
+	c.hasExpectedFocus = true
+}
+
+// ValidateFocusToken checks the fixed 64-character lowercase hexadecimal token
+// shape shared by the API, executor and SDK.
+func ValidateFocusToken(token string) error {
+	if len(token) != FocusTokenLength {
+		return fmt.Errorf("%w: focus token must be %d lowercase hexadecimal characters", ErrInvalidParameter, FocusTokenLength)
+	}
+	for i := 0; i < len(token); i++ {
+		ch := token[i]
+		if ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' {
+			continue
+		}
+		return fmt.Errorf("%w: focus token must be lowercase hexadecimal", ErrInvalidParameter)
+	}
+	return nil
 }
 
 // SetScroll marks the command as carrying explicit positive/negative deltas.
@@ -183,19 +217,35 @@ func (c Command) ValidateV2WithLimits(limits Limits) error {
 	if c.Action == ActionMoveMouse && !c.HasTarget() {
 		return fmt.Errorf("%w: moveMouse requires explicit x and y", ErrInvalidParameter)
 	}
+	if c.HasExpectedFocus() {
+		switch c.Action {
+		case ActionType, ActionKeyTap, ActionClick, ActionRightClick:
+		default:
+			return fmt.Errorf("%w: expected_focus is not supported for this action", ErrInvalidParameter)
+		}
+		if err := ValidateFocusToken(c.ExpectedFocus); err != nil {
+			return err
+		}
+	}
 	if c.RequiresGeometry() && c.ExpectedGeneration == nil {
 		return fmt.Errorf("%w: expected_generation is required", ErrGeometryRequired)
 	}
 	if c.ExpectedGeneration != nil && !c.RequiresGeometry() {
 		return fmt.Errorf("%w: expected_generation is not supported for this action", ErrInvalidParameter)
 	}
-	if (c.Action == ActionType || c.Action == ActionKeyTap) && (c.hasX || c.hasY) {
+	if (c.Action == ActionType || c.Action == ActionKeyTap) && (c.hasX || c.hasY || c.X != 0 || c.Y != 0) {
 		return fmt.Errorf("%w: coordinates are not supported for this action", ErrInvalidParameter)
 	}
-	return c.ValidateWithLimits(limits)
+	if (c.Action == ActionClick || c.Action == ActionRightClick) && !c.HasTarget() && (c.X != 0 || c.Y != 0) {
+		return fmt.Errorf("%w: coordinates require explicit target presence", ErrInvalidParameter)
+	}
+	return c.validateBase(limits, true)
 }
 
 func (c Command) validateScrollV2(limits Limits) error {
+	if c.HasExpectedFocus() {
+		return fmt.Errorf("%w: expected_focus is not supported for scroll", ErrInvalidParameter)
+	}
 	if !c.hasDX || !c.hasDY {
 		return fmt.Errorf("%w: scroll requires explicit dx and dy", ErrInvalidParameter)
 	}
@@ -313,6 +363,10 @@ func (c Command) Validate() error {
 // ValidateWithLimits checks the action and all statically verifiable
 // parameters. It does not validate live geometry or focus.
 func (c Command) ValidateWithLimits(limits Limits) error {
+	return c.validateBase(limits, false)
+}
+
+func (c Command) validateBase(limits Limits, allowFocusGuard bool) error {
 	switch c.Action {
 	case ActionMoveMouse, ActionClick, ActionRightClick, ActionType, ActionKeyTap:
 	default:
@@ -320,6 +374,9 @@ func (c Command) ValidateWithLimits(limits Limits) error {
 	}
 	if c.hasDX || c.hasDY || c.DX != 0 || c.DY != 0 {
 		return fmt.Errorf("%w: scroll deltas are not supported for this action", ErrInvalidParameter)
+	}
+	if c.HasExpectedFocus() && !allowFocusGuard {
+		return fmt.Errorf("%w: expected_focus is not supported for this command version", ErrInvalidParameter)
 	}
 
 	switch c.Action {
@@ -487,6 +544,13 @@ func DecodeCommand(r io.Reader) (Command, error) {
 				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
 			}
 			command.ExpectedGeneration = &generation
+		case "expected_focus":
+			value, err := decodeJSONString(raw)
+			if err != nil {
+				return Command{}, fmt.Errorf("decode command field %q: %w", key, err)
+			}
+			command.ExpectedFocus = value
+			command.hasExpectedFocus = true
 		default:
 			return Command{}, fmt.Errorf("decode command: unknown field %q", key)
 		}
@@ -764,6 +828,7 @@ const (
 	ErrorRequestIDConflict    ErrorCode = "request_id_conflict"
 	ErrorStaleGeometry        ErrorCode = "stale_geometry"
 	ErrorGeometryRequired     ErrorCode = "geometry_generation_required"
+	ErrorStaleFocus           ErrorCode = "stale_focus"
 	ErrorInternal             ErrorCode = "internal_error"
 	ErrorUnavailable          ErrorCode = "unavailable"
 )

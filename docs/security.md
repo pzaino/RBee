@@ -113,10 +113,12 @@ list. A missing grant or scope is refused with 403 before any native call.
 | `moveMouse`, `click`, `right_click`, `scroll` | `input.mouse` |
 | `type`, `keyTap` | `input.keyboard` |
 
-`desktop.read` and `lease.manage` protect the capability and desktop lease
-endpoints. The batch route checks every constituent command as a whole, so one
-denied command denies the entire batch before any command executes. Unknown
-actions are rejected without a native call.
+`desktop.read` and `lease.manage` protect the capability, geometry, focus and
+outcome read endpoints and the desktop lease endpoints respectively. A
+`desktop.read` request for focus also requires the configured desktop grant. The
+batch route checks every constituent command as a whole, so one denied command
+denies the entire batch before any command executes. Unknown actions are
+rejected without a native call.
 
 Every command and batch also carries `X-RBee-Lease-ID`. The authenticated
 principal must own that lease; a missing, malformed, expired or foreign lease is
@@ -140,12 +142,14 @@ desktop backend, and an accepted charge is never leaked by a later rejection.
 
 A non-scroll command costs one work unit and a scroll costs one unit per wheel
 detent, so a batch costs the sum of its logical costs and cannot bypass the
-per-principal or global budget. The principal and global reservations are taken
+per-principal or global budget. A guarded v2 command adds one guard unit for a
+single-step action or two for a targeted `click`/`right_click`, and a geometry or
+focus read costs one unit. The principal and global reservations are taken
 together: if the global budget denies the work, the principal reservation is
 cancelled. The configured burst must cover the largest batch cost an operator
-intends to admit. With the default scroll cap of 10 and batch limit of 32, a
-worst-case all-scroll batch costs 320 units; a lower configured burst
-deliberately rejects such a batch as a whole with 429.
+intends to admit, including guard units. With the default scroll cap of 10 and
+batch limit of 32, a worst-case all-scroll batch costs 320 units; a lower
+configured burst deliberately rejects such a batch as a whole with 429.
 
 Lease acquisition, renewal, release, status, capabilities and outcome
 reconciliation use a separate bounded control budget (5/s per principal, burst
@@ -168,12 +172,14 @@ are exempt from all three stages.
 Security-relevant events are emitted as structured records with fixed field
 names and bounded values: authentication failures, rate-limit denials,
 authorization denials, lease acquisition/renewal/release results, request-ID
-conflicts and replays, geometry failures, and command or batch terminal
-outcomes. Records include the principal, action or request identifier where
-available, effect and completed counts, and an error classification. Request
-bodies, type text, key values, credentials, tokens, raw backend errors and
-unknown action names are never logged. Lease identifiers are not logged; lease
-desktop and generation are recorded instead.
+conflicts and replays, geometry and focus failures, and command or batch
+terminal outcomes. Records include the principal, action or request identifier
+where available, effect and completed counts, and an error classification.
+Request bodies, type text, key values, credentials, tokens, focus tokens, raw
+X11 window identifiers, raw backend errors and unknown action names are never
+logged. Lease identifiers are not logged; lease desktop and generation are
+recorded instead. Successful focus read logs may include the state, geometry
+generation and focused window dimensions only.
 
 High-volume successful command and read events are emitted at debug level.
 Authentication and rate-limit denials are warnings but remain bounded by the
@@ -183,7 +189,9 @@ pre-authentication admission stage and the fixed event fields.
 
 The command route enforces `server.max_body_bytes` over the complete
 request body, including trailing data after the first JSON value. A body that
-exceeds the limit receives 413 before authorization or execution.
+exceeds the limit receives 413 before authorization or execution. `GET /v2/focus`
+is read-only and rejects any query string or request body with
+`400 invalid_request`; other methods receive `405 method_not_allowed`.
 
 `server.max_concurrent_requests` bounds command handlers in flight. A request
 that cannot acquire a slot is shed with 503 and `Retry-After: 1` instead of
@@ -227,15 +235,19 @@ contiguously, so another request cannot interleave between them.
 The executor checks cancellation, the absolute deadline and the lease before
 each step. A v2 coordinate command reads live geometry on the serial worker and
 then repeats the context and lease checks before dispatching input, because a
-release or expiry can occur while the geometry read is blocked. Health stays
-responsive while native work is blocked. If a native call remains
-active past its deadline, the executor faults, rejects further admission,
-cancels waiting jobs and never starts a replacement native call. A client
-cancellation while a native call is active gets a bounded 100ms grace; if the
-call does not return, the executor faults instead of staying ready. Cleanup runs
-only after the worker has terminated; if that cannot be confirmed, shutdown
-fails non-zero and the display must be reset by the supervisor. Native side
-effects are never automatically retried.
+release or expiry can occur while the geometry read is blocked. A guarded
+command performs its live focus observation on the same serial worker before the
+relevant native call; a targeted `click` or `right_click` repeats the check
+before the click. Context/lease loss after a blocking read is rechecked first,
+then stale display generation, then stale focus. Health stays responsive while
+native work is blocked. If a native call remains active past its deadline, the
+executor faults, rejects further admission, cancels waiting jobs and never
+starts a replacement native call. A client cancellation while a native call is
+active gets a bounded 100ms grace; if the call does not return, the executor
+faults instead of staying ready. Cleanup runs only after the worker has
+terminated; if that cannot be confirmed, shutdown fails non-zero and the display
+must be reset by the supervisor. Native side effects are never automatically
+retried.
 
 Accepted jobs publish authoritative outcomes: completed commands report
 `dispatched`, pre-dispatch failures `not_started`, known prefixes `partial`, and
@@ -376,11 +388,48 @@ live display on the serial worker, so it cannot overlap a command, probe or
 cleanup. A display-unavailable result faults the executor and makes readiness
 return 503. Geometry reads do not require or consume a lease.
 
+`GET /v2/focus` also requires `desktop.read` and a desktop grant, is read-only,
+rejects queries and bodies, and shares the serial queue and command concurrency
+slots without requiring a lease. The native observer uses one short-lived
+authenticated XGB connection and checked `GetGeometry`, `GetInputFocus`,
+`GetWindowAttributes` and `TranslateCoordinates` requests with a bounded
+confirmation pass. It reports `known` only for a viewable `InputOutput` window on
+the observed root, `none` for X11 focus `None`, and `unknown` for
+`PointerRoot`, the root, unviewable/non-client or changing windows. Negative and
+partly offscreen inner bounds are preserved. Window protocol races are healthy
+`unknown`; transport, setup or root failures return `unavailable` and fault the
+executor. The response never exposes raw window identifiers, titles, URLs,
+selection or enumeration.
+
+A focus token is an HMAC value bound to the process instance, desktop, current
+observed state/window/bounds tuple, geometry generation and observation revision.
+Unchanged observations retain the token; any observed state, window, bounds or
+generation change invalidates older tokens, including change-away-and-back. The
+executor keeps only the single current observation tuple and clears it on fault;
+there is no token registry or historical window-ID retention. Tokens are
+preconditions, not authentication or permanent window identities.
+
+V2 `type`, `keyTap`, `click` and `right_click` may carry `expected_focus` (64
+lowercase hexadecimal characters). `moveMouse`, `scroll`, v1 commands and
+backends without the observer capability reject it. The executor compares the
+live observed token before dispatch and returns `stale_focus` with no input when
+it no longer matches; a targeted `click`/`right_click` that already moved
+reports `partial` with `completed == 0` and does not click. A single command
+maps `stale_focus` to 409; an accepted batch reports a failed item, skips the
+suffix and carries `stale_focus` in the typed outcome. There is no automatic
+retry. Display loss faults through the unavailable path, and timeout or
+cancellation retains its typed outcome.
+
 ## Current limitations
 
 - The v2 command and batch routes, and the opt-in v1 routes, enforce desktop
-  grants, input scopes and lease ownership. The capability, geometry and
+  grants, input scopes and lease ownership. The capability, geometry, focus and
   outcome routes enforce `desktop.read`; lease routes enforce `lease.manage`.
+- Focus tokens are process-local, not persisted and not replicated. They are
+  observation preconditions rather than authentication, and unchanged X11 state
+  keeps the same token until an observed tuple change or process restart.
+- Focus observation is bounded to the current root and input focus. It does not
+  expose window titles, URLs, selection, enumeration or raw window identifiers.
 - Batch execution is sequential and stops at the first execution failure;
   earlier commands are not rolled back and remaining commands are skipped.
 - Remote access is refused at startup; mTLS is currently loopback-only.
@@ -416,8 +465,9 @@ return 503. Geometry reads do not require or consume a lease.
   overridden without mutating the caller's value. A supplied transport remains a
   trusted infrastructure boundary.
 - `pkg/client` supports v2 lease acquisition, renewal, release, status, command
-  and batch submission, geometry and capabilities. `WithLease` returns a bound
-  copy rather than mutating a shared client. It does not renew leases
-  automatically; callers must renew before expiry or handle `409 lease_expired`.
+  and batch submission, geometry, focus observation and capabilities.
+  `WithLease` returns a bound copy rather than mutating a shared client. It does
+  not renew leases automatically; callers must renew before expiry or handle
+  `409 lease_expired`.
 - The service must remain loopback-only and is not a production security
   boundary until the remaining hardening work is complete.

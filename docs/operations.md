@@ -175,7 +175,8 @@ work. Reset the isolated X server or VDI before reuse.
 RBee faults the executor when:
 
 - the startup probe cannot access the display or XTEST;
-- a display-unavailable result is returned;
+- a display-unavailable result is returned by input, geometry or focus
+  observation;
 - a native result is explicitly uncertain;
 - a native call does not return within the cancellation grace;
 - cleanup or release quiescence cannot be confirmed.
@@ -192,12 +193,15 @@ occurred. Do not automatically retry ambiguous commands.
 RBee writes structured logs in JSON or text according to `logging.level` and
 `logging.format`. Security-relevant records include authentication failures,
 rate-limit denials, authorization denials, lease lifecycle events, request
-replays/conflicts, geometry failures and terminal command/batch outcomes.
+replays/conflicts, geometry and focus failures, and terminal command/batch
+outcomes.
 
 Logs use fixed fields and error classifications. They never include request
-bodies, typed text, key names, credentials, tokens, raw backend errors or
-unknown action names. Lease identifiers are not logged; desktop and generation
-are recorded instead. Successful high-volume events are debug-level.
+bodies, typed text, key names, credentials, tokens, focus tokens, raw X11 window
+identifiers, raw backend errors or unknown action names. Lease identifiers are
+not logged; desktop and generation are recorded instead. Focus logs may record
+the state, geometry generation and focused window dimensions, never the token or
+raw window ID. Successful high-volume events are debug-level.
 
 Request outcomes include the process instance, lease and generation, so a
 missing or mismatched identity is visible. A missing outcome is not proof that
@@ -219,13 +223,16 @@ Defaults:
 - pre-authentication rate 20 per second, burst 20.
 
 A non-scroll command costs one work unit and a scroll costs one unit per wheel
-detent; a batch costs the sum of its logical costs. `rate_limit.burst` and
-`rate_limit.global_burst` must be at least the largest batch cost the deployment
-intends to admit. With the default scroll cap of 10 and default batch limit of
-32, a worst-case all-scroll batch costs 320 units, while the default
-per-principal burst is 32 and the global burst is 100. Size the burst for the
-intended workload or lower `execution.max_scroll_magnitude`. A batch larger
-than the available burst is rejected with 429 as a whole and is never split
+detent; a batch costs the sum of its logical costs. A v2 focus guard adds one
+unit to a single-step command or two units to a targeted `click`/`right_click`
+(checked before the move and before the click), and a geometry or focus read
+costs one unit. `rate_limit.burst` and `rate_limit.global_burst` must be at
+least the largest batch cost the deployment intends to admit, including these
+guard units. With the default scroll cap of 10 and default batch limit of 32, a
+worst-case all-scroll batch costs 320 units, while the default per-principal
+burst is 32 and the global burst is 100. Size the burst for the intended
+workload or lower `execution.max_scroll_magnitude`. A batch larger than the
+available burst is rejected with 429 as a whole and is never split
 automatically. Work is charged only when the executor accepts the job; rejected
 work and replays never consume budget. Lease control and outcome reconciliation
 use a separate fixed control budget and separate handler concurrency so they
@@ -242,6 +249,26 @@ Use `{"action":"scroll","dx":0,"dy":3}` for three wheel detents down. Both
 fields are required explicitly, including an explicit zero. The effective
 maximum is advertised by `GET /v2/capabilities` as `max_scroll_magnitude` with
 `scroll_unit: "wheel_detent"`. Scroll is v2-only.
+
+`GET /v2/focus` requires `desktop.read` and the desktop grant, does not require a
+lease, rejects query strings and request bodies, and consumes one work unit on
+the same serial queue and command concurrency slots as geometry and input. It
+returns `focus_state` (`known`, `none` or `unknown`) plus display identity and
+generation; for `known` it also returns a 64-character lowercase hexadecimal
+focus token and the focused window's inner root-pixel bounds (including negative
+or partly offscreen bounds). Raw window identifiers and titles are never
+returned.
+
+V2 `type`, `keyTap`, `click` and `right_click` may carry `expected_focus` from a
+`known` response. The serial worker re-observes live focus before the relevant
+native call and again before the click of a targeted `click`/`right_click`. A
+mismatch returns `stale_focus`: HTTP 409 for a single command, or a failed batch
+item with the suffix skipped, preserving `not_started` or the known `partial`
+prefix. There is no automatic retry. Tokens are process-local and invalidated by
+any observed focus, window, bounds or display-generation change; do not treat a
+missing or stale token as permission to repeat ambiguous work. Capabilities
+advertise `focus_observation` and `focus_guard`; `moveMouse`, `scroll`, v1
+commands and backends without focus support reject guards.
 
 The outcome registry is a hard capacity bound, not an LRU cache for live work.
 Records belonging to the live lease are never expired or evicted. Size
@@ -299,8 +326,11 @@ The downstream CROWler/VDI changes are summarized in
 | `409 lease_required` | No lease header, expired/released lease or foreign lease |
 | `409 lease_conflict` | Another lease owns the desktop |
 | `409 request_id_conflict` | Request ID reused for a different request |
+| `409 stale_focus` | Observed focus changed after the guard token was read |
 | `429 rate_limited` | Pre-auth, principal, global or work budget exhausted |
 | `503 unavailable` with `Retry-After` | Queue full, concurrency limit, lease registry capacity or service shutdown |
 | `504 execution_timeout` | Whole-job deadline expired |
 | Pointer does not move on v1 click | V1 ignores click coordinates by contract; use v2 |
 | `400 invalid_request` on v2 move | `moveMouse` omitted one coordinate; use `SetTarget` or `NewMoveCommand` |
+| `400 invalid_request` on `/v2/focus` | Query string or body supplied; use a plain bodyless `GET` (other methods return 405) |
+| Focus token rejected or missing | Focus changed or state is `none`/`unknown`; re-read `GET /v2/focus` and verify capabilities |

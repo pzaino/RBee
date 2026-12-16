@@ -199,3 +199,32 @@ func TestOperationsReturnsCopy(t *testing.T) {
 		t.Fatalf("Operations() exposed internal slice: %#v", second)
 	}
 }
+
+func TestObserveFocusRecordsAndSupportsFailure(t *testing.T) {
+	backend := New()
+	info := desktop.Info{DisplayBounds: desktop.Rect{X: 0, Y: 0, Width: 800, Height: 600}, GeometryGeneration: 3}
+	backend.SetInfo(info)
+
+	obs, err := backend.ObserveFocus(context.Background())
+	if err != nil {
+		t.Fatalf("default ObserveFocus: %v", err)
+	}
+	if obs.State != desktop.FocusStateNone || obs.Info != info {
+		t.Fatalf("default observation = %#v", obs)
+	}
+	backend.SetFocus(desktop.FocusStateKnown, 42, desktop.Rect{X: -1, Y: -2, Width: 30, Height: 40})
+	obs, err = backend.ObserveFocus(context.Background())
+	if err != nil || obs.State != desktop.FocusStateKnown || obs.WindowID != 42 ||
+		obs.Bounds != (desktop.Rect{X: -1, Y: -2, Width: 30, Height: 40}) || obs.Info != info {
+		t.Fatalf("known observation = %#v, %v", obs, err)
+	}
+	injected := errors.New("focus failure")
+	backend.FailNext(OpFocus, injected)
+	if _, err := backend.ObserveFocus(context.Background()); !errors.Is(err, injected) {
+		t.Fatalf("injected focus error = %v, want %v", err, injected)
+	}
+	ops := backend.Operations()
+	if len(ops) != 3 || ops[2].Name != OpFocus {
+		t.Fatalf("operations = %#v", ops)
+	}
+}

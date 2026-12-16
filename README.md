@@ -2,8 +2,8 @@
 
 RBee is a loopback management service for one Linux X11 desktop. It provides an
 authenticated command API for pointer, keyboard and text input, with exclusive
-desktop leases, bounded idempotent request execution, live geometry and
-structured operational logging.
+desktop leases, bounded idempotent request execution, live geometry and focus
+observation, and structured operational logging.
 
 RBee is designed for isolated VDI desktops. It is not a remote-access gateway,
 does not provide screen reading, and is not yet a production security boundary.
@@ -13,13 +13,16 @@ input are not supported.
 ## Current capabilities
 
 - Linux X11 input through XTEST and CGO.
-- API v2 command, batch, lease, geometry, capability and outcome routes.
+- API v2 command, batch, lease, geometry, focus observation, capability and
+  outcome routes.
 - Optional v1 compatibility routes for legacy clients.
 - Exclusive desktop leases with renewal, expiry, cleanup-before-handover and
   generation fencing.
 - Bounded request-ID deduplication with authoritative outcome retention.
 - Target clicks that move and click as one logical command.
 - V2 wheel-detent scrolling with explicit signed deltas and configured limits.
+- Optional v2 focus guards on `type`, `keyTap`, `click` and `right_click` using
+  process-local observed focus tokens.
 - Bearer-token, TLS bearer-token and mTLS security profiles.
 - Three-stage admission with per-principal and global work budgets.
 - Strict configuration and credential parsing, including duplicate-key rejection.
@@ -90,8 +93,19 @@ command := api.Command{Action: api.ActionClick}
 command.SetTarget(640, 480)
 command.SetExpectedGeneration(geometry.GeometryGeneration)
 result, err := leased.ExecuteV2(ctx, command)
+
+focus, err := leased.Focus(ctx)
+if focus.FocusToken != nil {
+    guarded := api.Command{Action: api.ActionType, Value: "hello"}
+    guarded.SetExpectedFocus(*focus.FocusToken)
+    result, err = leased.ExecuteV2(ctx, guarded)
+}
 _, err = leased.ReleaseLease(ctx, lease.LeaseID)
 ```
+
+Focus observation is read-only, requires `desktop.read` and does not require a
+lease. A guard token is a process-local observation precondition, not
+authentication or a permanent window identity.
 
 Raw HTTP examples and the complete error contract are in
 [docs/api.md](docs/api.md).
@@ -121,10 +135,10 @@ GOTOOLCHAIN=go1.26.11 go vet ./...
 Native X11 tests are opt-in and require an isolated display:
 
 ```sh
-Xvfb :99 -screen 0 800x600x24 &
-DISPLAY=:99 RBEE_NATIVE_X11_TEST=1 \
-  GOTOOLCHAIN=go1.26.11 go test -tags nativex11 -run TestNativeX11Fixture -v \
-  ./internal/desktop/native
+xvfb-run -a -s '-screen 0 800x600x24 -noreset -nolisten tcp' \
+  env RBEE_NATIVE_X11_TEST=1 GOTOOLCHAIN=go1.26.11 \
+  go test -count=1 -tags nativex11 \
+  -run '^TestNativeX11(Focus)?Fixture$' -v ./internal/desktop/native
 ```
 
 ## Security status

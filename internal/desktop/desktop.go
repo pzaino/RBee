@@ -34,6 +34,9 @@ var (
 	// ErrStaleGeometry reports that a caller's expected geometry generation no
 	// longer matches the live display.
 	ErrStaleGeometry = errors.New("desktop geometry changed")
+	// ErrStaleFocus reports that a guarded command's expected focus observation
+	// no longer matches the current observed focus state.
+	ErrStaleFocus = errors.New("desktop focus changed")
 )
 
 // Point is a native screen-space coordinate.
@@ -54,6 +57,38 @@ type Rect struct {
 type Info struct {
 	DisplayBounds      Rect
 	GeometryGeneration uint64
+}
+
+// FocusState describes the result of one native focus observation.
+type FocusState string
+
+const (
+	// FocusStateKnown means a real viewable InputOutput window has X11 input
+	// focus and its content rectangle was observed consistently.
+	FocusStateKnown FocusState = "known"
+	// FocusStateNone means X11 explicitly reports input focus None.
+	FocusStateNone FocusState = "none"
+	// FocusStateUnknown means focus cannot be represented as a known client
+	// window (PointerRoot, root, unviewable/non-client, or a changing window).
+	FocusStateUnknown FocusState = "unknown"
+)
+
+// FocusObservation is one bounded native observation of the root geometry and
+// X11 input focus. WindowID is internal comparison data and must never be
+// serialized to HTTP or logs. Bounds is the focused window's inner content
+// rectangle in root pixels and is meaningful only when State is known.
+type FocusObservation struct {
+	State    FocusState
+	Info     Info
+	WindowID uint32
+	Bounds   Rect
+}
+
+// FocusObserver is an optional backend capability for observing live focus.
+// Implementations must be explicit: a backend that does not implement this
+// interface is unsupported, never a no-op success.
+type FocusObserver interface {
+	ObserveFocus(ctx context.Context) (FocusObservation, error)
 }
 
 // Button identifies a mouse button.

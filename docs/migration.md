@@ -16,6 +16,8 @@ The current API is documented in [api.md](api.md). Configuration is documented i
 | Request IDs | None | Optional `X-RBee-Request-ID`, lease-bound deduplication and outcomes |
 | Click coordinates | Ignored | V2 targeted click with expected display generation; v1 still ignores coordinates |
 | Geometry | Cached only, no route | `GET /v2/geometry` live read and generation guard |
+| Focus | Unavailable | `GET /v2/focus` live read without a lease; optional v2 `expected_focus` guard |
+| Scroll | Selector/value rejected | V2-only wheel-detent `scroll` with explicit signed deltas |
 | Security | Anonymous | Bearer token, TLS token or mTLS profile |
 | Rate admission | One per-request limiter | Pre-auth + per-principal/global work budgets |
 | Configuration | Flags only | Strict typed JSON + environment + explicit CLI overrides |
@@ -98,7 +100,7 @@ Every command now requires an authenticated principal with:
 - `input.mouse` for pointer actions;
 - `input.keyboard` for text/key actions;
 - `lease.manage` for sessions;
-- `desktop.read` for geometry, capabilities and outcomes.
+- `desktop.read` for geometry, focus observation, capabilities and outcomes.
 
 ### 2. Acquire and bind a lease
 
@@ -145,9 +147,21 @@ generation returns `400 geometry_generation_required`; a stale generation
 returns `409 stale_geometry` with a typed outcome. V1 does not accept
 `expected_generation`.
 
+V2 `type`, `keyTap`, `click` and `right_click` optionally accept an
+`expected_focus` token read from a `known` `GET /v2/focus` response. A stale
+observation returns `stale_focus` (409 for a single command, or a failed batch
+item with the suffix skipped) before dispatching the guarded native call; a
+targeted click rechecks before its second native call and reports `partial` if
+the move already ran. Guards are v2-only and are rejected on `moveMouse`,
+`scroll` and v1 commands. A guarded command costs one extra work unit, or two
+for a targeted `click`/`right_click`. They are optional: deployments that do not
+need them keep the existing request shapes and costs. Check `GET /v2/capabilities`
+for `focus_observation` and `focus_guard` before using them.
+
 Batches move to `POST /v2/commands/batch`. They are authorized as a whole,
 execute sequentially and stop on the first execution failure. A batch costs its
-command count against rate admission.
+logical command costs (one unit per non-scroll command, one per scroll detent)
+plus focus-guard units against rate admission.
 
 ### 4. Add request IDs for replay safety
 
@@ -169,7 +183,24 @@ outcome as permission to repeat ambiguous work.
 `GET /v2/geometry` returns live display bounds and generation. It requires
 `desktop.read`, not a lease. Use it before computing targeted coordinates.
 
-### 6. Handle outcomes
+### 6. Use focus observation and guards
+
+`GET /v2/focus` returns the live display identity, geometry generation and
+`focus_state` (`known`, `none` or `unknown`). It requires `desktop.read` and the
+desktop grant, not a lease, rejects query strings and bodies, and consumes one
+native work unit. For `known`, `focus_token` is a 64-character lowercase
+hexadecimal observation precondition and `focused_window_bounds` is the focused
+window's inner root-pixel rectangle (negative or partly offscreen values are
+valid). `none` and `unknown` omit both fields. Raw window identifiers and titles
+are never returned.
+
+Copy `focus_token` into `expected_focus` on a v2 `type`, `keyTap`, `click` or
+`right_click` only while that observation still applies. The token changes when
+the observed state, window, focused bounds or display generation changes and is
+cleared on restart; it is not authentication. Display loss faults the executor,
+and timeout or cancellation keeps its typed unavailable/execution-timeout path.
+
+### 7. Handle outcomes
 
 `GET /v2/requests/{request_id}` returns `202 in_progress` while queued or
 executing, then the terminal status/effect/completed prefix, stable error code
@@ -189,11 +220,19 @@ base, err := client.New(client.Config{
 lease, err := base.AcquireLease(ctx)
 leased, err := base.WithLease(lease.LeaseID)
 result, err := leased.ExecuteV2(ctx, api.Command{Action: api.ActionClick})
+focus, err := base.Focus(ctx)
+if focus.FocusToken != nil {
+    guarded := api.Command{Action: api.ActionType, Value: "hello"}
+    guarded.SetExpectedFocus(*focus.FocusToken)
+    result, err = leased.ExecuteV2(ctx, guarded)
+}
 _, err = leased.ReleaseLease(ctx, lease.LeaseID)
 ```
 
 The previous `Execute` and `ExecuteBatch` methods remain v1 helpers and require
-`api.enable_v1=true`. They do not acquire leases automatically.
+`api.enable_v1=true`. They do not acquire leases automatically and reject
+`expected_focus` locally. Neither helper automatically discovers or sets focus
+guards.
 
 ## Legacy consumer migration
 
@@ -209,7 +248,8 @@ A legacy consumer that only knows v1 must, at minimum:
 The unmodified CROWler client does none of these and receives
 `409 lease_required` or `404 not_found` depending on v1 configuration. It falls
 back to Selenium in its current code, but that is not a supported long-term
-integration.
+integration. Legacy clients do not need focus guards to remain compatible on v1;
+`expected_focus` is v2-only and rejected on v1 with `400 invalid_request`.
 
 ## CROWler/VDI migration
 
@@ -242,6 +282,6 @@ To return to the previous RBee revision:
 4. verify lease acquisition and a non-input readiness check before resuming
    automation.
 
-Leases and outcomes are process-local, so a rollback also clears them. Do not
-reuse request IDs across incompatible deployments expecting the old outcome to
-survive.
+Leases, outcomes and focus tokens are process-local, so a rollback also clears
+them. Do not reuse request IDs or focus tokens across incompatible deployments
+expecting the old outcome or observation to survive.

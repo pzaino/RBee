@@ -10,9 +10,11 @@ keyboard layouts are not supported in this revision.
 ## Startup probe
 
 Before serving, the executor opens an XGB connection to `DISPLAY`, verifies the
-XTEST extension, and reads the root-window dimensions. A missing, inaccessible
-or extension-less display fails startup; readiness is never claimed from a
-nonempty `DISPLAY` alone.
+XTEST extension, rejects anything other than one X screen, and reads the
+root-window geometry with a checked `GetGeometry` request that must report the
+expected root, origin `0,0` and positive dimensions. A missing, inaccessible or
+extension-less display fails startup; readiness is never claimed from a nonempty
+`DISPLAY` alone.
 
 The probe runs on the same serial worker that owns all later native calls. It
 does not run concurrently with command execution or cleanup.
@@ -70,7 +72,53 @@ on existing v1 commands.
 `GET /v2/geometry` enqueues a geometry read on the same serial worker as every
 native call. It does not require a lease, cannot overlap a command, probe or
 cleanup, and updates the cached geometry and generation. A display-unavailable
-result faults the executor and changes readiness to 503.
+result faults the executor and changes readiness to 503. The root origin must be
+`0,0`; a changed root size increments the geometry generation and therefore also
+invalidates focus tokens produced for the previous generation.
+
+## Live focus observation and guards
+
+`GET /v2/focus` performs one bounded focus observation on a short-lived,
+authenticated XGB connection opened for the observation and closed afterwards.
+The observation uses checked X11 requests: root `GetGeometry`, `GetInputFocus`,
+`GetWindowAttributes` for the focused window, and `TranslateCoordinates` to the
+root, with one confirmation pass over focus, root geometry, window attributes,
+window geometry and translated bounds. A focused window is `known` only when it
+is a viewable `InputOutput` window on the observed root with a consistent
+positive-size content rectangle. Its bounds are the inner content rectangle in
+root pixels and may be negative or partially outside the display; they are
+preserved, not clamped.
+
+`none` is reported only when X11 explicitly reports input focus `None`.
+`PointerRoot`, the root window itself, unviewable or non-client windows, and a
+window or root that changes during observation are reported as `unknown`. A
+target-window protocol race (for example a window disappearing between requests)
+is a healthy `unknown`; transport, setup or root-geometry failures return
+`unavailable` and fault the executor. Raw window identifiers, titles, URLs,
+selection and enumeration are never serialized or logged. Production code adds
+no keepalive or reconnect machinery: a genuine display loss still requires a
+supervisor reset.
+
+A focus token is a process-local HMAC value bound to the executor instance,
+desktop ID, observed state/window/bounds tuple, geometry generation and
+observation revision. Repeated identical observations keep the same token; any
+observed state, window, focused bounds or display-generation change advances the
+revision and invalidates older tokens, including after a change away and back.
+No historical token or window-ID registry is kept: the executor retains only the
+single current observation tuple, clears it on fault, and never persists it.
+
+V2 `type`, `keyTap`, `click` and `right_click` accept an optional
+`expected_focus`. Before dispatching a guarded command, the serial worker
+observes live focus and compares it with the expected token. A targeted `click`
+or `right_click` checks before the move and again before the click. Context and
+lease loss after a blocking read win first, then stale display generation, then
+stale focus; a mismatch returns `stale_focus` with `not_started` effect or
+`partial` when a prior native step was dispatched. There is no automatic retry.
+Display loss faults through the unavailable path, and timeout or cancellation
+retains its typed outcome. `moveMouse`, `scroll`, v1 commands and backends
+without `FocusObserver` reject `expected_focus`. A guarded command costs its
+normal logical work plus one unit for a single-step action or two units for a
+targeted `click`/`right_click`.
 
 ## Text and keys
 
@@ -91,13 +139,16 @@ received or acted on the input.
 The executor separates status, effect and known progress:
 
 - a completed job with every command dispatched reports effect `dispatched`;
-- an input, lease recheck or geometry recheck rejected before dispatch reports
+- an input, lease, geometry or focus recheck rejected before dispatch reports
   `not_started`;
 - a known successful prefix followed by a pre-dispatch failure reports
-  `partial` with the exact completed count;
+  `partial` with the exact completed count; a targeted move followed by a stale
+  focus, geometry or lease recheck reports `partial` with `completed == 0`
+  because the move was dispatched but the click was prevented;
 - cancellation between steps reports `cancelled` and the known prefix;
-- a lease or generation lost while a live geometry read is blocked is rechecked
-  before input and reports `not_started` when nothing was dispatched;
+- a lease, generation or focus observation lost while a blocking geometry or
+  focus read is in flight is rechecked before input and reports `not_started`
+  when nothing was dispatched;
 - a native call that may have had effects but did not return a definite result
   reports `unknown`;
 - `ErrUncertain` faults the executor immediately, rejects new admission and
@@ -159,7 +210,7 @@ Native tests are opt-in and build-tagged to avoid input on a developer desktop:
 ```sh
 xvfb-run -a -s '-screen 0 800x600x24 -noreset -nolisten tcp' \
   env RBEE_NATIVE_X11_TEST=1 \
-  go test -count=1 -tags nativex11 -run '^TestNativeX11Fixture$' -v ./internal/desktop/native
+  go test -count=1 -tags nativex11 -run '^TestNativeX11(Focus)?Fixture$' -v ./internal/desktop/native
 ```
 
 `xvfb-run` creates a private Xauthority file for the display and does not expose
@@ -170,11 +221,13 @@ runs it against a fresh Xvfb without that server flag. A manually started Xvfb
 must use the same `-noreset -nolisten tcp` flags and an authenticated
 `XAUTHORITY`.
 
-The fixture creates and focuses its own X11 window, verifies pointer movement,
-clicks, exact ASCII text and Enter delivery, and wheel press/release pairs for
-all four scroll directions. Negative and cancelled-input checks require a live
-receiver, and polling/transport errors fail the test rather than counting as
-silence. It does not use a user's active desktop.
+The fixtures create and focus their own X11 windows, verify pointer movement,
+clicks, exact ASCII text and Enter delivery, wheel press/release pairs for all
+four scroll directions, focus/root geometry observations (including nested and
+partly offscreen windows, resize/unmap/destroy transitions), and guarded input
+against stale and fresh focus observations. Negative and cancelled-input checks
+require a live receiver, and polling/transport errors fail the test rather than
+counting as silence. They do not use a user's active desktop.
 
 The isolated X server used by a deployed RBee instance is owned by the VDI
 lifecycle and must remain ready for the service lifetime. A genuine server

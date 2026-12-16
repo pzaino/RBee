@@ -132,10 +132,12 @@ enforce the same authentication, body-size, concurrency and authorization
 policy. V2 returns typed execution outcomes; v1 keeps its historical response
 shapes. When v1 is disabled, `/v1/rb` and `/v1/rb/batch` return `404 not_found`.
 `GET /v2/capabilities` reports the registered versions in `api_versions`.
-It also reports the supported action names and, for wheel scrolling, the
-`scroll_unit: "wheel_detent"` unit and the effective `max_scroll_magnitude`.
-Older clients can ignore those fields; an older server that does not advertise
-scroll remains usable for the five historical actions.
+It also reports the supported action names, for wheel scrolling the
+`scroll_unit: "wheel_detent"` unit and effective `max_scroll_magnitude`, and
+the optional `focus_observation` and `focus_guard` feature flags. Older clients
+can ignore those fields; an older server that does not advertise scroll or
+focus remains usable for the historical actions. `focus_guard` is never
+advertised without `focus_observation`.
 
 ## v2 commands
 
@@ -171,9 +173,41 @@ cannot be perfectly eliminated; do not convert browser viewport coordinates with
 guessed offsets.
 
 A targeted click is one command: the move and click execute contiguously on the
-serial worker. A move failure prevents the click. If the lease, context or
-geometry changes after the move but before the click, the click is not
-dispatched and the outcome reports the known partial effect.
+serial worker. A move failure prevents the click. If the lease, context,
+geometry or guarded focus changes after the move but before the click, the click
+is not dispatched and the outcome reports the known partial effect.
+
+### Focus guards
+
+`type`, `keyTap`, `click` and `right_click` accept an optional `expected_focus`
+token copied from a `known` response to `GET /v2/focus`:
+
+```json
+{"action":"click","x":640,"y":480,"expected_generation":2,"expected_focus":"6f1c...64 lowercase hex characters"}
+```
+
+The token is exactly 64 lowercase hexadecimal characters. Before dispatching a
+guarded command, the serial worker observes live focus and compares it with the
+expected token. A targeted `click` or `right_click` checks before the move and
+again before the click. A mismatch fails with `stale_focus` in the per-command
+result and typed outcome: a single command returns `409 stale_focus`; an accepted
+batch keeps HTTP 200, marks the guarded item `failed`, skips the suffix and
+reports `stale_focus` in the overall outcome. A failure before any input reports
+effect `not_started`; a failure after an earlier dispatch reports `partial`.
+There is no automatic retry or fallback.
+
+A token is a process-local observation precondition, not authentication or a
+permanent window identity. Unchanged observations keep the same token; any
+observed state, window, focused bounds or display-generation change invalidates
+older tokens. A token from another process, a restarted instance, or a stale
+observation is rejected. `expected_focus` is v2-only: `moveMouse`, `scroll`, all
+v1 commands and deployments whose backend does not advertise `focus_guard`
+reject it with `400 invalid_request`. Display loss, timeout and cancellation
+retain their `unavailable`/`execution_timeout` paths.
+
+A guarded command adds guard work units to its logical cost: one for a
+single-step command and two for a targeted `click` or `right_click` (checked
+before the move and before the click). A batch sums its logical and guard costs.
 
 ### Scroll
 
@@ -226,17 +260,18 @@ Content-Type: application/json
 Batch length, whole-batch authorization, sequential execution, stop-on-failure
 and result ordering follow the v1 batch contract. The batch is charged against
 the per-principal and global rate budgets as the sum of its logical costs: one
-unit per non-scroll command and one unit per scroll detent. Example:
-`click` + `scroll(0,3)` + `click` costs 5 units. Batch `total`, `completed` and
-`failed_index` remain logical command counts, not detent counts.
+unit per non-scroll command, one unit per scroll detent and the guard units
+described above. Example: `click` + `scroll(0,3)` + `click` costs 5 units, and a
+guarded `type` adds one unit. Batch `total`, `completed` and `failed_index`
+remain logical command counts, not detent counts.
 
 A v2 batch is accepted as a whole, so a command that fails after admission does
 not change the HTTP status. A stale generation fails that command with
-`stale_geometry` in its per-command result and in the overall typed outcome;
-later commands are reported as `skipped`. A single v2 stale-geometry command
-returns `409 stale_geometry` with the same typed outcome. Clients must inspect
-the per-command code and the overall outcome rather than assuming HTTP 200 means
-every command ran.
+`stale_geometry`, and a stale focus guard with `stale_focus`, in the per-command
+result and in the overall typed outcome; later commands are reported as
+`skipped`. A single v2 stale-geometry or stale-focus command returns `409` with
+the same typed outcome. Clients must inspect the per-command code and the
+overall outcome rather than assuming HTTP 200 means every command ran.
 
 ## Live geometry
 
@@ -261,6 +296,49 @@ returning a cached startup value:
 The generation increases when the detected screen size changes. A geometry
 read never requires a lease and cannot overlap a command, probe or cleanup. A
 display-unavailable result faults the executor and makes `/readyz` return 503.
+
+## Live focus observation
+
+```http
+GET /v2/focus
+Authorization: Bearer <token>
+```
+
+`GET /v2/focus` requires `desktop.read` and a grant for the configured desktop.
+It is read-only, does not require a lease, consumes one native work unit and
+runs on the same serial worker, queue and command concurrency budget as geometry
+and input. The method must be `GET`; a query string or request body receives
+`400 invalid_request`, and other methods receive `405 method_not_allowed` with
+`Allow: GET`.
+
+```json
+{
+  "desktop_id": "vdi-1",
+  "instance_id": "9a3e...",
+  "display_bounds": {"x":0,"y":0,"width":800,"height":600},
+  "geometry_generation": 2,
+  "focus_state": "known",
+  "focus_token": "6f1c...64 lowercase hex characters",
+  "focused_window_bounds": {"x":-10,"y":20,"width":300,"height":200}
+}
+```
+
+`focus_state` is one of:
+
+- `known`: X11 input focus is a viewable Input/Output window on the observed
+  root. `focus_token` and `focused_window_bounds` are present; bounds are the
+  window's inner content rectangle in root pixels and may be negative or extend
+  outside the display.
+- `none`: X11 input focus is `None`. `focus_token` and `focused_window_bounds`
+  are omitted.
+- `unknown`: focus is `PointerRoot`, the root window itself, an unviewable or
+  non-client window, or a window that changed during observation.
+  `focus_token` and `focused_window_bounds` are omitted.
+
+Raw window identifiers, titles, URLs, selection and window enumeration are never
+returned. A display, transport or root-geometry failure faults the executor and
+returns `503 unavailable`; a timed-out or cancelled read returns `504
+execution_timeout`. A target-window race is a healthy `unknown`, not a fault.
 
 ## V2 typed outcomes
 
@@ -304,15 +382,16 @@ Index and count rules:
 - a fenced or stuck native call reports `failed_index == -1` with effect
   `unknown`, because the failing step cannot be attributed safely;
 - `partial` may have `completed == 0` when a targeted move succeeded but the
-  click was prevented, or when some wheel detents were dispatched but the
-  scroll command did not complete; it still preserves the exact dispatched
-  prefix and never counts a partial scroll as a completed logical command.
+  click was prevented by a failed focus, geometry, lease or context recheck, or
+  when some wheel detents were dispatched but the scroll command did not
+  complete; it still preserves the exact dispatched prefix and never counts a
+  partial scroll as a completed logical command.
 
 When an error envelope carries a typed outcome, its `error.code` equals the
 outcome `error_code`, and the HTTP status follows the outcome: `504` for
 `execution_timeout`, `503` for `unavailable` or cancellation, `409` for
-`stale_geometry` or `lease_expired`, `400` for `invalid_request` and `500` for
-the remaining internal failures.
+`stale_geometry`, `stale_focus` or `lease_expired`, `400` for `invalid_request`
+and `500` for the remaining internal failures.
 
 ## v1 command request (opt-in)
 
@@ -387,6 +466,9 @@ principal.
   `400 invalid_action`; explicit scroll fields on any v1 command are rejected
   as `400 invalid_request`. Scroll fields on non-scroll v2 actions are also
   rejected.
+- Focus guards are v2-only, and only `type`, `keyTap`, `click` and `right_click`
+  accept `expected_focus`. V1 rejects the field with `400 invalid_request`;
+  `moveMouse`, `scroll` and unsupported backends reject it as well.
 
 ## Success response
 
@@ -422,6 +504,7 @@ change.
 | 409 | `lease_expired` | The lease is no longer valid |
 | 409 | `request_id_conflict` | Identifier reused for a different request or lease |
 | 409 | `stale_geometry` | Caller's expected display generation is stale |
+| 409 | `stale_focus` | Caller's expected focus observation is stale |
 | 400 | `geometry_generation_required` | Coordinate command omitted expected generation |
 | 413 | `request_too_large` | Body exceeds the configured limit |
 | 415 | `unsupported_media_type` | Missing or non-JSON content type |
@@ -492,9 +575,9 @@ that already ran. Clients must treat the per-command results as authoritative.
 
 ## Go client
 
-`pkg/client` implements the v2 lease, command, batch, geometry, capability and
-outcome contracts. The v1 helpers remain available for deployments that set
-`api.enable_v1=true`.
+`pkg/client` implements the v2 lease, command, batch, geometry, focus,
+capability and outcome contracts. The v1 helpers remain available for deployments
+that set `api.enable_v1=true`.
 
 ```go
 base, err := client.New(client.Config{
@@ -511,6 +594,12 @@ batch, err := leased.ExecuteBatchV2(ctx, []api.Command{
 	move,
 	{Action: api.ActionClick},
 })
+focus, err := leased.Focus(ctx)
+if focus.FocusToken != nil {
+	guarded := api.Command{Action: api.ActionType, Value: "hello"}
+	guarded.SetExpectedFocus(*focus.FocusToken)
+	result, err = leased.ExecuteV2(ctx, guarded)
+}
 _, err = leased.ReleaseLease(ctx, lease.LeaseID)
 ```
 
@@ -548,9 +637,11 @@ Client properties:
   `max_scroll_magnitude` before choosing a magnitude.
 - `WithLeaseBinding` accepts the full lease descriptor and additionally records
   the desktop, process instance and lease generation. Command and batch
-  responses must match the bound lease identity; geometry and capability
-  responses must match the bound instance and desktop. This detects a restarted
-  process or a different desktop. `Outcome` is intentionally principal-wide:
+  responses must match the bound lease identity; geometry, focus and capability
+  responses must match the bound instance and desktop, and renew, status and
+  release responses for the bound lease must match its desktop, instance and
+  generation. This detects a restarted process or a different desktop. `Outcome`
+  is intentionally principal-wide:
   it validates the record's own identity and request ID but does not require
   the record to belong to the client's current lease, so a principal can
   reconcile a record from an earlier lease. `WithLease` remains the lighter
@@ -558,10 +649,18 @@ Client properties:
 - `ExecuteV2` and `ExecuteBatchV2` use the primary v2 routes and require a
   bound lease. Coordinate commands require
   `SetExpectedGeneration(geometry.GeometryGeneration)`; `moveMouse` also
-  requires explicit coordinates through `SetTarget` or `NewMoveCommand`. The
-  `...WithRequestID` variants validate and send `X-RBee-Request-ID`. `Outcome`
-  reads the authoritative recorded result and validates identity, counts,
-  effect, status and error codes.
+  requires explicit coordinates through `SetTarget` or `NewMoveCommand`.
+  Guarded v2 commands attach a token with `SetExpectedFocus` or the public
+  `ExpectedFocus` field. The `...WithRequestID` variants validate and send
+  `X-RBee-Request-ID`. `Outcome` reads the authoritative recorded result and
+  validates identity, counts, effect, status and error codes, including
+  `stale_focus`.
+- `Focus` reads one live observation and validates its identity, display and
+  window bounds, state, optional token shape and bound desktop/instance. It does
+  not require or consume a lease. `Capabilities` reports `focus_observation` and
+  `focus_guard`; a response that advertises `focus_guard` without
+  `focus_observation` is rejected as a protocol error. Servers that omit both
+  fields remain usable for non-focus operations.
 - Typed outcomes are bound to the client's lease and to the submitted command
   count. A completed outcome must report `completed == total`, effect
   `dispatched` and `failed_index == -1`; a non-completed outcome must report the
@@ -573,10 +672,11 @@ Client properties:
   the documented HTTP status mapping. A response with no submitted request ID
   must not invent one.
 - `Geometry` reads live display bounds and generation. `Capabilities` reports
-  the enabled API versions and feature flags. Both require a non-empty
-  instance/desktop identity; geometry also requires a positive generation and
-  valid bounds, and capabilities must advertise v2. A descriptor-bound client
-  checks them against its bound identity.
+  the enabled API versions and feature flags. `Geometry`, `Focus` and
+  `Capabilities` require a non-empty instance/desktop identity; geometry and
+  focus also require a positive generation and valid bounds, and capabilities
+  must advertise v2. A descriptor-bound client checks them against its bound
+  identity.
 - `Execute`, `ExecuteBatch`, `ExecuteWithRequestID` and
   `ExecuteBatchWithRequestID` remain the v1 helpers and require
   `api.enable_v1=true` on the server.
@@ -617,4 +717,6 @@ compatibility can be claimed; it still has no replay protection until it also
 sends `X-RBee-Request-ID`. The historical CROWler scroll selector/value is not
 a wheel-detent command and still receives `invalid_action`; v2 scroll is
 detent-based and v2-only. CROWler DOM/pixel scroll conversion remains a separate
-downstream design.
+downstream design. Focus observation and guards are additive v2 features: an
+older client that does not call `GET /v2/focus` or send `expected_focus` keeps
+its existing command behaviour and cost.

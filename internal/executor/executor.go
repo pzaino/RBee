@@ -79,6 +79,8 @@ type Outcome struct {
 	FailedIndex     int
 	Err             error
 	Info            desktop.Info
+	Focus           *desktop.FocusObservation
+	FocusToken      string
 	Replayed        bool
 	RequestID       string
 	InstanceID      string
@@ -131,6 +133,7 @@ type job struct {
 	requestID         string
 	probe             bool
 	geometry          bool
+	focus             bool
 	cleanup           bool
 	cleanupLeaseID    string
 	cleanupGeneration uint64
@@ -169,6 +172,15 @@ type Executor struct {
 	cleanupTimeout     time.Duration
 	maxScrollMagnitude int
 	instanceID         string
+	focusObserver      desktop.FocusObserver
+	focusKey           [32]byte
+	focusRevision      uint64
+	focusObserved      bool
+	focusState         desktop.FocusState
+	focusInfo          desktop.Info
+	focusWindowID      uint32
+	focusBounds        desktop.Rect
+	focusToken         string
 	lease              *leaseRecord
 	leaseTimer         *time.Timer
 	leaseGeneration    uint64
@@ -210,6 +222,11 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate instance id: %w", err)
 	}
+	focusKey, err := generateFocusKey()
+	if err != nil {
+		return nil, fmt.Errorf("generate focus token key: %w", err)
+	}
+	focusObserver, _ := backend.(desktop.FocusObserver)
 
 	e := &Executor{
 		backend:            backend,
@@ -222,6 +239,8 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 		cleanupTimeout:     cfg.CleanupTimeout,
 		maxScrollMagnitude: api.EffectiveScrollLimit(cfg.MaxScrollMagnitude),
 		instanceID:         instanceID,
+		focusObserver:      focusObserver,
+		focusKey:           focusKey,
 		releasedLeases:     make(map[string]Lease),
 		outcomeRetention:   cfg.OutcomeRetention,
 		outcomeCapacity:    cfg.OutcomeCapacity,
@@ -588,7 +607,18 @@ func (e *Executor) worker() {
 			e.mu.Unlock()
 			continue
 		}
-		if !j.probe && !j.geometry && !j.cleanup && !e.leaseValidForJobLocked(j) {
+		if j.focus && (e.state != StateReady || e.cleanupPending || e.cleanupRunning ||
+			(e.lease != nil && e.lease.State == LeaseStateReleasing)) {
+			errOut := ErrUnavailable
+			if e.state == StateDraining {
+				errOut = ErrShuttingDown
+			}
+			outcome := Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: errOut}
+			e.commitJobLocked(j, outcome)
+			e.mu.Unlock()
+			continue
+		}
+		if !j.probe && !j.geometry && !j.focus && !j.cleanup && !e.leaseValidForJobLocked(j) {
 			outcome := Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: ErrLeaseExpired}
 			e.commitJobLocked(j, outcome)
 			e.mu.Unlock()
@@ -616,6 +646,45 @@ func (e *Executor) runJob(j *job) Outcome {
 			e.fenceJob(j, StatusTimeout, EffectUnknown, ErrExecutionTimeout)
 		})
 		defer timer.Stop()
+	}
+
+	if j.focus {
+		if e.focusObserver == nil {
+			return Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: desktop.ErrUnsupported}
+		}
+		obs, err := e.focusObserver.ObserveFocus(j.ctx)
+		if err != nil {
+			if errors.Is(err, desktop.ErrUnavailable) {
+				e.fault()
+				return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+			}
+			status := StatusFailed
+			if errors.Is(err, context.DeadlineExceeded) {
+				status = StatusTimeout
+			} else if errors.Is(err, context.Canceled) {
+				status = StatusCancelled
+			}
+			return Outcome{Status: status, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+		}
+		if err := j.ctx.Err(); err != nil {
+			status := StatusCancelled
+			if errors.Is(err, context.DeadlineExceeded) {
+				status = StatusTimeout
+			}
+			return Outcome{Status: status, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+		}
+		e.mu.Lock()
+		if e.state != StateReady || e.cleanupPending || e.cleanupRunning ||
+			(e.lease != nil && e.lease.State == LeaseStateReleasing) {
+			state := e.state
+			e.mu.Unlock()
+			if state == StateDraining {
+				return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: ErrShuttingDown}
+			}
+			return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: ErrUnavailable}
+		}
+		e.mu.Unlock()
+		return Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Focus: &obs}
 	}
 
 	if j.geometry {
@@ -747,7 +816,7 @@ func (e *Executor) runJob(j *job) Outcome {
 			case errors.Is(err, desktop.ErrUnavailable):
 				e.fault()
 				outcome.Status = StatusUnavailable
-			case errors.Is(err, desktop.ErrStaleGeometry), errors.Is(err, desktop.ErrInvalidInput), errors.Is(err, desktop.ErrUnsupported):
+			case errors.Is(err, desktop.ErrStaleGeometry), errors.Is(err, desktop.ErrStaleFocus), errors.Is(err, desktop.ErrInvalidInput), errors.Is(err, desktop.ErrUnsupported):
 				outcome.Status = StatusFailed
 			case errors.Is(err, desktop.ErrUncertain):
 				e.fault()
@@ -829,6 +898,12 @@ func (e *Executor) faultLocked() {
 		e.lease.State = LeaseStateFailed
 		e.closeLeaseRequestsLocked(e.lease.ID, e.lease.Generation, e.now())
 	}
+	e.focusObserved = false
+	e.focusState = desktop.FocusStateUnknown
+	e.focusInfo = desktop.Info{}
+	e.focusWindowID = 0
+	e.focusBounds = desktop.Rect{}
+	e.focusToken = ""
 	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrUnavailable)
 	e.cond.Broadcast()
 }
@@ -895,6 +970,12 @@ func (e *Executor) executeCommand(j *job, command api.Command) (bool, error) {
 	if command.HasPartialTarget() {
 		return false, fmt.Errorf("%w: target requires both x and y", desktop.ErrInvalidInput)
 	}
+	hasFocusGuard := command.HasExpectedFocus()
+	if hasFocusGuard {
+		if err := command.ValidateV2WithLimits(api.Limits{MaxScrollMagnitude: e.maxScrollMagnitude}); err != nil {
+			return false, &preDispatchError{err: err}
+		}
+	}
 	checkJobState := func() error {
 		if err := j.ctx.Err(); err != nil {
 			return err
@@ -911,9 +992,14 @@ func (e *Executor) executeCommand(j *job, command api.Command) (bool, error) {
 		if err := e.checkExpectedGeometry(j, command); err != nil {
 			return err
 		}
-		// The generation check performs a blocking native geometry read. A
-		// release, expiry or cancellation may occur while that call is in
-		// flight, so the job state must be rechecked before any input.
+		if hasFocusGuard {
+			if err := e.checkFocusGuard(j, command, checkJobState); err != nil {
+				return err
+			}
+		}
+		// The generation/focus checks perform blocking native reads. A release,
+		// expiry or cancellation may occur while a call is in flight, so the job
+		// state must be rechecked before any input.
 		return checkJobState()
 	}
 	if err := check(); err != nil {

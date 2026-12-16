@@ -84,6 +84,19 @@ func (e *Executor) requestWorkCost(commands []api.Command) (int, error) {
 			}
 			cost = magnitude
 		}
+		if command.HasExpectedFocus() {
+			if err := command.ValidateV2WithLimits(api.Limits{MaxScrollMagnitude: e.maxScrollMagnitude}); err != nil {
+				return 0, fmt.Errorf("command %d: %w", i, err)
+			}
+			guardChecks := 1
+			if (command.Action == api.ActionClick || command.Action == api.ActionRightClick) && command.HasTarget() {
+				guardChecks = 2
+			}
+			if cost > maxInt-guardChecks {
+				return 0, fmt.Errorf("%w: work cost overflows", api.ErrInvalidParameter)
+			}
+			cost += guardChecks
+		}
 		if total > maxInt-cost {
 			return 0, fmt.Errorf("%w: work cost overflows", api.ErrInvalidParameter)
 		}
@@ -301,6 +314,19 @@ func (e *Executor) completeRequestLocked(j *job, outcome Outcome) {
 func (e *Executor) commitJobLocked(j *job, outcome Outcome) {
 	if j.committed {
 		return
+	}
+	if j.focus && outcome.Status == StatusCompleted && outcome.Focus != nil {
+		if e.state == StateReady && !e.cleanupPending && !e.cleanupRunning &&
+			(e.lease == nil || e.lease.State != LeaseStateReleasing) {
+			normalized, token := e.applyFocusObservationLocked(*outcome.Focus)
+			*outcome.Focus = normalized
+			outcome.FocusToken = token
+		} else {
+			outcome.Focus = nil
+			outcome.Status = StatusUnavailable
+			outcome.Effect = EffectNotStarted
+			outcome.Err = ErrUnavailable
+		}
 	}
 	if outcome.RequestID == "" {
 		outcome.RequestID = j.requestID

@@ -56,6 +56,10 @@ type Execution interface {
 	LeaseStatus(string, string) (executor.Lease, error)
 	Geometry(context.Context) (desktop.Info, error)
 	GeometryWithCharge(context.Context, executor.WorkCharger) (desktop.Info, error)
+	FocusObservationSupported() bool
+	FocusGuardSupported() bool
+	ObserveFocus(context.Context) (executor.FocusSnapshot, error)
+	ObserveFocusWithCharge(context.Context, executor.WorkCharger) (executor.FocusSnapshot, error)
 	SubmitLeaseRequest(context.Context, []api.Command, string, string, executor.RequestMeta) (executor.Outcome, error)
 	SubmitLeaseRequestWithCharge(context.Context, []api.Command, string, string, executor.RequestMeta, executor.WorkCharger) (executor.Outcome, error)
 	RequestOutcome(string, string) (executor.RequestOutcome, bool)
@@ -160,6 +164,7 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 	s.mux.Handle("/v2/commands", s.commandPipeline(http.HandlerFunc(s.v2CommandHandler)))
 	s.mux.Handle("/v2/commands/batch", s.commandPipeline(http.HandlerFunc(s.v2BatchHandler)))
 	s.mux.Handle("/v2/geometry", s.commandPipeline(http.HandlerFunc(s.geometryHandler)))
+	s.mux.Handle("/v2/focus", s.commandPipeline(http.HandlerFunc(s.focusHandler)))
 	s.mux.Handle("/v2/sessions", s.controlPipeline(http.HandlerFunc(s.createSessionHandler)))
 	s.mux.Handle("/v2/sessions/{lease_id}", s.controlPipeline(http.HandlerFunc(s.sessionHandler)))
 	s.mux.Handle("/v2/sessions/{lease_id}/lease", s.controlPipeline(http.HandlerFunc(s.renewSessionHandler)))
@@ -448,7 +453,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
-	if !v2 && cmd.ExpectedGeneration != nil {
+	if !v2 && (cmd.ExpectedGeneration != nil || cmd.HasExpectedFocus()) {
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
@@ -478,6 +483,10 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 		}
 		s.logger.Debug("invalid command parameter", "error_class", "invalid_parameter")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
+		return
+	}
+	if v2 && cmd.HasExpectedFocus() && !s.exec.FocusGuardSupported() {
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "focus guard unsupported")
 		return
 	}
 
@@ -530,7 +539,7 @@ func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action, 
 			code := outcomeErrorCode(outcome)
 			status := http.StatusInternalServerError
 			switch code {
-			case api.ErrorStaleGeometry, api.ErrorLeaseExpired:
+			case api.ErrorStaleGeometry, api.ErrorStaleFocus, api.ErrorLeaseExpired:
 				status = http.StatusConflict
 			case api.ErrorInvalidRequest:
 				status = http.StatusBadRequest
@@ -665,7 +674,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	}
 	if !v2 {
 		for i := range batch.Commands {
-			if batch.Commands[i].ExpectedGeneration != nil {
+			if batch.Commands[i].ExpectedGeneration != nil || batch.Commands[i].HasExpectedFocus() {
 				s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 				return
 			}
@@ -696,6 +705,14 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 		s.logger.Debug("invalid batch parameter", "error_class", "invalid_parameter")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
+	}
+	if v2 && !s.exec.FocusGuardSupported() {
+		for i := range batch.Commands {
+			if batch.Commands[i].HasExpectedFocus() {
+				s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "focus guard unsupported")
+				return
+			}
+		}
 	}
 
 	principal, ok := security.PrincipalFromContext(r.Context())
@@ -862,6 +879,8 @@ func outcomeErrorCode(outcome executor.Outcome) api.ErrorCode {
 	switch {
 	case errors.Is(outcome.Err, desktop.ErrStaleGeometry):
 		return api.ErrorStaleGeometry
+	case errors.Is(outcome.Err, desktop.ErrStaleFocus):
+		return api.ErrorStaleFocus
 	case errors.Is(outcome.Err, desktop.ErrInvalidInput), errors.Is(outcome.Err, desktop.ErrUnsupported), errors.Is(outcome.Err, api.ErrInvalidParameter):
 		return api.ErrorInvalidRequest
 	case errors.Is(outcome.Err, executor.ErrLeaseExpired):
@@ -1046,6 +1065,8 @@ func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {
 		LiveGeometry:       true,
 		ScrollUnit:         api.ScrollUnitWheelDetent,
 		MaxScrollMagnitude: s.maxScrollMagnitude,
+		FocusObservation:   s.exec.FocusObservationSupported(),
+		FocusGuard:         s.exec.FocusGuardSupported(),
 	})
 }
 
@@ -1159,6 +1180,80 @@ func (s *Server) geometryHandler(w http.ResponseWriter, r *http.Request) {
 		},
 		GeometryGeneration: info.GeometryGeneration,
 	})
+}
+
+func (s *Server) focusHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request")
+		return
+	}
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return
+	}
+	if err := s.authorizer.Authorize(principal, security.ScopeDesktopRead); err != nil {
+		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
+		return
+	}
+	if !s.exec.FocusObservationSupported() {
+		s.logger.Warn("focus read failed", "principal", principal.ID, "error_class", "unsupported")
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+		return
+	}
+	var deniedStage string
+	deniedWork := 0
+	snapshot, err := s.exec.ObserveFocusWithCharge(r.Context(), s.chargeWork(principal.ID, &deniedStage, &deniedWork))
+	if errors.Is(err, errWorkDenied) {
+		s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
+		return
+	}
+	if err != nil {
+		s.writeFocusError(w, principal.ID, err)
+		return
+	}
+	response := api.FocusObservation{
+		DesktopID:          s.exec.DesktopID(),
+		InstanceID:         s.exec.InstanceID(),
+		DisplayBounds:      api.Rect{X: snapshot.Info.DisplayBounds.X, Y: snapshot.Info.DisplayBounds.Y, Width: snapshot.Info.DisplayBounds.Width, Height: snapshot.Info.DisplayBounds.Height},
+		GeometryGeneration: snapshot.Info.GeometryGeneration,
+		FocusState:         string(snapshot.State),
+	}
+	switch snapshot.State {
+	case desktop.FocusStateKnown:
+		if snapshot.Token == "" || snapshot.Bounds.Width <= 0 || snapshot.Bounds.Height <= 0 {
+			s.logger.Error("focus read failed", "principal", principal.ID, "error_class", "invalid_observation")
+			s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+			return
+		}
+		token := snapshot.Token
+		bounds := api.Rect{X: snapshot.Bounds.X, Y: snapshot.Bounds.Y, Width: snapshot.Bounds.Width, Height: snapshot.Bounds.Height}
+		response.FocusToken = &token
+		response.FocusedWindowBounds = &bounds
+	case desktop.FocusStateNone, desktop.FocusStateUnknown:
+	default:
+		s.logger.Error("focus read failed", "principal", principal.ID, "error_class", "invalid_observation")
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+		return
+	}
+	s.logger.Debug("focus read", "principal", principal.ID, "state", string(snapshot.State), "generation", snapshot.Info.GeometryGeneration, "width", snapshot.Bounds.Width, "height", snapshot.Bounds.Height)
+	s.writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) writeFocusError(w http.ResponseWriter, principalID string, err error) {
+	s.logger.Warn("focus read failed", "principal", principalID, "error_class", geometryErrorClass(err))
+	switch {
+	case errors.Is(err, executor.ErrQueueFull):
+		w.Header().Set("Retry-After", "1")
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	case errors.Is(err, executor.ErrExecutionTimeout), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
+	default:
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+	}
 }
 
 func (s *Server) writeGeometryError(w http.ResponseWriter, principalID string, err error) {

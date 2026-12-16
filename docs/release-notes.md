@@ -17,8 +17,13 @@ published artifact associated with this workspace.
 - `POST /v2/commands` and `POST /v2/commands/batch` are the primary command
   routes.
 - `GET /v2/geometry` returns live display bounds and generation.
+- `GET /v2/focus` returns a bounded live focus observation with a process-local
+  token and focused-window bounds when focus is known.
+- Optional v2 `expected_focus` guards check live focus before `type`, `keyTap`,
+  `click` and `right_click`, including before both steps of a targeted click.
 - `POST /v2/sessions` and the session routes provide exclusive leases.
-- `GET /v2/capabilities` advertises enabled API versions and features.
+- `GET /v2/capabilities` advertises enabled API versions and features, including
+  `focus_observation` and `focus_guard`.
 - `GET /v2/requests/{request_id}` returns authoritative request outcomes.
 
 ### Leases and idempotency
@@ -33,30 +38,47 @@ published artifact associated with this workspace.
 
 ### Desktop correctness
 
-- One serial executor owns every native call, including probe and geometry.
+- One serial executor owns every native call, including probe, geometry and
+  focus observation.
 - Absolute whole-job deadlines and bounded cancellation grace.
-- Startup display/XTEST probe gates readiness.
+- Startup display/XTEST probe gates readiness and root geometry is read with a
+  checked `GetGeometry` request requiring origin `0,0`.
 - V2 targeted clicks move and click as one logical command.
 - V1 click coordinates remain ignored for compatibility.
+- Bounded short-lived XGB focus observation reports `known`, `none` or `unknown`
+  without exposing window identifiers or titles; negative and partly offscreen
+  window bounds are preserved.
+- Focus tokens are HMAC values bound to instance, desktop, observed tuple,
+  geometry generation and revision; any observed change invalidates older tokens
+  and no token/window-ID registry is retained.
+- Guard checks run on the serial worker before native dispatch with
+  lease/context, geometry and focus precedence; stale focus returns stable
+  `stale_focus` and partial targeted-click outcomes never click.
 - Exact printable-ASCII typing and a conservative key allow-list.
 - Fault fencing for unavailable, uncertain or stuck native calls.
 
 ### Security
 
 - Bearer-token, TLS bearer-token and mTLS profiles.
-- Explicit desktop grants and action scopes.
+- Explicit desktop grants and action scopes; focus observation requires
+  `desktop.read`, a desktop grant and no lease.
 - Three-stage admission with work-weighted per-principal/global budgets.
 - Strict configuration and credential JSON, including duplicate-key rejection
   and depth limits.
-- Bounded structured audit events with fixed fields and no payload logging.
+- Bounded structured audit events with fixed fields and no payload logging; focus
+  tokens and raw X11 window identifiers are never logged or returned.
 - Loopback-only startup policy in this revision.
 
 ### Client
 
 - `pkg/client` supports v2 lease acquisition, renewal, release, status, command,
-  batch, geometry, capabilities and outcomes.
+  batch, geometry, focus observation, capabilities and outcomes.
 - `WithLease` returns a bound copy without mutating shared clients;
-  `WithLeaseBinding` additionally binds the desktop, instance and generation.
+  `WithLeaseBinding` additionally binds the desktop, instance and generation,
+  including bound lease renewal/status/release, geometry, focus and capability
+  validation.
+- Focus responses, capability coherence and `stale_focus` status/outcome
+  mappings are validated by the SDK.
 - TLS and mTLS transports are supported.
 - The default timeout is 20 seconds.
 
@@ -88,6 +110,17 @@ published artifact associated with this workspace.
   logical costs. With the default cap of 10 and batch limit of 32, a worst-case
   all-scroll batch costs 320 units against the default per-principal burst of
   32 and global burst of 100. Size the burst or lower the scroll cap.
+- A v2 focus guard adds one work unit to a single-step command or two to a
+  targeted `click`/`right_click`. Guarded commands also have a distinct request
+  fingerprint; unguarded command fingerprints and costs are unchanged.
+- `expected_focus` is v2-only on `type`, `keyTap`, `click` and `right_click`.
+  `moveMouse`, `scroll`, v1 commands and backends without focus observation
+  reject it. A single stale guard returns `409 stale_focus`; a batch reports the
+  failed item and skips the suffix.
+- `GET /v2/focus` requires `desktop.read`, rejects query strings and bodies, does
+  not require a lease and consumes one native work unit. Focus tokens are
+  process-local, invalidated by observed focus/bounds/window/generation changes
+  and cleared by restart or fault.
 - V2 responses carry a typed outcome with lease/instance identity and stable
   error codes. Clients must inspect it rather than assuming 2xx means success.
 - Request-ID records are bound to the originating lease; live-lease records are
@@ -114,6 +147,8 @@ Existing deployments must read [migration.md](migration.md) before upgrading.
 | Non-ASCII type text | Not supported |
 | Held inputs | Not implemented |
 | V1 scroll | Not supported; v2 `scroll` uses wheel detents |
+| Focus observation and guards | V2 only; v1 and unsupported backends reject `expected_focus` |
+| Older servers without focus capabilities | Usable for non-focus operations; guards rejected locally/unsupported |
 
 ## Release-gate remediation
 
@@ -184,8 +219,14 @@ capacity is backpressure, not permission to disable deduplication.
 - Cleanup is a serial-worker job. A non-cooperative cleanup can only bound the
   observer; it cannot be forcibly stopped by Go/CGO.
 - External display resize/focus changes between OS operations cannot be
-  eliminated even with generation checks; do not guess browser-to-desktop
-  coordinate offsets.
+  eliminated even with generation checks or focus guards; do not guess
+  browser-to-desktop coordinate offsets.
+- Focus observation is bounded to one root and input focus. It does not return
+  window titles, URLs, selection, enumeration or raw window identifiers, and
+  does not implement window move/resize commands, focus stealing or monitoring.
+- Focus tokens are process-local observation preconditions, not authentication
+  or persistent window identities. They are cleared by restart or fault and are
+  not valid across processes or instances.
 - Audit records go to the process logger only; there is no tamper-evident or
   remote audit sink.
 - Client renewal is explicit; callers must renew before expiry or handle
@@ -212,8 +253,8 @@ capacity is backpressure, not permission to disable deduplication.
    sends request IDs.
 6. Keep the management port on loopback.
 7. Start the service under a supervisor that observes readiness and exit status.
-8. Verify `/readyz`, lease acquisition, geometry and a non-destructive command
-   before resuming automation.
+8. Verify `/readyz`, lease acquisition, geometry, focus capabilities and a
+   non-destructive command before resuming automation.
 9. On any fault or non-quiescent shutdown, reset the display/VDI before reuse.
 
 ## Documentation

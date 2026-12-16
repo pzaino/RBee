@@ -1210,3 +1210,122 @@ func TestContractV2ScrollLifecycle(t *testing.T) {
 		t.Fatalf("operations = %#v, want %#v", ops, want)
 	}
 }
+
+func TestContractV2FocusAndGuardLifecycle(t *testing.T) {
+	fixture := newTokenFixture(t)
+	srv, backend := newContractServer(t, fixture.auth, v2ServerConfig(), nil)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	backend.SetFocus(desktop.FocusStateKnown, 501, desktop.Rect{X: 100, Y: 80, Width: 500, Height: 400})
+	base := newClient(t, client.Config{BaseURL: httpServer.URL, BearerToken: fixture.full})
+	capabilities, err := base.Capabilities(context.Background())
+	if err != nil {
+		t.Fatalf("Capabilities: %v", err)
+	}
+	if !capabilities.FocusObservation || !capabilities.FocusGuard {
+		t.Fatalf("focus capabilities = %#v", capabilities)
+	}
+	initial, err := base.Focus(context.Background())
+	if err != nil {
+		t.Fatalf("Focus: %v", err)
+	}
+	if initial.FocusState != api.FocusStateKnown || initial.FocusToken == nil || len(*initial.FocusToken) != api.FocusTokenLength ||
+		initial.FocusedWindowBounds == nil || *initial.FocusedWindowBounds != (api.Rect{X: 100, Y: 80, Width: 500, Height: 400}) {
+		t.Fatalf("initial focus = %#v", initial)
+	}
+	lease, err := base.AcquireLease(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	leased, err := base.WithLeaseBinding(lease)
+	if err != nil {
+		t.Fatalf("WithLeaseBinding: %v", err)
+	}
+	token := *initial.FocusToken
+
+	guarded := api.Command{Action: api.ActionType, Value: "a"}
+	guarded.SetExpectedFocus(token)
+	result, err := leased.ExecuteV2WithRequestID(context.Background(), guarded, "focus-replay-1")
+	if err != nil {
+		t.Fatalf("guarded type: %v", err)
+	}
+	if result.Outcome == nil || result.Outcome.Status != api.OutcomeStatusCompleted ||
+		result.Outcome.Total != 1 || result.Outcome.Completed != 1 {
+		t.Fatalf("guarded outcome = %#v", result.Outcome)
+	}
+
+	// Change focus; the stale guard fails before input and is replayable.
+	backend.SetFocus(desktop.FocusStateKnown, 502, desktop.Rect{X: 50, Y: 60, Width: 200, Height: 150})
+	beforeOps := len(backend.Operations())
+	stale := api.Command{Action: api.ActionType, Value: "b"}
+	stale.SetExpectedFocus(token)
+	_, err = leased.ExecuteV2WithRequestID(context.Background(), stale, "focus-stale-1")
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict ||
+		apiErr.Code != api.ErrorStaleFocus || apiErr.Outcome == nil ||
+		apiErr.Outcome.Status != api.OutcomeStatusFailed ||
+		apiErr.Outcome.Effect != api.OutcomeEffectNotStarted ||
+		apiErr.Outcome.ErrorCode != api.ErrorStaleFocus || apiErr.Outcome.LeaseID != lease.LeaseID {
+		t.Fatalf("stale error = %#v / %v", apiErr, err)
+	}
+	for _, op := range backend.Operations()[beforeOps:] {
+		if op.Name == desktopfake.OpType {
+			t.Fatalf("stale guarded command dispatched input: %#v", backend.Operations()[beforeOps:])
+		}
+	}
+	outcome, err := leased.Outcome(context.Background(), "focus-stale-1")
+	if err != nil {
+		t.Fatalf("stale Outcome: %v", err)
+	}
+	if outcome.Status != string(api.OutcomeStatusFailed) || outcome.ErrorCode != api.ErrorStaleFocus ||
+		outcome.Completed != 0 || outcome.Total != 1 {
+		t.Fatalf("stale outcome = %#v", outcome)
+	}
+
+	// Fresh observation, then a batch with a stale middle guard preserves the
+	// first command and skips the suffix.
+	fresh, err := leased.Focus(context.Background())
+	if err != nil || fresh.FocusState != api.FocusStateKnown || fresh.FocusToken == nil {
+		t.Fatalf("fresh Focus = %#v, %v", fresh, err)
+	}
+	backend.SetFocus(desktop.FocusStateKnown, 503, desktop.Rect{X: 10, Y: 20, Width: 100, Height: 100})
+	middle := api.Command{Action: api.ActionKeyTap, Value: "a"}
+	middle.SetExpectedFocus(*fresh.FocusToken)
+	batch := []api.Command{{Action: api.ActionClick}, middle, {Action: api.ActionClick}}
+	beforeBatchOps := len(backend.Operations())
+	batchResult, err := leased.ExecuteBatchV2(context.Background(), batch)
+	if err != nil {
+		t.Fatalf("ExecuteBatchV2: %v", err)
+	}
+	if batchResult.Status != api.StatusFailed || len(batchResult.Results) != 3 ||
+		batchResult.Results[0].Status != api.StatusOK ||
+		batchResult.Results[1].Status != api.StatusFailed || batchResult.Results[1].Error == nil ||
+		batchResult.Results[1].Error.Code != api.ErrorStaleFocus ||
+		batchResult.Results[2].Status != api.StatusSkipped ||
+		batchResult.Outcome == nil || batchResult.Outcome.Status != api.OutcomeStatusFailed ||
+		batchResult.Outcome.Effect != api.OutcomeEffectPartial ||
+		batchResult.Outcome.Completed != 1 || batchResult.Outcome.Total != 3 ||
+		batchResult.Outcome.FailedIndex != 1 || batchResult.Outcome.ErrorCode != api.ErrorStaleFocus {
+		t.Fatalf("batch result = %#v", batchResult)
+	}
+	clicks, keyTaps := 0, 0
+	for _, op := range backend.Operations()[beforeBatchOps:] {
+		switch op.Name {
+		case desktopfake.OpClick:
+			clicks++
+		case desktopfake.OpKeyTap:
+			keyTaps++
+		}
+	}
+	if clicks != 1 || keyTaps != 0 {
+		t.Fatalf("batch native clicks=%d keyTaps=%d, want only the prefix click", clicks, keyTaps)
+	}
+
+	if _, err := leased.ReleaseLease(context.Background(), lease.LeaseID); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if _, err := base.Focus(context.Background()); err != nil {
+		t.Fatalf("Focus after lease release: %v", err)
+	}
+}

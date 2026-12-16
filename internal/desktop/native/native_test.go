@@ -85,3 +85,24 @@ func TestHonoursCancelledContext(t *testing.T) {
 		t.Fatalf("Info() error = %v, want context.Canceled", err)
 	}
 }
+
+func TestObserveFocusUnavailableWithoutDisplay(t *testing.T) {
+	t.Setenv("DISPLAY", "")
+	backend := &Backend{}
+	if _, err := backend.ObserveFocus(context.Background()); !errors.Is(err, desktop.ErrUnavailable) {
+		t.Fatalf("ObserveFocus() error = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestObserveFocusHonoursCancelledContext(t *testing.T) {
+	backend := &Backend{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := backend.ObserveFocus(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ObserveFocus() error = %v, want context.Canceled", err)
+	}
+	var nilCtx context.Context
+	if _, err := backend.ObserveFocus(nilCtx); err == nil {
+		t.Fatal("ObserveFocus accepted a nil context")
+	}
+}

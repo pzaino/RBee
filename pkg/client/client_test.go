@@ -1819,3 +1819,289 @@ func TestScrollCapabilitiesMetadata(t *testing.T) {
 		})
 	}
 }
+
+func validFocusJSON(state string) string {
+	if state == api.FocusStateKnown {
+		return `{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":2,"focus_state":"known","focus_token":"` + strings.Repeat("ab", 32) + `","focused_window_bounds":{"x":-10,"y":20,"width":300,"height":200}}`
+	}
+	return `{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":2,"focus_state":"` + state + `"}`
+}
+
+func TestFocusValidStatesAndBinding(t *testing.T) {
+	for _, state := range []string{api.FocusStateKnown, api.FocusStateNone, api.FocusStateUnknown} {
+		t.Run(state, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v2/focus" {
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, validFocusJSON(state))
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			obs, err := c.Focus(context.Background())
+			if err != nil {
+				t.Fatalf("Focus: %v", err)
+			}
+			if obs.FocusState != state || obs.GeometryGeneration != 2 {
+				t.Fatalf("obs = %#v", obs)
+			}
+			if state == api.FocusStateKnown {
+				if obs.FocusToken == nil || obs.FocusedWindowBounds == nil ||
+					obs.FocusedWindowBounds.X != -10 {
+					t.Fatalf("known obs = %#v", obs)
+				}
+			} else if obs.FocusToken != nil || obs.FocusedWindowBounds != nil {
+				t.Fatalf("optional fields present for %s: %#v", state, obs)
+			}
+		})
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, validFocusJSON(api.FocusStateKnown))
+	}))
+	defer server.Close()
+	base, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	bound, err := base.WithLeaseBinding(testLeaseDescriptor())
+	if err != nil {
+		t.Fatalf("WithLeaseBinding: %v", err)
+	}
+	if _, err := bound.Focus(context.Background()); err != nil {
+		t.Fatalf("bound Focus: %v", err)
+	}
+}
+
+func TestFocusRejectsMalformedResponses(t *testing.T) {
+	goodToken := strings.Repeat("ab", 32)
+	cases := []string{
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":0,"focus_state":"known","focus_token":"` + goodToken + `","focused_window_bounds":{"x":0,"y":0,"width":10,"height":10}}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":-1,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"none"}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":0,"height":600},"geometry_generation":1,"focus_state":"none"}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"known","focus_token":"` + goodToken + `"}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"known","focused_window_bounds":{"x":0,"y":0,"width":10,"height":10}}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"known","focus_token":"` + strings.ToUpper(goodToken) + `","focused_window_bounds":{"x":0,"y":0,"width":10,"height":10}}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"known","focus_token":"` + goodToken + `","focused_window_bounds":{"x":0,"y":0,"width":0,"height":10}}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"known","focus_token":null,"focused_window_bounds":{"x":0,"y":0,"width":10,"height":10}}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"known","focus_token":"` + goodToken + `","focused_window_bounds":null}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"none","focus_token":"` + goodToken + `"}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"unknown","focused_window_bounds":{"x":0,"y":0,"width":10,"height":10}}`,
+		`{"desktop_id":"desktop-1","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"bogus"}`,
+		`{"desktop_id":"","instance_id":"instance-1","display_bounds":{"x":0,"y":0,"width":800,"height":600},"geometry_generation":1,"focus_state":"none"}`,
+	}
+	for i, body := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		}))
+		c, err := New(Config{BaseURL: server.URL})
+		if err != nil {
+			server.Close()
+			t.Fatalf("case %d New: %v", i, err)
+		}
+		if _, err := c.Focus(context.Background()); !errors.Is(err, ErrProtocol) {
+			server.Close()
+			t.Fatalf("case %d error = %v, want ErrProtocol", i, err)
+		}
+		server.Close()
+	}
+
+	// Bound identity mismatch is rejected.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, strings.Replace(validFocusJSON(api.FocusStateKnown), "instance-1", "other-instance", 1))
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	bound, err := c.WithLeaseBinding(testLeaseDescriptor())
+	if err != nil {
+		t.Fatalf("WithLeaseBinding: %v", err)
+	}
+	if _, err := bound.Focus(context.Background()); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("bound mismatch error = %v, want ErrProtocol", err)
+	}
+}
+
+func TestFocusCapabilitiesCoherence(t *testing.T) {
+	tests := []struct {
+		name string
+		cap  string
+		err  bool
+	}{
+		{name: "old server", cap: `{"instance_id":"i","desktop_id":"d","api_versions":["v2"],"actions":["click"]}`},
+		{name: "observation without guard", cap: `{"instance_id":"i","desktop_id":"d","api_versions":["v2"],"actions":["click"],"focus_observation":true}`},
+		{name: "observation and guard", cap: `{"instance_id":"i","desktop_id":"d","api_versions":["v2"],"actions":["click"],"focus_observation":true,"focus_guard":true}`},
+		{name: "guard without observation", cap: `{"instance_id":"i","desktop_id":"d","api_versions":["v2"],"actions":["click"],"focus_guard":true}`, err: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.cap)
+			}))
+			defer server.Close()
+			c, _ := New(Config{BaseURL: server.URL})
+			_, err := c.Capabilities(context.Background())
+			if tt.err && !errors.Is(err, ErrProtocol) {
+				t.Fatalf("error = %v, want ErrProtocol", err)
+			}
+			if !tt.err && err != nil {
+				t.Fatalf("Capabilities: %v", err)
+			}
+		})
+	}
+}
+
+func TestBoundLeaseDescriptorMismatch(t *testing.T) {
+	baseDescriptor := testLeaseDescriptor()
+	tests := []struct {
+		name   string
+		mutate func(*api.LeaseDescriptor)
+		err    bool
+		call   func(*Client) error
+	}{
+		{name: "renew matching", call: func(c *Client) error {
+			_, err := c.RenewLease(context.Background(), baseDescriptor.LeaseID)
+			return err
+		}},
+		{name: "renew instance", mutate: func(l *api.LeaseDescriptor) { l.InstanceID = "other" }, err: true, call: func(c *Client) error {
+			_, err := c.RenewLease(context.Background(), baseDescriptor.LeaseID)
+			return err
+		}},
+		{name: "status desktop", mutate: func(l *api.LeaseDescriptor) { l.DesktopID = "other" }, err: true, call: func(c *Client) error {
+			_, err := c.LeaseStatus(context.Background(), baseDescriptor.LeaseID)
+			return err
+		}},
+		{name: "release generation", mutate: func(l *api.LeaseDescriptor) { l.Generation++ }, err: true, call: func(c *Client) error {
+			_, err := c.ReleaseLease(context.Background(), baseDescriptor.LeaseID)
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			descriptor := baseDescriptor
+			if tt.mutate != nil {
+				tt.mutate(&descriptor)
+			}
+			if tt.name == "release matching" || tt.name == "release generation" {
+				descriptor.State = "released"
+			}
+			raw, err := json.Marshal(descriptor)
+			if err != nil {
+				t.Fatalf("marshal descriptor: %v", err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v2/sessions/"+baseDescriptor.LeaseID &&
+					r.URL.Path != "/v2/sessions/"+baseDescriptor.LeaseID+"/lease" {
+					http.Error(w, "unexpected path", http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(raw)
+			}))
+			defer server.Close()
+			c, err := New(Config{BaseURL: server.URL})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			bound, err := c.WithLeaseBinding(baseDescriptor)
+			if err != nil {
+				t.Fatalf("WithLeaseBinding: %v", err)
+			}
+			err = tt.call(bound)
+			if tt.err {
+				if !errors.Is(err, ErrProtocol) {
+					t.Fatalf("error = %v, want ErrProtocol", err)
+				}
+			} else if err != nil {
+				t.Fatalf("call: %v", err)
+			}
+		})
+	}
+}
+
+func TestStaleFocusOutcomeHTTPAndBatchValidation(t *testing.T) {
+	body := `{"error":{"code":"stale_focus","message":"stale"},"outcome":{"status":"failed","effect":"not_started","completed":0,"total":1,"failed_index":0,"error_code":"stale_focus","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	c, err := New(Config{BaseURL: server.URL, LeaseID: "lease-1"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	command := api.Command{Action: api.ActionType, Value: "a"}
+	command.SetExpectedFocus(strings.Repeat("ab", 32))
+	_, err = c.ExecuteV2(context.Background(), command)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict ||
+		apiErr.Code != api.ErrorStaleFocus || apiErr.Outcome == nil ||
+		apiErr.Outcome.ErrorCode != api.ErrorStaleFocus {
+		t.Fatalf("stale focus error = %#v / %v", apiErr, err)
+	}
+
+	// Wrong HTTP status for stale_focus outcome is a protocol violation.
+	badStatus := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer badStatus.Close()
+	c2, _ := New(Config{BaseURL: badStatus.URL, LeaseID: "lease-1"})
+	if _, err := c2.ExecuteV2(context.Background(), command); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("bad status error = %v, want ErrProtocol", err)
+	}
+
+	// Consistent failed batch with stale_focus is accepted.
+	batchServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"failed","results":[{"index":0,"status":"failed","error":{"code":"stale_focus","message":"stale"}},{"index":1,"status":"skipped"}],"outcome":{"status":"failed","effect":"not_started","completed":0,"total":2,"failed_index":0,"error_code":"stale_focus","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}}`)
+	}))
+	defer batchServer.Close()
+	c3, _ := New(Config{BaseURL: batchServer.URL, LeaseID: "lease-1"})
+	if _, err := c3.ExecuteBatchV2(context.Background(), []api.Command{{Action: api.ActionClick}, {Action: api.ActionClick}}); err != nil {
+		t.Fatalf("consistent failed batch: %v", err)
+	}
+}
+
+func TestFocusValidationDoesNotLeakToken(t *testing.T) {
+	badToken := "BADTOKENSHOULDNOTLEAK"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"desktop_id":"d","instance_id":"i","display_bounds":{"x":0,"y":0,"width":10,"height":10},"geometry_generation":1,"focus_state":"known","focus_token":"`+badToken+`","focused_window_bounds":{"x":0,"y":0,"width":5,"height":5}}`)
+	}))
+	defer server.Close()
+	c, _ := New(Config{BaseURL: server.URL})
+	_, err := c.Focus(context.Background())
+	if !errors.Is(err, ErrProtocol) || strings.Contains(err.Error(), badToken) {
+		t.Fatalf("error = %v, want ErrProtocol without token", err)
+	}
+}
+
+func TestOutcomeLookupAcceptsStaleFocusCode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"request_id":"request-stale","status":"failed","effect":"not_started","completed":0,"total":1,"failed_index":0,"error_code":"stale_focus","instance_id":"i-1","lease_id":"lease-1","lease_generation":1}`)
+	}))
+	defer server.Close()
+	c, _ := New(Config{BaseURL: server.URL})
+	outcome, err := c.Outcome(context.Background(), "request-stale")
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
+	}
+	if outcome.ErrorCode != api.ErrorStaleFocus || outcome.Status != string(api.OutcomeStatusFailed) {
+		t.Fatalf("outcome = %#v", outcome)
+	}
+}

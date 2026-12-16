@@ -45,6 +45,7 @@ const (
 	v2BatchPath      = "/v2/commands/batch"
 	sessionsPath     = "/v2/sessions"
 	geometryPath     = "/v2/geometry"
+	focusPath        = "/v2/focus"
 	capabilitiesPath = "/v2/capabilities"
 	requestsPath     = "/v2/requests/"
 	maxResponseBytes = 1 << 20
@@ -316,7 +317,7 @@ func (c *Client) RenewLease(ctx context.Context, leaseID string) (api.LeaseDescr
 	if err := c.request(ctx, http.MethodPut, path, struct{}{}, &lease, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
-	if err := validateLeaseDescriptor(lease, leaseID, "leased"); err != nil {
+	if err := c.validateBoundLeaseDescriptor(lease, leaseID, "leased"); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
 	return lease, nil
@@ -336,7 +337,7 @@ func (c *Client) ReleaseLease(ctx context.Context, leaseID string) (api.LeaseDes
 	if err := c.request(ctx, http.MethodDelete, path, struct{}{}, &lease, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
-	if err := validateLeaseDescriptor(lease, leaseID, "released"); err != nil {
+	if err := c.validateBoundLeaseDescriptor(lease, leaseID, "released"); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
 	return lease, nil
@@ -356,7 +357,7 @@ func (c *Client) LeaseStatus(ctx context.Context, leaseID string) (api.LeaseDesc
 	if err := c.request(ctx, http.MethodGet, path, nil, &lease, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
-	if err := validateLeaseDescriptor(lease, leaseID, ""); err != nil {
+	if err := c.validateBoundLeaseDescriptor(lease, leaseID, ""); err != nil {
 		return api.LeaseDescriptor{}, err
 	}
 	return lease, nil
@@ -372,6 +373,18 @@ func (c *Client) Geometry(ctx context.Context) (api.DesktopGeometry, error) {
 		return api.DesktopGeometry{}, err
 	}
 	return geometry, nil
+}
+
+// Focus reads one live native focus observation. It does not require a lease.
+func (c *Client) Focus(ctx context.Context) (api.FocusObservation, error) {
+	var observation api.FocusObservation
+	if err := c.request(ctx, http.MethodGet, focusPath, nil, &observation, ""); err != nil {
+		return api.FocusObservation{}, err
+	}
+	if err := c.validateFocusObservation(observation); err != nil {
+		return api.FocusObservation{}, err
+	}
+	return observation, nil
 }
 
 // Capabilities reads the server's advertised API versions and features.
@@ -607,6 +620,91 @@ func validateLeaseDescriptor(lease api.LeaseDescriptor, expectedID string, expec
 	return nil
 }
 
+// validateBoundLeaseDescriptor validates the standard descriptor and, when the
+// client is bound with a full identity and the returned lease is the currently
+// bound lease ID, verifies the instance, desktop and generation. Explicitly
+// different lease IDs and unbound clients keep the documented behavior.
+func (c *Client) validateBoundLeaseDescriptor(lease api.LeaseDescriptor, expectedID string, expectedState api.OutcomeStatus) error {
+	if err := validateLeaseDescriptor(lease, expectedID, expectedState); err != nil {
+		return err
+	}
+	if c.leaseInstanceID != "" && lease.LeaseID == c.leaseID {
+		if lease.InstanceID != c.leaseInstanceID {
+			return fmt.Errorf("%w: lease instance id %q, want %q", ErrProtocol, lease.InstanceID, c.leaseInstanceID)
+		}
+		if c.leaseDesktopID != "" && lease.DesktopID != c.leaseDesktopID {
+			return fmt.Errorf("%w: lease desktop id %q, want %q", ErrProtocol, lease.DesktopID, c.leaseDesktopID)
+		}
+		if lease.Generation != c.leaseGeneration {
+			return fmt.Errorf("%w: lease generation %d, want %d", ErrProtocol, lease.Generation, c.leaseGeneration)
+		}
+	}
+	return nil
+}
+
+func (c *Client) validateFocusObservation(observation api.FocusObservation) error {
+	if observation.DesktopID == "" || observation.InstanceID == "" || observation.GeometryGeneration == 0 {
+		return fmt.Errorf("%w: focus observation has no instance identity", ErrProtocol)
+	}
+	if err := validateRootBounds(observation.DisplayBounds); err != nil {
+		return err
+	}
+	switch observation.FocusState {
+	case api.FocusStateKnown:
+		if observation.FocusToken == nil || observation.FocusedWindowBounds == nil {
+			return fmt.Errorf("%w: known focus observation is missing token or bounds", ErrProtocol)
+		}
+		if err := api.ValidateFocusToken(*observation.FocusToken); err != nil {
+			return fmt.Errorf("%w: invalid focus token", ErrProtocol)
+		}
+		if !validFocusedWindowBounds(*observation.FocusedWindowBounds) {
+			return fmt.Errorf("%w: invalid focused window bounds", ErrProtocol)
+		}
+	case api.FocusStateNone, api.FocusStateUnknown:
+		if observation.FocusToken != nil || observation.FocusedWindowBounds != nil {
+			return fmt.Errorf("%w: %s focus observation must omit token and bounds", ErrProtocol, observation.FocusState)
+		}
+	default:
+		return fmt.Errorf("%w: invalid focus state %q", ErrProtocol, observation.FocusState)
+	}
+	if c.leaseInstanceID != "" && observation.InstanceID != c.leaseInstanceID {
+		return fmt.Errorf("%w: focus instance id %q, want %q", ErrProtocol, observation.InstanceID, c.leaseInstanceID)
+	}
+	if c.leaseDesktopID != "" && observation.DesktopID != c.leaseDesktopID {
+		return fmt.Errorf("%w: focus desktop id %q, want %q", ErrProtocol, observation.DesktopID, c.leaseDesktopID)
+	}
+	return nil
+}
+
+func validateRootBounds(bounds api.Rect) error {
+	if bounds.Width <= 0 || bounds.Height <= 0 {
+		return fmt.Errorf("%w: invalid display bounds %dx%d", ErrProtocol, bounds.Width, bounds.Height)
+	}
+	if bounds.X < 0 || bounds.Y < 0 {
+		return fmt.Errorf("%w: invalid display origin %d,%d", ErrProtocol, bounds.X, bounds.Y)
+	}
+	maxInt := int(^uint(0) >> 1)
+	if bounds.X > maxInt-bounds.Width || bounds.Y > maxInt-bounds.Height {
+		return fmt.Errorf("%w: display bounds overflow", ErrProtocol)
+	}
+	return nil
+}
+
+func validFocusedWindowBounds(bounds api.Rect) bool {
+	if bounds.Width <= 0 || bounds.Height <= 0 {
+		return false
+	}
+	maxInt := int(^uint(0) >> 1)
+	minInt := -maxInt - 1
+	if bounds.X > maxInt-bounds.Width || bounds.Y > maxInt-bounds.Height {
+		return false
+	}
+	if bounds.X < minInt || bounds.Y < minInt {
+		return false
+	}
+	return true
+}
+
 func validateRequestOutcome(outcome api.RequestOutcome, requestID string, status int) error {
 	if outcome.RequestID != requestID {
 		return fmt.Errorf("%w: outcome request id %q", ErrProtocol, outcome.RequestID)
@@ -783,6 +881,9 @@ func (c *Client) validateCapabilities(capabilities api.Capabilities) error {
 			return fmt.Errorf("%w: inconsistent scroll capabilities", ErrProtocol)
 		}
 	}
+	if capabilities.FocusGuard && !capabilities.FocusObservation {
+		return fmt.Errorf("%w: focus guard capability requires focus observation", ErrProtocol)
+	}
 	if c.leaseInstanceID != "" && capabilities.InstanceID != c.leaseInstanceID {
 		return fmt.Errorf("%w: capabilities instance id %q, want %q", ErrProtocol, capabilities.InstanceID, c.leaseInstanceID)
 	}
@@ -864,7 +965,7 @@ func validateOutcomeHTTPStatus(status int, outcome api.ExecutionOutcome) error {
 		expected = http.StatusServiceUnavailable
 	case api.OutcomeStatusFailed:
 		switch outcome.ErrorCode {
-		case api.ErrorStaleGeometry, api.ErrorLeaseExpired:
+		case api.ErrorStaleGeometry, api.ErrorStaleFocus, api.ErrorLeaseExpired:
 			expected = http.StatusConflict
 		case api.ErrorInvalidRequest:
 			expected = http.StatusBadRequest

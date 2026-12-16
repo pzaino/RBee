@@ -520,3 +520,121 @@ and explicit cancellation with a nil child error. After the fix:
   is added.
 - Native arm64, real VDI/browser/DPI and CROWler conversion remain deferred to
   later packages. Known Go 1.26.11 advisory risk remains OPEN/DEFERRED.
+
+## D03 native focus observation and guards
+
+This section records the bounded native focus observation and pre-dispatch focus
+guard increment on top of the published D02-R baseline. It does not alter the
+earlier C01–C04, D00, D02 or D02-R evidence.
+
+| Item | Value |
+|---|---|
+| Reviewed baseline | `6c34336db43b96df987855bd6893b254504aafcb` (`develop`) |
+| Toolchain | Go 1.26.11, `GOTOOLCHAIN=local`; pins and modules unchanged |
+| Isolated workspace | `/media/data/opencode/rbee/d03-focus-6c34336-20261216` |
+| Test count | 457 top-level tests, 325 subtests, 0 skipped |
+| Total coverage | 77.9% (tagged native fixture coverage is separate; native package default coverage 9.9%) |
+
+### Contract and native behavior
+
+- `GET /v2/focus` is read-only, requires `desktop.read` and the configured
+  desktop grant, rejects query strings and bodies, does not require a lease, and
+  consumes one native work unit on the shared serial queue and command
+  concurrency slots.
+- The observer uses one short-lived authenticated XGB connection with checked
+  root `GetGeometry` (origin `0,0`, positive dimensions, same root),
+  `GetInputFocus`, `GetWindowAttributes` and `TranslateCoordinates`, plus one
+  bounded confirmation pass over focus, root geometry, window attributes,
+  window geometry and translated bounds.
+- `known` requires a viewable `InputOutput` window on the observed root and
+  reports its inner content rectangle in root pixels, including negative or
+  partly offscreen bounds. `none` is X11 focus `None`. `PointerRoot`, root,
+  unviewable/non-client windows and changing windows report `unknown`. Target
+  window races are healthy `unknown`; transport, setup or root failures return
+  `unavailable` and fault the executor.
+- Focus tokens are process-local HMAC values bound to instance, desktop, the
+  observed state/window/bounds tuple, geometry generation and revision.
+  Unchanged observations retain the token; any observed state, window, bounds or
+  generation change invalidates old tokens, including A→B→A. The executor keeps
+  only the single current observation tuple, clears it on fault and keeps no
+  token registry or historical window IDs. Tokens and raw window IDs are never
+  returned to HTTP clients or logged.
+- Optional `expected_focus` guards are v2-only on `type`, `keyTap`, `click` and
+  `right_click`, with a 64-character lowercase hexadecimal token shape. They are
+  rejected on `moveMouse`, `scroll`, v1, unsupported backends and malformed
+  tokens. Guard checks run on the serial worker before each relevant native
+  call; targeted `click`/`right_click` checks before the move and again before
+  the click. Context/lease loss after a blocking read wins first, then stale
+  geometry, then stale focus; display loss faults through unavailable, and
+  cancellation/timeout retain their typed paths.
+- Stale focus returns stable `stale_focus` (409 for a single command; failed
+  batch item with skipped suffix and overall typed outcome). Effect is
+  `not_started` before input or `partial` after a dispatched prefix, including
+  `completed == 0` for a prevented click after a successful targeted move.
+- Guard work cost is the existing logical cost plus one unit for a single-step
+  command and plus two units for a targeted `click`/`right_click`. Replays and
+  coalesced duplicates are not charged again; request fingerprints preserve
+  historical unguarded encodings while separating guarded tokens.
+- `GET /v2/capabilities` advertises `focus_observation` and `focus_guard` (guard
+  never without observation). SDK capabilities reject incoherent flags; focus
+  responses validate identity, bounds, state and optional token shape without
+  echoing bad tokens; descriptor-bound clients validate desktop/instance for
+  focus, geometry, capabilities and bound lease lifecycle responses.
+
+### Validation executed
+
+All commands used Go 1.26.11 with `GOTOOLCHAIN=local` in the isolated workspace.
+
+| Command | Result |
+|---|---|
+| `go version` and `go env GOVERSION GOOS GOARCH CGO_ENABLED` | `go1.26.11 linux amd64 1` |
+| `gofmt -l cmd internal pkg integration` | clean |
+| `go mod tidy` and `go mod verify` | no module changes; all modules verified |
+| `go test -count=1 -v ./...` | pass; 457 top-level tests, 325 subtests |
+| `go test -race -count=1 ./...` | pass |
+| `CGO_ENABLED=0 go test -count=1 ./...` | pass |
+| `go vet ./...` and `CGO_ENABLED=0 go vet ./...` | pass |
+| `go build ./...` and `./autobuild.sh all` | pass; `./bin/rbee` |
+| `go test -count=1 -coverprofile=... ./...` | pass; 77.9% total statements |
+| `go test -race -count=20 -timeout=15m ./internal/executor ./internal/server ./integration ./pkg/client ./internal/ratelimit` | pass |
+| `staticcheck ./...` | clean |
+| `shellcheck -x` over tracked scripts | clean |
+| `govulncheck ./...` | exit 3; only the three known deferred standard-library findings (`GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`); no new reachable finding |
+| Exact native invocation under owned authenticated Xvfb | pass; `TestNativeX11Fixture` and `TestNativeX11FocusFixture` |
+| Native repetitions on final code | pass; 20/20 fresh owned authenticated Xvfb servers and 20/20 same-server `-noreset` repetitions for both fixtures |
+| Live v2 SDK smoke on owned Xvfb | pass; capabilities, lease binding, geometry, pointer move, known focus token, guarded type and replay, focus change to second owned window, stale guarded type/click with no extra key/button events, fresh guarded type/click events, release, post-release rejection and focus read, SIGTERM exit 0 |
+| Controlled display loss before a guarded command | post-loss guarded command 503 `unavailable`/`not_started`, health 200, ready 503, new lease 503, no false success; SIGTERM exit 1 because cleanup was unconfirmed, requiring supervisor reset |
+
+Native latency/descriptor observation on the exact final fixture run (10
+samples): info median 150.657µs, p95 175.995µs; focus median 383.66µs, p95
+1.083793ms; `/proc/self/fd` count 15 before and 15 after. Fresh and same-server
+repetition runs also logged bounded per-observation latency and no file
+descriptor growth beyond the test's tolerance.
+
+### Patch and applied-tree validation
+
+The increment was generated from the isolated workspace against
+`6c34336db43b96df987855bd6893b254504aafcb` with
+`git diff --binary --full-index --no-ext-diff`, including new focus source and
+test files. It was validated with `git apply --check` and applied to a fresh
+clone of that baseline; the applied tree passed the full, race, CGO-free and vet
+checks and matched the workspace source set. No commit, tag, push or publication
+was performed; the original checkout remained unmodified at the baseline.
+
+### Limitations and deferred gates
+
+- GitHub CI and CodeQL for this unpublished candidate are pending; publication
+  must confirm both `build` and `native-x11` jobs on the exact successor commit.
+- `xvfb-run` is unavailable in the local validation environment, so an equivalent
+  manually owned authenticated Xvfb with `-noreset -nolisten tcp` was used. CI
+  retains the `xvfb-run` job and its filter now covers both native fixtures.
+- Native arm64 CGO input, a real VDI/browser/DPI fixture and CROWler changes were
+  not executed and remain deferred. Known Go 1.26.11 advisory risk stays
+  OPEN/DEFERRED.
+- An external focus or window change between the final serial-worker
+  observation and the OS input call cannot be eliminated; the bounded
+  confirmation pass reduces observation races but X11 provides no transaction
+  with input dispatch. Focus observation remains limited to one root and input
+  focus and never exposes titles, URLs, selection or window enumeration.
+- A mid-CGO display kill remains able to terminate the process and requires
+  supervisor reset; no production reconnect or keepalive is added.

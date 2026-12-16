@@ -200,6 +200,13 @@ Command and batch requests must carry a valid `X-RBee-Lease-ID` owned by the
 authenticated principal. Lease acquisition requires `lease.manage`; commands
 still require their input scope. See `docs/api.md`.
 
+`GET /v2/focus` is read-only, requires `desktop.read` and the configured desktop
+grant, does not require a lease and consumes one native work unit. Optional v2
+`expected_focus` guards on `type`, `keyTap`, `click` and `right_click` use
+process-local tokens from a `known` observation; tokens have no configuration
+and are not persisted across restart. Guarded work costs one additional unit for
+a single-step command and two for a targeted `click` or `right_click`.
+
 An optional `X-RBee-Request-ID` provides at-most-once execution while the
 originating lease and its retained records are protected. The registry is keyed
 by principal and request identifier and additionally records the originating
@@ -239,7 +246,7 @@ command or restart, not continuously.
 ## Rate limiting
 
 The v2 and opt-in v1 command routes, batch routes, sessions, capabilities,
-geometry and outcome lookup are admitted in three stages:
+geometry, focus and outcome lookup are admitted in three stages:
 
 1. `rate_limit.pre_auth_per_second` and `rate_limit.pre_auth_burst` bound each
    connection source before authentication. The source is the TCP peer address;
@@ -252,11 +259,13 @@ geometry and outcome lookup are admitted in three stages:
 
 Command and batch admission charges authenticated work inside the executor,
 after syntax, authorization, lease-header and request-ID checks and after
-deduplication, lease, queue and capacity validation. A single command costs one
-unit and a batch its command count. Replays, coalesced duplicates and work
+deduplication, lease, queue and capacity validation. A single non-scroll command
+costs one unit, a scroll costs one unit per wheel detent and a guarded command
+adds one guard unit, or two for a targeted `click`/`right_click`. A batch costs
+the sum of its logical and guard units. Replays, coalesced duplicates and work
 rejected by the executor never consume the budget. Malformed, unauthorized,
 invalid-lease, queue-full and capacity-denied work does not consume the
-native-work budget. Geometry reads consume one work unit.
+native-work budget. Geometry and focus reads consume one work unit.
 
 Lease acquisition, renewal, release, status, capabilities and outcome
 reconciliation use a separate fixed control budget (5/s per principal, burst 5;
@@ -264,9 +273,10 @@ reconciliation use a separate fixed control budget (5/s per principal, burst 5;
 keeps recovery and reconciliation available while native work is saturated; it
 is not an unlimited bypass.
 
-`rate_limit.burst` must be at least the largest batch an operator intends to
-admit; the default `32` covers the default `execution.max_batch_commands` of
-32. A batch larger than the available burst receives 429 as a whole. Keyed
+`rate_limit.burst` must be at least the largest batch cost an operator intends
+to admit, including scroll-detent and focus-guard units; the default `32` covers
+32 unguarded non-scroll commands. A batch whose total cost exceeds the available
+burst receives 429 as a whole. Keyed
 limiter state is held in memory and bounded to 4096 keys per stage; entries idle
 for ten minutes are reclaimed. If the table is full with active keys and none
 have expired, new keys are rejected fail-closed instead of evicting an active

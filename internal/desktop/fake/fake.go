@@ -33,6 +33,7 @@ const (
 	OpScroll   OperationName = "scroll"
 	OpType     OperationName = "type"
 	OpKeyTap   OperationName = "key_tap"
+	OpFocus    OperationName = "focus"
 	OpCleanup  OperationName = "cleanup"
 )
 
@@ -48,18 +49,22 @@ type Operation struct {
 }
 
 var _ desktop.Backend = (*Backend)(nil)
+var _ desktop.FocusObserver = (*Backend)(nil)
 
 // Backend records calls and supports deterministic blocking and failure
 // injection. It is safe for concurrent use.
 type Backend struct {
-	mu         sync.Mutex
-	operations []Operation
-	info       desktop.Info
-	position   desktop.Point
-	failures   map[OperationName]error
-	blocks     map[OperationName]*Block
-	active     int
-	maxActive  int
+	mu            sync.Mutex
+	operations    []Operation
+	info          desktop.Info
+	position      desktop.Point
+	focusState    desktop.FocusState
+	focusWindowID uint32
+	focusBounds   desktop.Rect
+	failures      map[OperationName]error
+	blocks        map[OperationName]*Block
+	active        int
+	maxActive     int
 }
 
 // New returns an empty fake backend.
@@ -82,6 +87,19 @@ func (b *Backend) SetPosition(position desktop.Point) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.position = position
+}
+
+// SetFocus sets the state returned by ObserveFocus. An empty state is treated
+// as FocusStateNone.
+func (b *Backend) SetFocus(state desktop.FocusState, windowID uint32, bounds desktop.Rect) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if state == "" {
+		state = desktop.FocusStateNone
+	}
+	b.focusState = state
+	b.focusWindowID = windowID
+	b.focusBounds = bounds
 }
 
 // FailNext makes the next call to op return err. A nil error clears a pending
@@ -259,6 +277,26 @@ func (b *Backend) Type(ctx context.Context, text string) error {
 // KeyTap records a KeyTap call.
 func (b *Backend) KeyTap(ctx context.Context, key string) error {
 	return b.begin(ctx, Operation{Name: OpKeyTap, Key: key})
+}
+
+// ObserveFocus records an ObserveFocus call and returns the configured focus
+// observation with the current fake geometry.
+func (b *Backend) ObserveFocus(ctx context.Context) (desktop.FocusObservation, error) {
+	if err := b.begin(ctx, Operation{Name: OpFocus}); err != nil {
+		return desktop.FocusObservation{}, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	state := b.focusState
+	if state == "" {
+		state = desktop.FocusStateNone
+	}
+	return desktop.FocusObservation{
+		State:    state,
+		Info:     b.info,
+		WindowID: b.focusWindowID,
+		Bounds:   b.focusBounds,
+	}, nil
 }
 
 // Cleanup records a Cleanup call.
