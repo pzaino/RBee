@@ -23,6 +23,7 @@ package metrics
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,7 +35,9 @@ import (
 const MaxPayloadBytes = 256 << 10
 
 const (
-	jobKindCount = 7
+	// JobKindCount is the number of fixed executor job categories.
+	JobKindCount = 7
+	jobKindCount = JobKindCount
 
 	jobStatusCount = 5
 	effectCount    = 4
@@ -46,6 +49,34 @@ const (
 	maintSkipCount      = 7
 	faultReasonCount    = 10
 	maxLabelValueLength = 32
+
+	// HTTPRouteCount and HTTPStatusCount bound the HTTP result schema.
+	HTTPRouteCount  = 13
+	HTTPStatusCount = 17
+	// DenialKindCount bounds the fixed admission-denial pair schema.
+	DenialKindCount = 30
+	// SlotScopeCount bounds the three handler-slot scopes.
+	SlotScopeCount = 3
+	// LeaseOwnershipCount bounds the one-hot ownership schema.
+	LeaseOwnershipCount = 4
+	// LeaseOperationCount bounds the fixed lease operation schema.
+	LeaseOperationCount = 7
+	// CleanupKindCount and CleanupOutcomeCount bound cleanup result series.
+	CleanupKindCount    = 2
+	CleanupOutcomeCount = 4
+	// ProbeSourceCount distinguishes startup and periodic observations.
+	ProbeSourceCount = 2
+	// probeResultCount reuses the fixed success/failure/timeout/cancelled set.
+	probeResultCount = maintResultCount
+
+	existingHistogramBucketCount = 12
+	histogramBucketCount         = 13
+
+	// MaxCounterValue is the saturation ceiling for all counters and histogram
+	// counts/buckets. Counters never wrap.
+	MaxCounterValue uint64 = ^uint64(0)
+	// MaxHistogramSum is the finite ceiling for histogram sum values.
+	MaxHistogramSum = 1e300
 )
 
 // JobKind identifies one category of executor job.
@@ -225,18 +256,266 @@ func FaultReasonName(reason FaultReason) string {
 	return faultReasonNames[reason]
 }
 
+// HTTPRoute identifies one finite management HTTP route category.
+type HTTPRoute int
+
 const (
-	histogramBucketCount = 12
+	RouteHealth HTTPRoute = iota
+	RouteReady
+	RouteMetrics
+	RouteV1Commands
+	RouteV1Batch
+	RouteV2Commands
+	RouteV2Batch
+	RouteV2Geometry
+	RouteV2Focus
+	RouteV2Sessions
+	RouteV2Capabilities
+	RouteV2RequestOutcome
+	RouteUnknown
 )
+
+var httpRouteNames = [HTTPRouteCount]string{
+	"health",
+	"ready",
+	"metrics",
+	"v1_commands",
+	"v1_batch",
+	"v2_commands",
+	"v2_batch",
+	"v2_geometry",
+	"v2_focus",
+	"v2_sessions",
+	"v2_capabilities",
+	"v2_request_outcome",
+	"unknown",
+}
+
+// HTTPStatus identifies one finite HTTP result status class. It reports the
+// HTTP response result, not execution success or client delivery.
+type HTTPStatus int
+
+const (
+	HTTPStatus200 HTTPStatus = iota
+	HTTPStatus201
+	HTTPStatus202
+	HTTPStatus400
+	HTTPStatus401
+	HTTPStatus403
+	HTTPStatus404
+	HTTPStatus405
+	HTTPStatus409
+	HTTPStatus413
+	HTTPStatus415
+	HTTPStatus429
+	HTTPStatus431
+	HTTPStatus500
+	HTTPStatus503
+	HTTPStatus504
+	HTTPStatusOther
+)
+
+var httpStatusNames = [HTTPStatusCount]string{
+	"200", "201", "202", "400", "401", "403", "404", "405",
+	"409", "413", "415", "429", "431", "500", "503", "504", "other",
+}
+
+// HTTPStatusFromCode maps an HTTP response status to a fixed label value.
+func HTTPStatusFromCode(code int) HTTPStatus {
+	switch code {
+	case 200:
+		return HTTPStatus200
+	case 201:
+		return HTTPStatus201
+	case 202:
+		return HTTPStatus202
+	case 400:
+		return HTTPStatus400
+	case 401:
+		return HTTPStatus401
+	case 403:
+		return HTTPStatus403
+	case 404:
+		return HTTPStatus404
+	case 405:
+		return HTTPStatus405
+	case 409:
+		return HTTPStatus409
+	case 413:
+		return HTTPStatus413
+	case 415:
+		return HTTPStatus415
+	case 429:
+		return HTTPStatus429
+	case 431:
+		return HTTPStatus431
+	case 500:
+		return HTTPStatus500
+	case 503:
+		return HTTPStatus503
+	case 504:
+		return HTTPStatus504
+	default:
+		return HTTPStatusOther
+	}
+}
+
+// DenialKind identifies one decisive admission rejection stage/reason pair.
+type DenialKind int
+
+const (
+	DenialPreAuthRate DenialKind = iota
+	DenialAuthDuplicateAuthorization
+	DenialAuthUnauthenticated
+	DenialAuthzForbidden
+	DenialRequestMethod
+	DenialRequestMediaType
+	DenialRequestBodyTooLarge
+	DenialRequestInvalidRequest
+	DenialRequestInvalidAction
+	DenialRequestGeometryGenerationRequired
+	DenialRequestInvalidRequestID
+	DenialRequestNotFound
+	DenialRequestUnsupported
+	DenialRequestCancelledBeforeAdmission
+	DenialRequestRequestIDConflict
+	DenialLeaseConflict
+	DenialLeaseExpired
+	DenialLeaseRequired
+	DenialLeaseNotFound
+	DenialConcurrencyNative
+	DenialConcurrencyControl
+	DenialConcurrencyMetrics
+	DenialRateNativePrincipal
+	DenialRateNativeGlobal
+	DenialRateControl
+	DenialRateMetrics
+	DenialQueueFull
+	DenialOutcomeRegistryCapacity
+	DenialStateShutdownOrFault
+	DenialOther
+)
+
+var denialStageNames = [DenialKindCount]string{
+	"pre_auth",
+	"auth", "auth", "authz",
+	"request", "request", "request", "request", "request", "request", "request", "request", "request", "request", "request",
+	"lease", "lease", "lease", "lease",
+	"concurrency", "concurrency", "concurrency",
+	"rate", "rate", "rate", "rate",
+	"queue", "outcome_registry", "state", "other",
+}
+
+var denialReasonNames = [DenialKindCount]string{
+	"rate",
+	"duplicate_authorization", "unauthenticated", "forbidden",
+	"method", "media_type", "body_too_large", "invalid_request", "invalid_action",
+	"geometry_generation_required", "invalid_request_id", "not_found", "unsupported",
+	"cancelled_before_admission", "request_id_conflict",
+	"conflict", "expired", "required", "not_found",
+	"native", "control", "metrics",
+	"native_principal", "native_global", "control", "metrics",
+	"full", "capacity", "shutdown_or_fault", "other",
+}
+
+// SlotScope identifies a bounded HTTP handler-slot pool.
+type SlotScope int
+
+const (
+	SlotNative SlotScope = iota
+	SlotControl
+	SlotMetrics
+)
+
+var slotScopeNames = [SlotScopeCount]string{"native", "control", "metrics"}
+
+// LeaseOwnershipState identifies the current active ownership state.
+type LeaseOwnershipState int
+
+const (
+	LeaseOwnershipNone LeaseOwnershipState = iota
+	LeaseOwnershipLeased
+	LeaseOwnershipReleasing
+	LeaseOwnershipFailed
+)
+
+var leaseOwnershipNames = [LeaseOwnershipCount]string{"none", "leased", "releasing", "failed"}
+
+// LeaseOperation identifies one authoritative lease lifecycle event.
+type LeaseOperation int
+
+const (
+	LeaseOpAcquireSuccess LeaseOperation = iota
+	LeaseOpRenewSuccess
+	LeaseOpExpire
+	LeaseOpReleaseInitiated
+	LeaseOpReleaseCompleted
+	LeaseOpReleaseFailed
+	LeaseOpReleaseUnconfirmed
+)
+
+var leaseOperationNames = [LeaseOperationCount]string{
+	"acquire_success",
+	"renew_success",
+	"expire",
+	"release_initiated",
+	"release_completed",
+	"release_failed",
+	"release_unconfirmed",
+}
+
+// CleanupKind distinguishes lease-bound cleanup from startup/shutdown cleanup.
+type CleanupKind int
+
+const (
+	CleanupKindStartupShutdown CleanupKind = iota
+	CleanupKindLease
+)
+
+var cleanupKindNames = [CleanupKindCount]string{"startup_shutdown", "lease"}
+
+// CleanupOutcome distinguishes physical cleanup result and unconfirmed/late
+// return states.
+type CleanupOutcome int
+
+const (
+	CleanupOutcomeConfirmedSuccess CleanupOutcome = iota
+	CleanupOutcomeConfirmedFailure
+	CleanupOutcomeUnconfirmed
+	CleanupOutcomeLateReturn
+)
+
+var cleanupOutcomeNames = [CleanupOutcomeCount]string{
+	"confirmed_success",
+	"confirmed_failure",
+	"unconfirmed",
+	"late_return",
+}
+
+// ProbeSource distinguishes the mandatory startup observation from periodic
+// idle observations.
+type ProbeSource int
+
+const (
+	ProbeSourceStartup ProbeSource = iota
+	ProbeSourcePeriodic
+)
+
+var probeSourceNames = [ProbeSourceCount]string{"startup", "periodic"}
 
 var histogramBounds = [histogramBucketCount]float64{
 	0.001, 0.005, 0.01, 0.025, 0.05, 0.1,
-	0.25, 0.5, 1, 2.5, 5, 10,
+	0.25, 0.5, 1, 2.5, 5, 10, 30,
 }
 
-var histogramBoundLabels = [histogramBucketCount]string{
+var existingHistogramBoundLabels = [existingHistogramBucketCount]string{
 	"0.001", "0.005", "0.01", "0.025", "0.05", "0.1",
 	"0.25", "0.5", "1", "2.5", "5", "10",
+}
+
+var extendedHistogramBoundLabels = [histogramBucketCount]string{
+	"0.001", "0.005", "0.01", "0.025", "0.05", "0.1",
+	"0.25", "0.5", "1", "2.5", "5", "10", "30",
 }
 
 type histogram struct {
@@ -245,16 +524,55 @@ type histogram struct {
 	buckets [histogramBucketCount]uint64
 }
 
-func (h *histogram) observe(duration time.Duration) {
-	seconds := duration.Seconds()
-	if seconds < 0 {
-		seconds = 0
+func saturatingIncrement(value uint64) uint64 {
+	if value == MaxCounterValue {
+		return MaxCounterValue
 	}
-	h.count++
-	h.sum += seconds
+	return value + 1
+}
+
+func saturatingAdd(value, delta uint64) uint64 {
+	if value >= MaxCounterValue-delta {
+		return MaxCounterValue
+	}
+	return value + delta
+}
+
+func saturatingDurationSeconds(duration time.Duration) float64 {
+	seconds := duration.Seconds()
+	if seconds < 0 || math.IsNaN(seconds) {
+		return 0
+	}
+	if math.IsInf(seconds, 0) || seconds > MaxHistogramSum {
+		return MaxHistogramSum
+	}
+	return seconds
+}
+
+func saturatingFloatAdd(current, delta float64) float64 {
+	if math.IsNaN(current) || current < 0 {
+		current = 0
+	}
+	if math.IsNaN(delta) || delta < 0 {
+		delta = 0
+	}
+	if math.IsInf(delta, 0) || delta > MaxHistogramSum || current > MaxHistogramSum-delta {
+		return MaxHistogramSum
+	}
+	sum := current + delta
+	if math.IsInf(sum, 0) || math.IsNaN(sum) || sum > MaxHistogramSum {
+		return MaxHistogramSum
+	}
+	return sum
+}
+
+func (h *histogram) observe(duration time.Duration) {
+	seconds := saturatingDurationSeconds(duration)
+	h.count = saturatingIncrement(h.count)
+	h.sum = saturatingFloatAdd(h.sum, seconds)
 	for i, bound := range histogramBounds {
 		if seconds <= bound {
-			h.buckets[i]++
+			h.buckets[i] = saturatingIncrement(h.buckets[i])
 		}
 	}
 }
@@ -264,18 +582,30 @@ func (h *histogram) observe(duration time.Duration) {
 type Collector struct {
 	mu sync.Mutex
 
-	jobsAdmitted       [jobKindCount]uint64
-	workUnits          [workKindCount]uint64
-	jobsTerminal       [jobKindCount][jobStatusCount]uint64
-	jobEffects         [effectCount]uint64
-	jobDurations       [jobKindCount]histogram
-	leaseTransitions   [leaseStateCount]uint64
-	cleanupRuns        [cleanupResultCount]uint64
-	maintenanceResults [maintResultCount]uint64
-	maintenanceSkips   [maintSkipCount]uint64
-	faults             [faultReasonCount]uint64
-	requestReplays     uint64
-	requestConflicts   uint64
+	jobsAdmitted          [jobKindCount]uint64
+	workUnits             [workKindCount]uint64
+	jobsTerminal          [jobKindCount][jobStatusCount]uint64
+	jobEffects            [effectCount]uint64
+	jobDurations          [jobKindCount]histogram
+	leaseTransitions      [leaseStateCount]uint64
+	cleanupRuns           [cleanupResultCount]uint64
+	maintenanceResults    [maintResultCount]uint64
+	maintenanceSkips      [maintSkipCount]uint64
+	faults                [faultReasonCount]uint64
+	requestReplays        uint64
+	requestReplayTerminal uint64
+	requestReplayCoalesce uint64
+	requestConflicts      uint64
+
+	completedLogical     [2]uint64
+	terminalCorrelations [jobKindCount][jobStatusCount][effectCount]uint64
+	jobQueueWait         [jobKindCount]histogram
+	jobAdmissionTerminal [jobKindCount]histogram
+	jobWorkerDuration    [jobKindCount]histogram
+	leaseOperations      [LeaseOperationCount]uint64
+	cleanupOutcomes      [CleanupKindCount][CleanupOutcomeCount]uint64
+	probeOutcomes        [ProbeSourceCount][probeResultCount]uint64
+	probeDurations       [ProbeSourceCount]histogram
 }
 
 // NewCollector returns an empty collector with fixed-size state.
@@ -289,7 +619,7 @@ func (c *Collector) JobAdmitted(kind JobKind) {
 		return
 	}
 	c.mu.Lock()
-	c.jobsAdmitted[kind]++
+	c.jobsAdmitted[kind] = saturatingIncrement(c.jobsAdmitted[kind])
 	c.mu.Unlock()
 }
 
@@ -300,7 +630,7 @@ func (c *Collector) WorkUnitsAdmitted(kind WorkKind, units int) {
 		return
 	}
 	c.mu.Lock()
-	c.workUnits[kind] += uint64(units)
+	c.workUnits[kind] = saturatingAdd(c.workUnits[kind], uint64(units))
 	c.mu.Unlock()
 }
 
@@ -315,30 +645,92 @@ func (c *Collector) JobTerminal(kind JobKind, status JobStatus, effect JobEffect
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.jobsTerminal[kind][status]++
-	c.jobEffects[effect]++
+	c.jobsTerminal[kind][status] = saturatingIncrement(c.jobsTerminal[kind][status])
+	c.jobEffects[effect] = saturatingIncrement(c.jobEffects[effect])
 	if kind == JobCleanup {
 		if status == JobStatusCompleted {
-			c.cleanupRuns[cleanupResultCompleted]++
+			c.cleanupRuns[cleanupResultCompleted] = saturatingIncrement(c.cleanupRuns[cleanupResultCompleted])
 		} else {
-			c.cleanupRuns[cleanupResultFailed]++
+			c.cleanupRuns[cleanupResultFailed] = saturatingIncrement(c.cleanupRuns[cleanupResultFailed])
 		}
 	}
 	if kind == JobMaintenanceProbe && started {
 		switch status {
 		case JobStatusCompleted:
-			c.maintenanceResults[MaintenanceResultSuccess]++
+			c.maintenanceResults[MaintenanceResultSuccess] = saturatingIncrement(c.maintenanceResults[MaintenanceResultSuccess])
 		case JobStatusTimeout:
-			c.maintenanceResults[MaintenanceResultTimeout]++
+			c.maintenanceResults[MaintenanceResultTimeout] = saturatingIncrement(c.maintenanceResults[MaintenanceResultTimeout])
 		case JobStatusCancelled:
-			c.maintenanceResults[MaintenanceResultCancelled]++
+			c.maintenanceResults[MaintenanceResultCancelled] = saturatingIncrement(c.maintenanceResults[MaintenanceResultCancelled])
 		default:
-			c.maintenanceResults[MaintenanceResultFailure]++
+			c.maintenanceResults[MaintenanceResultFailure] = saturatingIncrement(c.maintenanceResults[MaintenanceResultFailure])
 		}
 	}
 	if started {
 		c.jobDurations[kind].observe(duration)
 	}
+}
+
+// JobTerminalCorrelation records one terminal job by exact job kind, status
+// and effect. For command jobs the caller supplies the actual request kind
+// (including one-command batches), unlike the historical legacy aggregates.
+func (c *Collector) JobTerminalCorrelation(kind JobKind, status JobStatus, effect JobEffect) {
+	if c == nil || int(kind) < 0 || int(kind) >= jobKindCount ||
+		int(status) < 0 || int(status) >= jobStatusCount ||
+		int(effect) < 0 || int(effect) >= effectCount {
+		return
+	}
+	c.mu.Lock()
+	c.terminalCorrelations[kind][status][effect] = saturatingIncrement(c.terminalCorrelations[kind][status][effect])
+	c.mu.Unlock()
+}
+
+// JobCompletedLogical records the outcome.Completed logical prefix once for an
+// input job at its first immutable commit. Only command_single and
+// command_batch kinds are accepted; scroll detents are not counted.
+func (c *Collector) JobCompletedLogical(kind JobKind, completed int) {
+	if c == nil || completed <= 0 || (kind != JobCommandSingle && kind != JobCommandBatch) {
+		return
+	}
+	index := 0
+	if kind == JobCommandBatch {
+		index = 1
+	}
+	c.mu.Lock()
+	c.completedLogical[index] = saturatingAdd(c.completedLogical[index], uint64(completed))
+	c.mu.Unlock()
+}
+
+// JobQueueWait observes admission-to-start wait for a started job.
+func (c *Collector) JobQueueWait(kind JobKind, duration time.Duration) {
+	if c == nil || int(kind) < 0 || int(kind) >= jobKindCount {
+		return
+	}
+	c.mu.Lock()
+	c.jobQueueWait[kind].observe(duration)
+	c.mu.Unlock()
+}
+
+// JobAdmissionToTerminal observes admission-to-authoritative-terminal latency
+// for any admitted job, including queued cancellation.
+func (c *Collector) JobAdmissionToTerminal(kind JobKind, duration time.Duration) {
+	if c == nil || int(kind) < 0 || int(kind) >= jobKindCount {
+		return
+	}
+	c.mu.Lock()
+	c.jobAdmissionTerminal[kind].observe(duration)
+	c.mu.Unlock()
+}
+
+// JobWorkerDuration observes actual start-to-native-worker-return duration
+// once for a started job, even when a fence committed earlier.
+func (c *Collector) JobWorkerDuration(kind JobKind, duration time.Duration) {
+	if c == nil || int(kind) < 0 || int(kind) >= jobKindCount {
+		return
+	}
+	c.mu.Lock()
+	c.jobWorkerDuration[kind].observe(duration)
+	c.mu.Unlock()
 }
 
 // LeaseTransition records one authoritative lease state transition.
@@ -347,7 +739,50 @@ func (c *Collector) LeaseTransition(state LeaseState) {
 		return
 	}
 	c.mu.Lock()
-	c.leaseTransitions[state]++
+	c.leaseTransitions[state] = saturatingIncrement(c.leaseTransitions[state])
+	c.mu.Unlock()
+}
+
+// LeaseOperation records one authoritative lease lifecycle event.
+func (c *Collector) LeaseOperation(operation LeaseOperation) {
+	if c == nil || int(operation) < 0 || int(operation) >= LeaseOperationCount {
+		return
+	}
+	c.mu.Lock()
+	c.leaseOperations[operation] = saturatingIncrement(c.leaseOperations[operation])
+	c.mu.Unlock()
+}
+
+// CleanupOutcome records one cleanup outcome at its authoritative transition.
+func (c *Collector) CleanupOutcome(kind CleanupKind, outcome CleanupOutcome) {
+	if c == nil || int(kind) < 0 || int(kind) >= CleanupKindCount ||
+		int(outcome) < 0 || int(outcome) >= CleanupOutcomeCount {
+		return
+	}
+	c.mu.Lock()
+	c.cleanupOutcomes[kind][outcome] = saturatingIncrement(c.cleanupOutcomes[kind][outcome])
+	c.mu.Unlock()
+}
+
+// ProbeOutcome records one started startup/periodic observation outcome.
+func (c *Collector) ProbeOutcome(source ProbeSource, result MaintenanceResult) {
+	if c == nil || int(source) < 0 || int(source) >= ProbeSourceCount ||
+		int(result) < 0 || int(result) >= maintResultCount {
+		return
+	}
+	c.mu.Lock()
+	c.probeOutcomes[source][result] = saturatingIncrement(c.probeOutcomes[source][result])
+	c.mu.Unlock()
+}
+
+// ProbeDuration observes one started startup/periodic observation duration at
+// its authoritative terminal commit.
+func (c *Collector) ProbeDuration(source ProbeSource, duration time.Duration) {
+	if c == nil || int(source) < 0 || int(source) >= ProbeSourceCount {
+		return
+	}
+	c.mu.Lock()
+	c.probeDurations[source].observe(duration)
 	c.mu.Unlock()
 }
 
@@ -357,7 +792,7 @@ func (c *Collector) MaintenanceSkipped(reason MaintenanceSkip) {
 		return
 	}
 	c.mu.Lock()
-	c.maintenanceSkips[reason-1]++
+	c.maintenanceSkips[reason-1] = saturatingIncrement(c.maintenanceSkips[reason-1])
 	c.mu.Unlock()
 }
 
@@ -370,17 +805,41 @@ func (c *Collector) Fault(reason FaultReason) {
 		reason = FaultOther
 	}
 	c.mu.Lock()
-	c.faults[reason]++
+	c.faults[reason] = saturatingIncrement(c.faults[reason])
 	c.mu.Unlock()
 }
 
-// RequestReplayed records one deduplicated request observed during admission.
+// RequestReplayed records one deduplicated request observed during admission
+// in the legacy aggregate only.
 func (c *Collector) RequestReplayed() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	c.requestReplays++
+	c.requestReplays = saturatingIncrement(c.requestReplays)
+	c.mu.Unlock()
+}
+
+// RequestReplayTerminal records one terminal recorded-outcome replay.
+func (c *Collector) RequestReplayTerminal() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.requestReplays = saturatingIncrement(c.requestReplays)
+	c.requestReplayTerminal = saturatingIncrement(c.requestReplayTerminal)
+	c.mu.Unlock()
+}
+
+// RequestReplayCoalescing records one in-flight duplicate joining/awaiting the
+// original accepted job.
+func (c *Collector) RequestReplayCoalescing() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.requestReplays = saturatingIncrement(c.requestReplays)
+	c.requestReplayCoalesce = saturatingIncrement(c.requestReplayCoalesce)
 	c.mu.Unlock()
 }
 
@@ -390,24 +849,30 @@ func (c *Collector) RequestConflict() {
 		return
 	}
 	c.mu.Lock()
-	c.requestConflicts++
+	c.requestConflicts = saturatingIncrement(c.requestConflicts)
 	c.mu.Unlock()
 }
 
 // Runtime is a point-in-time copy of executor and process runtime gauges.
 type Runtime struct {
-	State            string
-	Ready            bool
-	Faulted          bool
-	QueueDepth       int
-	QueueCapacity    int
-	QueuePeak        int
-	ActiveJob        bool
-	LeaseActive      bool
-	GeometryLoaded   bool
-	ProbeInterval    time.Duration
-	LastProbeSuccess time.Time
-	Now              time.Time
+	State               string
+	Ready               bool
+	Faulted             bool
+	QueueDepth          int
+	QueueCapacity       int
+	QueuePeak           int
+	QueueWaiting        [JobKindCount]int
+	ActiveJob           bool
+	LeaseActive         bool
+	LeaseOwnership      LeaseOwnershipState
+	GeometryLoaded      bool
+	ProbeInterval       time.Duration
+	LastProbeSuccess    time.Time
+	StartupProbeKnown   bool
+	StartupProbeSuccess time.Time
+	OutcomeRecords      int
+	OutcomeCapacity     int
+	Now                 time.Time
 }
 
 // TCPStats is a point-in-time copy of bounded listener counters.
@@ -420,18 +885,39 @@ type TCPStats struct {
 
 // Counters is an immutable copy of collector state.
 type Counters struct {
-	jobsAdmitted       [jobKindCount]uint64
-	workUnits          [workKindCount]uint64
-	jobsTerminal       [jobKindCount][jobStatusCount]uint64
-	jobEffects         [effectCount]uint64
-	jobDurations       [jobKindCount]histogram
-	leaseTransitions   [leaseStateCount]uint64
-	cleanupRuns        [cleanupResultCount]uint64
-	maintenanceResults [maintResultCount]uint64
-	maintenanceSkips   [maintSkipCount]uint64
-	faults             [faultReasonCount]uint64
-	requestReplays     uint64
-	requestConflicts   uint64
+	jobsAdmitted          [jobKindCount]uint64
+	workUnits             [workKindCount]uint64
+	jobsTerminal          [jobKindCount][jobStatusCount]uint64
+	jobEffects            [effectCount]uint64
+	jobDurations          [jobKindCount]histogram
+	leaseTransitions      [leaseStateCount]uint64
+	cleanupRuns           [cleanupResultCount]uint64
+	maintenanceResults    [maintResultCount]uint64
+	maintenanceSkips      [maintSkipCount]uint64
+	faults                [faultReasonCount]uint64
+	requestReplays        uint64
+	requestReplayTerminal uint64
+	requestReplayCoalesce uint64
+	requestConflicts      uint64
+
+	completedLogical     [2]uint64
+	terminalCorrelations [jobKindCount][jobStatusCount][effectCount]uint64
+	jobQueueWait         [jobKindCount]histogram
+	jobAdmissionTerminal [jobKindCount]histogram
+	jobWorkerDuration    [jobKindCount]histogram
+	leaseOperations      [LeaseOperationCount]uint64
+	cleanupOutcomes      [CleanupKindCount][CleanupOutcomeCount]uint64
+	probeOutcomes        [ProbeSourceCount][probeResultCount]uint64
+	probeDurations       [ProbeSourceCount]histogram
+}
+
+// ServerCounters is an immutable copy of HTTP/admission/slot collector state.
+type ServerCounters struct {
+	httpRequests  [HTTPRouteCount][HTTPStatusCount]uint64
+	httpDurations [HTTPRouteCount]histogram
+	denials       [DenialKindCount]uint64
+	slotInUse     [SlotScopeCount]uint64
+	slotCapacity  [SlotScopeCount]uint64
 }
 
 // Snapshot is the bounded input to one exposition render. Callers copy the
@@ -440,6 +926,7 @@ type Counters struct {
 type Snapshot struct {
 	Runtime  Runtime
 	Counters Counters
+	Server   ServerCounters
 	TCP      TCPStats
 }
 
@@ -461,7 +948,18 @@ func (c *Collector) Snapshot() Counters {
 	counters.maintenanceSkips = c.maintenanceSkips
 	counters.faults = c.faults
 	counters.requestReplays = c.requestReplays
+	counters.requestReplayTerminal = c.requestReplayTerminal
+	counters.requestReplayCoalesce = c.requestReplayCoalesce
 	counters.requestConflicts = c.requestConflicts
+	counters.completedLogical = c.completedLogical
+	counters.terminalCorrelations = c.terminalCorrelations
+	counters.jobQueueWait = c.jobQueueWait
+	counters.jobAdmissionTerminal = c.jobAdmissionTerminal
+	counters.jobWorkerDuration = c.jobWorkerDuration
+	counters.leaseOperations = c.leaseOperations
+	counters.cleanupOutcomes = c.cleanupOutcomes
+	counters.probeOutcomes = c.probeOutcomes
+	counters.probeDurations = c.probeDurations
 	c.mu.Unlock()
 	return counters
 }
@@ -532,10 +1030,21 @@ func intValue(value int) string {
 }
 
 func floatValue(value float64) string {
-	if value != value { // NaN is never emitted.
+	if math.IsNaN(value) || math.IsInf(value, 0) { // Non-finite values are never emitted.
 		return "0"
 	}
 	return strconv.FormatFloat(value, 'g', -1, 64)
+}
+
+func (e *exposition) histogram(name string, baseLabels []sampleLabel, h histogram, bounds int, boundLabels []string) {
+	for j := 0; j < bounds; j++ {
+		labels := append(append([]sampleLabel(nil), baseLabels...), sampleLabel{"le", boundLabels[j]})
+		e.sample(name+"_bucket", labels, uintValue(h.buckets[j]))
+	}
+	infLabels := append(append([]sampleLabel(nil), baseLabels...), sampleLabel{"le", "+Inf"})
+	e.sample(name+"_bucket", infLabels, uintValue(h.count))
+	e.sample(name+"_sum", baseLabels, floatValue(h.sum))
+	e.sample(name+"_count", baseLabels, uintValue(h.count))
 }
 
 // Render serialises one snapshot as Prometheus text exposition 0.0.4.
@@ -633,17 +1142,7 @@ func Render(snapshot Snapshot) ([]byte, error) {
 
 	e.helpAndType("rbee_executor_job_duration_seconds", "Executor job execution duration in seconds for started jobs by fixed kind.", "histogram")
 	for i, kind := range jobKindNames {
-		h := snapshot.Counters.jobDurations[i]
-		for j, bound := range histogramBoundLabels {
-			e.sample("rbee_executor_job_duration_seconds_bucket",
-				[]sampleLabel{{"kind", kind}, {"le", bound}},
-				uintValue(h.buckets[j]))
-		}
-		e.sample("rbee_executor_job_duration_seconds_bucket",
-			[]sampleLabel{{"kind", kind}, {"le", "+Inf"}},
-			uintValue(h.count))
-		e.sample("rbee_executor_job_duration_seconds_sum", []sampleLabel{{"kind", kind}}, floatValue(h.sum))
-		e.sample("rbee_executor_job_duration_seconds_count", []sampleLabel{{"kind", kind}}, uintValue(h.count))
+		e.histogram("rbee_executor_job_duration_seconds", []sampleLabel{{"kind", kind}}, snapshot.Counters.jobDurations[i], existingHistogramBucketCount, existingHistogramBoundLabels[:])
 	}
 
 	e.helpAndType("rbee_lease_transitions_total", "Authoritative exclusive lease state transitions by fixed state.", "counter")
@@ -675,6 +1174,141 @@ func Render(snapshot Snapshot) ([]byte, error) {
 
 	e.helpAndType("rbee_request_conflicts_total", "Conflicting request identifier reuse rejections observed by this process.", "counter")
 	e.sample("rbee_request_conflicts_total", nil, uintValue(snapshot.Counters.requestConflicts))
+
+	e.helpAndType("rbee_request_replay_terminal_total", "Deduplicated request admissions served from a terminal recorded outcome.", "counter")
+	e.sample("rbee_request_replay_terminal_total", nil, uintValue(snapshot.Counters.requestReplayTerminal))
+
+	e.helpAndType("rbee_request_replay_coalescing_total", "In-flight duplicate requests coalesced onto an existing accepted job.", "counter")
+	e.sample("rbee_request_replay_coalescing_total", nil, uintValue(snapshot.Counters.requestReplayCoalesce))
+
+	e.helpAndType("rbee_executor_completed_logical_commands_total", "Sum of committed completed logical-command prefixes for input jobs by exact request kind (wheel detents and incomplete commands excluded).", "counter")
+	e.sample("rbee_executor_completed_logical_commands_total", []sampleLabel{{"kind", "command_single"}}, uintValue(snapshot.Counters.completedLogical[0]))
+	e.sample("rbee_executor_completed_logical_commands_total", []sampleLabel{{"kind", "command_batch"}}, uintValue(snapshot.Counters.completedLogical[1]))
+
+	e.helpAndType("rbee_executor_terminal_correlations_total", "Terminal executor jobs by exact job kind (actual request kind for single/batch), status and effect.", "counter")
+	for i, kind := range jobKindNames {
+		for j, status := range jobStatusNames {
+			for k, effect := range jobEffectNames {
+				e.sample("rbee_executor_terminal_correlations_total",
+					[]sampleLabel{{"kind", kind}, {"status", status}, {"effect", effect}},
+					uintValue(snapshot.Counters.terminalCorrelations[i][j][k]))
+			}
+		}
+	}
+
+	e.helpAndType("rbee_executor_waiting_jobs", "Waiting jobs by fixed job kind (reserved cleanup/maintenance are distinct from client queue capacity).", "gauge")
+	for i, kind := range jobKindNames {
+		e.sample("rbee_executor_waiting_jobs", []sampleLabel{{"kind", kind}}, intValue(snapshot.Runtime.QueueWaiting[i]))
+	}
+
+	e.helpAndType("rbee_outcome_registry_records", "Currently retained request outcome records (copied without purge or mutation).", "gauge")
+	e.sample("rbee_outcome_registry_records", nil, intValue(snapshot.Runtime.OutcomeRecords))
+
+	e.helpAndType("rbee_outcome_registry_capacity", "Configured request outcome registry record capacity.", "gauge")
+	e.sample("rbee_outcome_registry_capacity", nil, intValue(snapshot.Runtime.OutcomeCapacity))
+
+	e.helpAndType("rbee_executor_job_queue_wait_seconds", "Admission-to-start duration in seconds for started jobs by exact job kind.", "histogram")
+	for i, kind := range jobKindNames {
+		e.histogram("rbee_executor_job_queue_wait_seconds", []sampleLabel{{"kind", kind}}, snapshot.Counters.jobQueueWait[i], histogramBucketCount, extendedHistogramBoundLabels[:])
+	}
+
+	e.helpAndType("rbee_executor_job_admission_to_terminal_seconds", "Admission-to-authoritative-terminal latency in seconds for admitted jobs, including queued cancellation.", "histogram")
+	for i, kind := range jobKindNames {
+		e.histogram("rbee_executor_job_admission_to_terminal_seconds", []sampleLabel{{"kind", kind}}, snapshot.Counters.jobAdmissionTerminal[i], histogramBucketCount, extendedHistogramBoundLabels[:])
+	}
+
+	e.helpAndType("rbee_executor_job_worker_duration_seconds", "Actual start-to-native-worker-return duration in seconds for started jobs, observed once even after a fence.", "histogram")
+	for i, kind := range jobKindNames {
+		e.histogram("rbee_executor_job_worker_duration_seconds", []sampleLabel{{"kind", kind}}, snapshot.Counters.jobWorkerDuration[i], histogramBucketCount, extendedHistogramBoundLabels[:])
+	}
+
+	e.helpAndType("rbee_lease_ownership_state", "Current active lease ownership state (one-hot fixed state series).", "gauge")
+	for i, state := range leaseOwnershipNames {
+		value := 0
+		if int(snapshot.Runtime.LeaseOwnership) == i {
+			value = 1
+		}
+		e.sample("rbee_lease_ownership_state", []sampleLabel{{"state", state}}, intValue(value))
+	}
+
+	e.helpAndType("rbee_lease_operations_total", "Authoritative lease lifecycle events by fixed operation.", "counter")
+	for i, operation := range leaseOperationNames {
+		e.sample("rbee_lease_operations_total", []sampleLabel{{"operation", operation}}, uintValue(snapshot.Counters.leaseOperations[i]))
+	}
+
+	e.helpAndType("rbee_cleanup_outcomes_total", "Cleanup outcomes by fixed cleanup kind and physical/unconfirmed result.", "counter")
+	for i, kind := range cleanupKindNames {
+		for j, outcome := range cleanupOutcomeNames {
+			e.sample("rbee_cleanup_outcomes_total",
+				[]sampleLabel{{"kind", kind}, {"outcome", outcome}},
+				uintValue(snapshot.Counters.cleanupOutcomes[i][j]))
+		}
+	}
+
+	e.helpAndType("rbee_desktop_observation_known", "Whether a confirmed startup or periodic desktop observation timestamp is known (1 or 0).", "gauge")
+	startupKnown := snapshot.Runtime.StartupProbeKnown && !snapshot.Runtime.StartupProbeSuccess.IsZero()
+	periodicKnown := !snapshot.Runtime.LastProbeSuccess.IsZero()
+	e.sample("rbee_desktop_observation_known", []sampleLabel{{"source", "startup"}}, boolValue(startupKnown))
+	e.sample("rbee_desktop_observation_known", []sampleLabel{{"source", "periodic"}}, boolValue(periodicKnown))
+
+	e.helpAndType("rbee_desktop_startup_probe_last_success_timestamp_seconds", "Unix timestamp of the last successful startup display probe (0 if none).", "gauge")
+	startupTimestamp := 0.0
+	if startupKnown {
+		startupTimestamp = float64(snapshot.Runtime.StartupProbeSuccess.UnixNano()) / 1e9
+	}
+	e.sample("rbee_desktop_startup_probe_last_success_timestamp_seconds", nil, floatValue(startupTimestamp))
+
+	e.helpAndType("rbee_desktop_startup_probe_age_seconds", "Age in seconds of the last successful startup display probe (0 if none).", "gauge")
+	startupAge := 0.0
+	if startupKnown && !now.IsZero() && !now.Before(snapshot.Runtime.StartupProbeSuccess) {
+		startupAge = now.Sub(snapshot.Runtime.StartupProbeSuccess).Seconds()
+	}
+	e.sample("rbee_desktop_startup_probe_age_seconds", nil, floatValue(startupAge))
+
+	e.helpAndType("rbee_desktop_probe_outcomes_total", "Started startup/periodic display observation outcomes by fixed source and result.", "counter")
+	for i, source := range probeSourceNames {
+		for j, result := range maintenanceResultNames {
+			e.sample("rbee_desktop_probe_outcomes_total",
+				[]sampleLabel{{"source", source}, {"result", result}},
+				uintValue(snapshot.Counters.probeOutcomes[i][j]))
+		}
+	}
+
+	e.helpAndType("rbee_desktop_probe_duration_seconds", "Startup/periodic display observation duration in seconds at authoritative terminal commit (started probes only).", "histogram")
+	for i, source := range probeSourceNames {
+		e.histogram("rbee_desktop_probe_duration_seconds", []sampleLabel{{"source", source}}, snapshot.Counters.probeDurations[i], histogramBucketCount, extendedHistogramBoundLabels[:])
+	}
+
+	e.helpAndType("rbee_http_requests_total", "HTTP requests handled by RBee by fixed route category and HTTP result status (not execution success or delivery confirmation).", "counter")
+	for i, route := range httpRouteNames {
+		for j, status := range httpStatusNames {
+			e.sample("rbee_http_requests_total",
+				[]sampleLabel{{"route", route}, {"status", status}},
+				uintValue(snapshot.Server.httpRequests[i][j]))
+		}
+	}
+
+	e.helpAndType("rbee_http_request_duration_seconds", "HTTP request handling duration in seconds by fixed route category (attempted response lifecycle, not client acknowledgement).", "histogram")
+	for i, route := range httpRouteNames {
+		e.histogram("rbee_http_request_duration_seconds", []sampleLabel{{"route", route}}, snapshot.Server.httpDurations[i], histogramBucketCount, extendedHistogramBoundLabels[:])
+	}
+
+	e.helpAndType("rbee_admission_denials_total", "Decisive pre-admission request rejections counted once by fixed stage and reason.", "counter")
+	for i := 0; i < DenialKindCount; i++ {
+		e.sample("rbee_admission_denials_total",
+			[]sampleLabel{{"stage", denialStageNames[i]}, {"reason", denialReasonNames[i]}},
+			uintValue(snapshot.Server.denials[i]))
+	}
+
+	e.helpAndType("rbee_handler_slots_in_use", "Currently acquired HTTP handler slots by fixed scope.", "gauge")
+	for i, scope := range slotScopeNames {
+		e.sample("rbee_handler_slots_in_use", []sampleLabel{{"scope", scope}}, uintValue(snapshot.Server.slotInUse[i]))
+	}
+
+	e.helpAndType("rbee_handler_slots_capacity", "Configured HTTP handler slot capacity by fixed scope.", "gauge")
+	for i, scope := range slotScopeNames {
+		e.sample("rbee_handler_slots_capacity", []sampleLabel{{"scope", scope}}, uintValue(snapshot.Server.slotCapacity[i]))
+	}
 
 	if e.b.Len() > MaxPayloadBytes {
 		return nil, fmt.Errorf("metrics payload exceeds %d bytes", MaxPayloadBytes)

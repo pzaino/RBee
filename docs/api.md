@@ -731,7 +731,8 @@ The method must be `GET`; other methods return `405 method_not_allowed` with
 `Allow: GET`. A query string, `ForceQuery` empty query or any request body
 returns `400 invalid_request`. A successful response uses
 `Content-Type: text/plain; version=0.0.4; charset=utf-8` and a fixed,
-bounded Prometheus text exposition schema (typical payload about 17 KiB;
+bounded Prometheus text exposition schema (51 families, 1,220 series, 1,322
+lines; about 97 KiB typical and 120,339 bytes worst-case fixed-schema width;
 rendering rejects payloads over 256 KiB). Failures use the normal JSON error
 envelope. When metrics are disabled, `/metrics` returns `404 not_found`.
 

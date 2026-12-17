@@ -100,12 +100,27 @@ published artifact associated with this workspace.
   request outcome record, and remains accessible while faulted or draining.
 - The metrics collector is per-process (no global singleton), fixed-schema and
   bounded, with no unbounded maps or dynamic/high-cardinality labels. It renders
-  Prometheus text exposition 0.0.4 after releasing executor/collector locks;
-  typical payloads are about 17 KiB and rendering refuses payloads over 256 KiB.
-  Families cover executor state/queue/readiness, admitted/terminal jobs, work
-  units, fixed-bucket job durations, lease transitions, cleanup results,
-  maintenance probe results/skips, fixed fault reasons, request replays/conflicts
-  and bounded TCP listener counters. See [metrics.md](metrics.md).
+  a deterministic 51-family, 1,220-series, 1,322-line Prometheus text exposition
+  0.0.4 after releasing executor/collector locks; typical payloads are about
+  97 KiB, the worst-case fixed-schema width is 120,339 bytes, and rendering
+  refuses payloads over 256 KiB. Families cover executor state/queue/ownership,
+  admitted/terminal jobs with exact-kind correlations, work units, legacy and
+  extended fixed-bucket durations, queue wait, admission-to-terminal and actual
+  worker latency, outcome-registry gauges, startup/periodic probe observations
+  and ages, lease operations/transitions, cleanup confirmed/unconfirmed/late
+  results, maintenance results/skips, fixed fault reasons, request replay
+  terminal/coalescing/conflicts, HTTP route/status/duration accounting, fixed
+  admission denial stage/reason pairs, handler-slot in-use/capacity gauges and
+  bounded TCP listener counters. See [metrics.md](metrics.md).
+- Lifecycle transition logs are delivered through a bounded single-consumer
+  queue outside the executor lock; a stalled log handler cannot block native
+  work or shutdown, and overflow drops only diagnostic events, never state or
+  fault counters.
+- Periodic probe observations are staged in the job outcome and update cached
+  geometry/age only at the first authoritative commit after current-state,
+  stop/cancellation, context and lease checks. Invalid nil-error observations
+  fault once without updating geometry or age; late fenced or cancelled returns
+  cannot revive an observation or double-count its outcome/duration.
 - Metrics scrapes share pre-authentication admission and the TCP connection cap
   but use a separate small scrape budget (2/s, burst 2 per principal; 5/s, burst
   5 global) and 2 scrape handler slots, independent of native work and control

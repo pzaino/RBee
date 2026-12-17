@@ -498,8 +498,8 @@ func TestMetricsNoSideEffectsRedactionAndFixedSchema(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
 	}
 	body := rr.Body.String()
-	if rr.Body.Len() > metrics.MaxPayloadBytes || rr.Body.Len() > 64<<10 {
-		t.Fatalf("metrics payload size = %d, exceeds target", rr.Body.Len())
+	if rr.Body.Len() > metrics.MaxPayloadBytes {
+		t.Fatalf("metrics payload size = %d, exceeds %d", rr.Body.Len(), metrics.MaxPayloadBytes)
 	}
 	for _, forbidden := range []string{
 		exec.InstanceID(), exec.DesktopID(), lease.ID, "CANARY-BEARER-TOKEN", "metrics-side-effect-check",

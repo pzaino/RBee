@@ -270,8 +270,9 @@ request bodies and methods other than `GET` are rejected.
 The metrics route shares the raw TCP connection limit and pre-authentication
 stage. It has a separate small scrape concurrency budget of 2 handlers and
 separate fixed rate budgets (2 scrapes/s, burst 2 per principal; 5 scrapes/s,
-burst 5 global), independent of native work and control budgets. Typical fixed
-payload size is about 17 KiB; rendering refuses payloads over 256 KiB. The
+burst 5 global), independent of native work and control budgets. The fixed
+schema has 51 families, 1,220 series and 1,322 lines (about 97 KiB typical,
+120,339 bytes worst-case); rendering refuses payloads over 256 KiB. The
 collector snapshot copies fixed gauges/counters under executor/collector locks
 and releases them before rendering or response I/O. See
 [docs/metrics.md](metrics.md) for the families, labels, histogram buckets and

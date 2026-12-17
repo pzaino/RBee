@@ -173,14 +173,29 @@ It emits a structured startup event only after configuration, credentials, TLS
 material, the listener and the desktop probe have succeeded. Supervisors
 should wait for `/readyz`:
 
+Poll readiness with a bounded timeout and bounded per-attempt HTTP deadlines:
+
 ```sh
-until curl -fsS http://127.0.0.1:3000/readyz >/dev/null; do sleep 0.2; done
+ready=0
+for _ in $(seq 1 100); do
+  if curl -fsS --connect-timeout 1 --max-time 2 \
+      http://127.0.0.1:3000/readyz >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+[ "$ready" -eq 1 ] || { echo "RBee did not become ready" >&2; exit 1; }
 ```
 
 `/healthz` reports process liveness. `/readyz` returns 503 while unready,
 draining or faulted. Both accept `GET` and `HEAD`; they are intentionally
 unauthenticated, return an empty body, expose no privileged output and never call
-the native backend. Keep the management port private regardless.
+the native backend. Keep the management port private regardless. Startup opens
+the listener only after configuration, credentials, TLS material and the
+startup display probe succeed, so connection refusal while the process is
+starting is expected until it becomes ready; it is distinct from a reachable
+faulted process where `/healthz` is 200 and `/readyz` is 503.
 
 The executor emits one structured `executor state transition` record with fixed
 `from`, `to` and `reason` fields for actual lifecycle transitions
@@ -321,12 +336,14 @@ use a separate fixed control budget and separate handler concurrency so they
 remain available while native work is saturated. Optional `/metrics` scrapes
 share pre-authentication admission and the TCP connection cap but use their own
 small fixed rate/concurrency budget; a scrape consumes no native work and
-renders a fixed schema under 256 KiB (typically about 17 KiB) after releasing
-executor locks. A scrape does not require a lease, does not call the native
-backend and does not create a request outcome record. Missing `metrics.read`
-scope or desktop grant is 403; scrape-budget exhaustion is 429; disabled metrics
-is 404. The executor snapshot is copied under lock and rendered/written after
-unlock, so monitoring does not hold native-execution locks during response I/O.
+renders a fixed schema under 256 KiB (51 families, 1,220 series, 1,322 lines;
+about 97 KiB typical, 120,339 bytes worst-case fixed-schema width) after
+releasing executor and HTTP collector locks. A scrape does not require a lease,
+does not call the native backend and does not create a request outcome record.
+Missing `metrics.read` scope or desktop grant is 403; scrape-budget exhaustion
+is 429; disabled metrics is 404. The executor snapshot is copied under lock and
+rendered/written after unlock, so monitoring does not hold native-execution
+locks during response I/O.
 
 V2 coordinate commands require `expected_generation` from
 `GET /v2/geometry`. A v2 `moveMouse` must also carry both coordinates
@@ -394,6 +411,17 @@ startup. Rotation and revocation require a restart:
 Back up configuration and credentials only through the platform's secret
 management path. Do not copy them into logs, tickets or image layers.
 
+Known rotation-ordering limitation (outstanding D06 deployment work, not
+implemented or claimed by this observability closure): the sequence above has
+no atomic coordinated handover or multi-file credential/TLS swap ordering.
+Updating files in place before starting the replacement can expose inconsistent
+old/new credential or trust material, and overlapping old/new processes over
+one display or listener can split trust or ownership. Proven safe maintenance
+windows, ordered provisioning steps, rollback and supervisor handoff are
+deferred to D06; operators must keep credentials and private keys out of
+command-line arguments and must not treat restart-based rotation as hot,
+atomic rotation.
+
 ## Container and VDI guidance
 
 - Run one RBee process per isolated display.
@@ -436,4 +464,4 @@ The downstream CROWler/VDI changes are summarized in
 | Focus token rejected or missing | Focus changed or state is `none`/`unknown`; re-read `GET /v2/focus` and verify capabilities |
 | New clients stall while existing connections work | `server.max_connections` saturated by idle/slow/handshaking sockets or OS backlog; close clients or size the cap/timeouts |
 | `/readyz` 503 while `/healthz` 200, metrics state `faulted` | Executor faulted (including idle probe failure/timeout); follow the supervisor runbook, reset display/VDI and restart, do not retry ambiguous work |
-| `rbee_desktop_probe_age_seconds` grows while idle | Periodic probe disabled (`0s`), service busy/release/cleanup, or state not ready; check `rbee_maintenance_probe_skips_total` and state; do not force input probing |
+| `rbee_desktop_probe_age_seconds` grows while idle (or `rbee_desktop_observation_known{source="periodic"}` is 0) | Periodic probe disabled (`0s`), no successful periodic probe yet, service busy/release/cleanup, or state not ready; check `rbee_desktop_observation_known`, `rbee_desktop_startup_probe_age_seconds`, `rbee_maintenance_probes_total`, `rbee_maintenance_probe_skips_total` and state; do not force input probing |

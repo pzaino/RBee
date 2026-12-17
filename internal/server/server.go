@@ -105,6 +105,7 @@ type Server struct {
 	enableV1           bool
 	enableMetrics      bool
 	tcpStats           func() metrics.TCPStats
+	httpMetrics        *metrics.ServerCollector
 	slots              chan struct{}
 	controlSlots       chan struct{}
 	metricsSlots       chan struct{}
@@ -165,6 +166,7 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 		enableV1:           cfg.EnableV1,
 		enableMetrics:      cfg.EnableMetrics,
 		tcpStats:           cfg.TCPStats,
+		httpMetrics:        metrics.NewServerCollector(cfg.MaxConcurrentRequests, cfg.MaxConcurrentRequests, metricsConcurrencyLimit),
 		slots:              make(chan struct{}, cfg.MaxConcurrentRequests),
 		controlSlots:       make(chan struct{}, cfg.MaxConcurrentRequests),
 		metricsSlots:       make(chan struct{}, metricsConcurrencyLimit),
@@ -189,7 +191,7 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	s.mux.HandleFunc("/", s.notFoundHandler)
-	s.handler = securityHeadersMiddleware(s.mux)
+	s.handler = securityHeadersMiddleware(s.httpMetricsMiddleware(s.mux))
 	return s, nil
 }
 
@@ -220,21 +222,21 @@ func (s *Server) Cleanup(ctx context.Context) error {
 }
 
 func (s *Server) commandPipeline(next http.Handler) http.Handler {
-	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.slots, "native", next)))
+	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.slots, metrics.SlotNative, next)))
 }
 
 // controlPipeline bounds lease, capability and outcome reconciliation handlers
 // independently from native command slots, so recovery remains reachable while
 // command concurrency is saturated.
 func (s *Server) controlPipeline(next http.Handler) http.Handler {
-	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.controlSlots, "control", next)))
+	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.controlSlots, metrics.SlotControl, next)))
 }
 
 // metricsPipeline keeps the shared pre-auth and TCP admission stages while
 // giving optional scrapes their own small handler-concurrency budget. It does
 // not consume native command slots, a lease or a request outcome record.
 func (s *Server) metricsPipeline(next http.Handler) http.Handler {
-	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.metricsSlots, "metrics", next)))
+	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.metricsSlots, metrics.SlotMetrics, next)))
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -260,11 +262,13 @@ func (s *Server) healthMethodAllowed(w http.ResponseWriter, r *http.Request) boo
 		return true
 	}
 	w.Header().Set("Allow", "GET, HEAD")
+	s.deny(metrics.DenialRequestMethod)
 	s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
 	return false
 }
 
 func (s *Server) notFoundHandler(w http.ResponseWriter, _ *http.Request) {
+	s.deny(metrics.DenialRequestNotFound)
 	s.writeError(w, http.StatusNotFound, api.ErrorNotFound, "not found")
 }
 
@@ -272,6 +276,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.Header.Values("Authorization")) > 1 {
 			s.logger.Warn("authentication failed", "source", requestSource(r), "scheme", s.authScheme, "error_class", "duplicate_authorization")
+			s.deny(metrics.DenialAuthDuplicateAuthorization)
 			if s.authScheme != "" {
 				w.Header().Set("WWW-Authenticate", s.authScheme)
 			}
@@ -284,6 +289,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				"source", requestSource(r),
 				"scheme", s.authScheme,
 				"error_class", "unauthenticated")
+			s.deny(metrics.DenialAuthUnauthenticated)
 			if s.authScheme != "" {
 				w.Header().Set("WWW-Authenticate", s.authScheme)
 			}
@@ -301,6 +307,7 @@ func (s *Server) preAuthLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		source := requestSource(r)
 		if !s.admission.AllowPreAuth(source) {
+			s.deny(metrics.DenialPreAuthRate)
 			s.rejectRateLimit(w, "pre_auth", "source", source)
 			return
 		}
@@ -337,10 +344,12 @@ func (s *Server) chargeWork(principalID string, denialStage *string, deniedWork 
 func (s *Server) admitControl(w http.ResponseWriter, r *http.Request) bool {
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return false
 	}
 	if !s.admission.AllowControl(principal.ID) {
+		s.deny(metrics.DenialRateControl)
 		s.rejectRateLimit(w, "control", "principal", principal.ID)
 		return false
 	}
@@ -350,10 +359,12 @@ func (s *Server) admitControl(w http.ResponseWriter, r *http.Request) bool {
 func (s *Server) admitMetrics(w http.ResponseWriter, r *http.Request) bool {
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return false
 	}
 	if !s.admission.AllowMetrics(principal.ID) {
+		s.deny(metrics.DenialRateMetrics)
 		s.rejectRateLimit(w, "metrics", "principal", principal.ID)
 		return false
 	}
@@ -362,14 +373,29 @@ func (s *Server) admitMetrics(w http.ResponseWriter, r *http.Request) bool {
 
 // concurrencyLimitMiddleware bounds handlers that are in flight on one budget.
 // A request that cannot acquire a slot is shed immediately instead of queueing.
-func (s *Server) concurrencyLimitMiddleware(slots chan struct{}, scope string, next http.Handler) http.Handler {
+func (s *Server) concurrencyLimitMiddleware(slots chan struct{}, scope metrics.SlotScope, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case slots <- struct{}{}:
-			defer func() { <-slots }()
+			s.httpMetrics.SlotAcquired(scope)
+			defer func() {
+				s.httpMetrics.SlotReleased(scope)
+				<-slots
+			}()
 			next.ServeHTTP(w, r)
 		default:
-			s.logger.Debug("concurrent request limit reached", "scope", scope)
+			scopeName := "native"
+			denial := metrics.DenialConcurrencyNative
+			switch scope {
+			case metrics.SlotControl:
+				scopeName = "control"
+				denial = metrics.DenialConcurrencyControl
+			case metrics.SlotMetrics:
+				scopeName = "metrics"
+				denial = metrics.DenialConcurrencyMetrics
+			}
+			s.logger.Debug("concurrent request limit reached", "scope", scopeName)
+			s.deny(denial)
 			w.Header().Set("Retry-After", "1")
 			s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 		}
@@ -433,19 +459,23 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) beginCommandRequest(w http.ResponseWriter, r *http.Request) bool {
 	if !s.exec.Ready() && strings.TrimSpace(r.Header.Get(api.RequestIDHeader)) == "" {
+		s.deny(metrics.DenialStateShutdownOrFault)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 		return false
 	}
 	if r.Method != http.MethodPost {
+		s.deny(metrics.DenialRequestMethod)
 		w.Header().Set("Allow", http.MethodPost)
 		s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
 		return false
 	}
 	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		s.deny(metrics.DenialRequestMediaType)
 		s.writeError(w, http.StatusUnsupportedMediaType, api.ErrorUnsupportedMediaType, "unsupported media type")
 		return false
 	}
 	if r.ContentLength > s.maxBodyBytes {
+		s.deny(metrics.DenialRequestBodyTooLarge)
 		s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 		return false
 	}
@@ -482,14 +512,17 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 	cmd, err := api.DecodeCommand(r.Body)
 	if err != nil {
 		if isBodyTooLarge(err) {
+			s.deny(metrics.DenialRequestBodyTooLarge)
 			s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 			return
 		}
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.logger.Debug("invalid command body", "error_class", "invalid_json")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
 	if !v2 && (cmd.ExpectedGeneration != nil || cmd.HasExpectedFocus()) {
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
@@ -509,30 +542,36 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 	}
 	if err := validationErr; err != nil {
 		if errors.Is(err, api.ErrUnknownAction) {
+			s.deny(metrics.DenialRequestInvalidAction)
 			s.logger.Debug("invalid command action", "error_class", "invalid_action")
 			s.writeError(w, http.StatusBadRequest, api.ErrorInvalidAction, "unknown action")
 			return
 		}
 		if errors.Is(err, api.ErrGeometryRequired) {
+			s.deny(metrics.DenialRequestGeometryGenerationRequired)
 			s.writeError(w, http.StatusBadRequest, api.ErrorGeometryRequired, "expected geometry generation required")
 			return
 		}
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.logger.Debug("invalid command parameter", "error_class", "invalid_parameter")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
 	if v2 && cmd.HasExpectedFocus() && !s.exec.FocusGuardSupported() {
+		s.deny(metrics.DenialRequestUnsupported)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "focus guard unsupported")
 		return
 	}
 
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return
 	}
 	authorizationErr := s.authorizer.AuthorizeActions(principal, cmd.Action)
 	if authorizationErr != nil {
+		s.deny(metrics.DenialAuthzForbidden)
 		s.logger.Warn("command forbidden", "principal", principal.ID, "action", string(cmd.Action), "error_class", "forbidden")
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
@@ -555,6 +594,7 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 	outcome, err := s.exec.SubmitLeaseRequestWithCharge(ctx, []api.Command{cmd}, principal.ID, leaseID, meta, s.chargeWork(principal.ID, &deniedStage, &deniedWork))
 	if err != nil {
 		if errors.Is(err, errWorkDenied) {
+			s.recordWorkRateDenial(deniedStage)
 			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 			return
 		}
@@ -622,6 +662,7 @@ func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action, 
 }
 
 func (s *Server) writeSubmitError(w http.ResponseWriter, principalID, requestID string, err error) {
+	s.recordSubmissionDenial(err)
 	if errors.Is(err, executor.ErrRequestConflict) {
 		s.logger.Warn("request id conflict", "principal", principalID, "request_id", requestID, "error_class", "request_id_conflict")
 	} else {
@@ -692,18 +733,22 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	batch, err := api.DecodeBatch(r.Body)
 	if err != nil {
 		if isBodyTooLarge(err) {
+			s.deny(metrics.DenialRequestBodyTooLarge)
 			s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 			return
 		}
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.logger.Debug("invalid batch body", "error_class", "invalid_json")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
 	}
 	if len(batch.Commands) == 0 {
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "batch must contain at least one command")
 		return
 	}
 	if len(batch.Commands) > s.maxBatchCommands {
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.logger.Debug("batch too large", "commands", len(batch.Commands), "limit", s.maxBatchCommands)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "batch too large")
 		return
@@ -711,6 +756,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	if !v2 {
 		for i := range batch.Commands {
 			if batch.Commands[i].ExpectedGeneration != nil || batch.Commands[i].HasExpectedFocus() {
+				s.deny(metrics.DenialRequestInvalidRequest)
 				s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 				return
 			}
@@ -730,14 +776,17 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	}
 	if err := validationErr; err != nil {
 		if errors.Is(err, api.ErrUnknownAction) {
+			s.deny(metrics.DenialRequestInvalidAction)
 			s.logger.Debug("invalid batch action", "error_class", "invalid_action")
 			s.writeError(w, http.StatusBadRequest, api.ErrorInvalidAction, "unknown action")
 			return
 		}
 		if errors.Is(err, api.ErrGeometryRequired) {
+			s.deny(metrics.DenialRequestGeometryGenerationRequired)
 			s.writeError(w, http.StatusBadRequest, api.ErrorGeometryRequired, "expected geometry generation required")
 			return
 		}
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.logger.Debug("invalid batch parameter", "error_class", "invalid_parameter")
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return
@@ -745,6 +794,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	if v2 && !s.exec.FocusGuardSupported() {
 		for i := range batch.Commands {
 			if batch.Commands[i].HasExpectedFocus() {
+				s.deny(metrics.DenialRequestUnsupported)
 				s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "focus guard unsupported")
 				return
 			}
@@ -753,6 +803,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return
 	}
@@ -761,6 +812,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 		actions[i] = batch.Commands[i].Action
 	}
 	if err := s.authorizer.AuthorizeActions(principal, actions...); err != nil {
+		s.deny(metrics.DenialAuthzForbidden)
 		s.logger.Warn("batch forbidden", "principal", principal.ID, "commands", len(batch.Commands), "error_class", "forbidden")
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
@@ -783,6 +835,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 	outcome, err := s.exec.SubmitLeaseRequestWithCharge(ctx, batch.Commands, principal.ID, leaseID, meta, s.chargeWork(principal.ID, &deniedStage, &deniedWork))
 	if err != nil {
 		if errors.Is(err, errWorkDenied) {
+			s.recordWorkRateDenial(deniedStage)
 			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 			return
 		}
@@ -930,20 +983,24 @@ func outcomeErrorCode(outcome executor.Outcome) api.ErrorCode {
 
 func (s *Server) requireLease(w http.ResponseWriter, r *http.Request) (string, bool) {
 	if len(r.Header.Values(api.LeaseHeader)) > 1 {
+		s.deny(metrics.DenialLeaseConflict)
 		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
 		return "", false
 	}
 	leaseID := strings.TrimSpace(r.Header.Get(api.LeaseHeader))
 	if leaseID == "" {
+		s.deny(metrics.DenialLeaseRequired)
 		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
 		return "", false
 	}
 	if len(leaseID) > 128 {
+		s.deny(metrics.DenialLeaseRequired)
 		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
 		return "", false
 	}
 	for _, ch := range leaseID {
 		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '.' || ch == '_' || ch == '-') {
+			s.deny(metrics.DenialLeaseRequired)
 			s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")
 			return "", false
 		}
@@ -954,10 +1011,12 @@ func (s *Server) requireLease(w http.ResponseWriter, r *http.Request) (string, b
 func (s *Server) requireLeaseManage(w http.ResponseWriter, r *http.Request) (security.Principal, bool) {
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return security.Principal{}, false
 	}
 	if err := s.authorizer.Authorize(principal, security.ScopeLeaseManage); err != nil {
+		s.deny(metrics.DenialAuthzForbidden)
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return security.Principal{}, false
 	}
@@ -1046,6 +1105,7 @@ func (s *Server) sessionHandler(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		s.releaseSessionHandler(w, r)
 	default:
+		s.deny(metrics.DenialRequestMethod)
 		w.Header().Set("Allow", "GET, DELETE")
 		s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
 	}
@@ -1073,25 +1133,25 @@ func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request")
 		return
 	}
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return
 	}
 	if err := s.authorizer.Authorize(principal, security.ScopeMetricsRead); err != nil {
+		s.deny(metrics.DenialAuthzForbidden)
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
 	if !s.admitMetrics(w, r) {
 		return
 	}
-	snapshot := s.exec.MetricsSnapshot()
-	if s.tcpStats != nil {
-		snapshot.TCP = s.tcpStats()
-	}
+	snapshot := s.metricsSnapshot()
 	payload, err := metrics.Render(snapshot)
 	if err != nil {
 		s.logger.Error("metrics render failed", "error_class", "render_failed")
@@ -1111,10 +1171,12 @@ func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return
 	}
 	if err := s.authorizer.Authorize(principal, security.ScopeDesktopRead); err != nil {
+		s.deny(metrics.DenialAuthzForbidden)
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
@@ -1145,14 +1207,16 @@ func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requestMeta(w http.ResponseWriter, r *http.Request, kind string) (executor.RequestMeta, bool) {
 	if len(r.Header.Values(api.RequestIDHeader)) > 1 {
+		s.deny(metrics.DenialRequestInvalidRequestID)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequestID, "invalid request id")
 		return executor.RequestMeta{}, false
 	}
 	requestID := strings.TrimSpace(r.Header.Get(api.RequestIDHeader))
 	if requestID == "" {
-		return executor.RequestMeta{}, true
+		return executor.RequestMeta{Kind: kind}, true
 	}
 	if err := api.ValidateRequestID(requestID); err != nil {
+		s.deny(metrics.DenialRequestInvalidRequestID)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequestID, "invalid request id")
 		return executor.RequestMeta{}, false
 	}
@@ -1165,15 +1229,18 @@ func (s *Server) requestOutcomeHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return
 	}
 	if err := s.authorizer.Authorize(principal, security.ScopeDesktopRead); err != nil {
+		s.deny(metrics.DenialAuthzForbidden)
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
 	requestID := r.PathValue("request_id")
 	if err := api.ValidateRequestID(requestID); err != nil {
+		s.deny(metrics.DenialRequestInvalidRequestID)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequestID, "invalid request id")
 		return
 	}
@@ -1182,6 +1249,7 @@ func (s *Server) requestOutcomeHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	record, found := s.exec.RequestOutcome(principal.ID, requestID)
 	if !found {
+		s.deny(metrics.DenialRequestNotFound)
 		s.logger.Debug("request outcome not found", "principal", principal.ID, "request_id", requestID)
 		s.writeError(w, http.StatusNotFound, api.ErrorNotFound, "not found")
 		return
@@ -1223,10 +1291,12 @@ func (s *Server) geometryHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return
 	}
 	if err := s.authorizer.Authorize(principal, security.ScopeDesktopRead); err != nil {
+		s.deny(metrics.DenialAuthzForbidden)
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
@@ -1234,6 +1304,7 @@ func (s *Server) geometryHandler(w http.ResponseWriter, r *http.Request) {
 	deniedWork := 0
 	info, err := s.exec.GeometryWithCharge(r.Context(), s.chargeWork(principal.ID, &deniedStage, &deniedWork))
 	if errors.Is(err, errWorkDenied) {
+		s.recordWorkRateDenial(deniedStage)
 		s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 		return
 	}
@@ -1260,19 +1331,23 @@ func (s *Server) focusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request")
 		return
 	}
 	principal, ok := security.PrincipalFromContext(r.Context())
 	if !ok {
+		s.deny(metrics.DenialAuthUnauthenticated)
 		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
 		return
 	}
 	if err := s.authorizer.Authorize(principal, security.ScopeDesktopRead); err != nil {
+		s.deny(metrics.DenialAuthzForbidden)
 		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
 		return
 	}
 	if !s.exec.FocusObservationSupported() {
+		s.deny(metrics.DenialRequestUnsupported)
 		s.logger.Warn("focus read failed", "principal", principal.ID, "error_class", "unsupported")
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 		return
@@ -1281,6 +1356,7 @@ func (s *Server) focusHandler(w http.ResponseWriter, r *http.Request) {
 	deniedWork := 0
 	snapshot, err := s.exec.ObserveFocusWithCharge(r.Context(), s.chargeWork(principal.ID, &deniedStage, &deniedWork))
 	if errors.Is(err, errWorkDenied) {
+		s.recordWorkRateDenial(deniedStage)
 		s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 		return
 	}
@@ -1317,6 +1393,7 @@ func (s *Server) focusHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeFocusError(w http.ResponseWriter, principalID string, err error) {
+	s.recordExecutorAdmissionDenial(err)
 	s.logger.Warn("focus read failed", "principal", principalID, "error_class", geometryErrorClass(err))
 	switch {
 	case errors.Is(err, executor.ErrQueueFull):
@@ -1330,6 +1407,7 @@ func (s *Server) writeFocusError(w http.ResponseWriter, principalID string, err 
 }
 
 func (s *Server) writeGeometryError(w http.ResponseWriter, principalID string, err error) {
+	s.recordExecutorAdmissionDenial(err)
 	s.logger.Warn("geometry read failed", "principal", principalID, "error_class", geometryErrorClass(err))
 	switch {
 	case errors.Is(err, executor.ErrQueueFull):
@@ -1348,6 +1426,7 @@ func (s *Server) requireMethod(w http.ResponseWriter, r *http.Request, method st
 	if r.Method == method {
 		return true
 	}
+	s.deny(metrics.DenialRequestMethod)
 	w.Header().Set("Allow", method)
 	s.writeError(w, http.StatusMethodNotAllowed, api.ErrorMethodNotAllowed, "method not allowed")
 	return false
@@ -1355,10 +1434,12 @@ func (s *Server) requireMethod(w http.ResponseWriter, r *http.Request, method st
 
 func (s *Server) requireEmptyJSON(w http.ResponseWriter, r *http.Request) bool {
 	if !isJSONContentType(r.Header.Get("Content-Type")) {
+		s.deny(metrics.DenialRequestMediaType)
 		s.writeError(w, http.StatusUnsupportedMediaType, api.ErrorUnsupportedMediaType, "unsupported media type")
 		return false
 	}
 	if r.ContentLength > s.maxBodyBytes {
+		s.deny(metrics.DenialRequestBodyTooLarge)
 		s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 		return false
 	}
@@ -1368,17 +1449,21 @@ func (s *Server) requireEmptyJSON(w http.ResponseWriter, r *http.Request) bool {
 	var empty *struct{}
 	if err := decoder.Decode(&empty); err != nil {
 		if isBodyTooLarge(err) {
+			s.deny(metrics.DenialRequestBodyTooLarge)
 			s.writeError(w, http.StatusRequestEntityTooLarge, api.ErrorRequestTooLarge, "request body too large")
 			return false
 		}
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return false
 	}
 	if empty == nil {
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return false
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		s.deny(metrics.DenialRequestInvalidRequest)
 		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request body")
 		return false
 	}
@@ -1429,6 +1514,7 @@ func geometryErrorClass(err error) string {
 }
 
 func (s *Server) writeLeaseError(w http.ResponseWriter, err error) {
+	s.recordLeaseDenial(err)
 	switch {
 	case errors.Is(err, executor.ErrLeaseRequired):
 		s.writeError(w, http.StatusConflict, api.ErrorLeaseRequired, "lease required")

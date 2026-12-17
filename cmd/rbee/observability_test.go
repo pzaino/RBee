@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/pzaino/RBee/internal/config"
+	"github.com/pzaino/RBee/internal/metrics"
 	"github.com/pzaino/RBee/internal/security"
 	serverpkg "github.com/pzaino/RBee/internal/server"
 )
@@ -238,6 +239,14 @@ func TestD05PeriodicIdleProbeWiringAndMetrics(t *testing.T) {
 	if strings.Contains(body, "rbee_desktop_probe_last_success_timestamp_seconds 0\n") {
 		t.Fatalf("metrics did not record maintenance success timestamp: %s", body)
 	}
+	if !strings.Contains(body, `rbee_desktop_observation_known{source="startup"} 1`) ||
+		!strings.Contains(body, `rbee_desktop_observation_known{source="periodic"} 1`) {
+		t.Fatalf("metrics missing explicit probe known flags: %s", body)
+	}
+	if !strings.Contains(body, `rbee_desktop_probe_outcomes_total{source="startup",result="success"} 1`) ||
+		!strings.Contains(body, `rbee_desktop_probe_outcomes_total{source="periodic",result="success"}`) {
+		t.Fatalf("metrics missing startup/periodic probe outcomes: %s", body)
+	}
 	if strings.Contains(body, `rbee_maintenance_probes_total{result="success"} 0`) {
 		t.Fatalf("metrics maintenance success counter is zero: %s", body)
 	}
@@ -289,7 +298,7 @@ func TestD05RepeatedMetricsScrapesNoDescriptorOrGoroutineGrowth(t *testing.T) {
 		if err != nil || status != http.StatusOK {
 			t.Fatalf("scrape cycle %d status = %d, err = %v", i, status, err)
 		}
-		if len(body) > 64<<10 || strings.Count(body, "\n") != payloadLines {
+		if len(body) > metrics.MaxPayloadBytes || strings.Count(body, "\n") != payloadLines {
 			t.Fatalf("scrape cycle %d payload shape changed: bytes=%d lines=%d/%d series=%d",
 				i, len(body), strings.Count(body, "\n"), payloadLines, payloadSeries)
 		}
@@ -326,7 +335,7 @@ func TestD05RepeatedMetricsScrapesNoDescriptorOrGoroutineGrowth(t *testing.T) {
 	if afterGoroutines > beforeGoroutines+8 {
 		t.Fatalf("goroutines grew across %d scrape cycles: before=%d after=%d", cycles, beforeGoroutines, afterGoroutines)
 	}
-	if len(warmBody) > 64<<10 {
+	if len(warmBody) > metrics.MaxPayloadBytes {
 		t.Fatalf("metrics payload = %d bytes, exceeds target", len(warmBody))
 	}
 	if got := len(d04InputOperations(server.backend)); got != 0 {

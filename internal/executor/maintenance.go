@@ -19,6 +19,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pzaino/RBee/internal/desktop"
 	"github.com/pzaino/RBee/internal/metrics"
 )
 
@@ -97,11 +98,29 @@ func (e *Executor) scheduleMaintenanceLocked() metrics.MaintenanceSkip {
 	return metrics.MaintenanceSkipNone
 }
 
+var errInvalidDesktopObservation = errors.New("invalid desktop observation")
+
+// validateDesktopObservation enforces the executor contract for a nil-error
+// Info result: root origin 0,0, positive dimensions and generation, and
+// overflow-safe rectangle arithmetic. It never places raw data in the error.
+func validateDesktopObservation(info desktop.Info) error {
+	if info.GeometryGeneration == 0 {
+		return errInvalidDesktopObservation
+	}
+	bounds := info.DisplayBounds
+	if bounds.X != 0 || bounds.Y != 0 || bounds.Width <= 0 || bounds.Height <= 0 {
+		return errInvalidDesktopObservation
+	}
+	maxInt := int(^uint(0) >> 1)
+	if bounds.Width > maxInt-bounds.X || bounds.Height > maxInt-bounds.Y {
+		return errInvalidDesktopObservation
+	}
+	return nil
+}
+
 // runMaintenanceProbe performs the only backend call a periodic idle probe is
-// allowed to make: Info. It never mutates lease, focus/token or request state.
-// A cooperative stop cancellation (shutdown or lease release while the probe is
-// in flight) is classified as cancelled without faulting a healthy desktop.
-// Genuine failures and timeouts use the established fault machinery.
+// allowed to make: Info. It validates the staged observation but applies
+// geometry/age only at the authoritative first commit under e.mu.
 func (e *Executor) runMaintenanceProbe(j *job) Outcome {
 	info, err := e.backend.Info(j.ctx)
 	if err != nil {
@@ -130,21 +149,52 @@ func (e *Executor) runMaintenanceProbe(j *job) Outcome {
 		e.faultWithReason(metrics.FaultMaintenanceProbeFailure)
 		return Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 	}
+	if err := validateDesktopObservation(info); err != nil {
+		e.faultWithReason(metrics.FaultMaintenanceProbeFailure)
+		return Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+	}
+	return Outcome{
+		Status:      StatusCompleted,
+		Effect:      EffectNotStarted,
+		Total:       0,
+		FailedIndex: -1,
+		Info:        info,
+	}
+}
 
-	e.mu.Lock()
+// finalizeMaintenanceOutcomeLocked stages the observation result and applies
+// geometry/age only at the first immutable commit if the maintenance job is
+// still current. A deadline/timeout faults once; a cooperative stop or lost
+// lease/state yields a cancelled/unavailable terminal outcome without updating
+// cached geometry/age.
+func (e *Executor) finalizeMaintenanceOutcomeLocked(j *job, outcome Outcome) Outcome {
+	if outcome.Status != StatusCompleted {
+		return outcome
+	}
+	if err := j.ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			e.faultLocked(metrics.FaultMaintenanceProbeTimeout)
+			return Outcome{Status: StatusTimeout, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: ErrExecutionTimeout}
+		}
+		return Outcome{Status: StatusCancelled, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: context.Canceled}
+	}
 	current := !j.committed && e.active == j && !j.maintenanceStopped &&
 		e.state == StateReady && !e.cleanupPending && !e.cleanupRunning &&
 		(e.lease == nil || (e.lease.State == LeaseStateLeased && e.now().Before(e.lease.ExpiresAt)))
-	if current {
-		e.geometry = info
-		e.geometrySet = true
-		e.lastProbeSuccess = e.now()
-	}
-	e.mu.Unlock()
 	if !current {
+		if e.state == StateFaulted {
+			return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: ErrUnavailable}
+		}
 		return Outcome{Status: StatusCancelled, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: context.Canceled}
 	}
-	return Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Info: info}
+	if err := validateDesktopObservation(outcome.Info); err != nil {
+		e.faultLocked(metrics.FaultMaintenanceProbeFailure)
+		return Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+	}
+	e.geometry = outcome.Info
+	e.geometrySet = true
+	e.lastProbeSuccess = e.now()
+	return outcome
 }
 
 func (e *Executor) maintenanceStopped(j *job) bool {

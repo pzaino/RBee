@@ -154,13 +154,13 @@ func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Comman
 				return Outcome{}, ErrRequestConflict
 			}
 			if record.terminal {
-				e.metrics.RequestReplayed()
+				e.metrics.RequestReplayTerminal()
 				outcome := record.outcome
 				outcome.Replayed = true
 				e.mu.Unlock()
 				return outcome, nil
 			}
-			e.metrics.RequestReplayed()
+			e.metrics.RequestReplayCoalescing()
 			done := record.done
 			e.mu.Unlock()
 			select {
@@ -244,6 +244,7 @@ func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Comman
 		principalID: principalID,
 		leaseID:     leaseID,
 		requestID:   meta.ID,
+		requestKind: meta.Kind,
 		done:        make(chan struct{}),
 		cancel:      cancel,
 	}
@@ -320,6 +321,9 @@ func (e *Executor) commitJobLocked(j *job, outcome Outcome) {
 	if j.committed {
 		return
 	}
+	if j.maintenance {
+		outcome = e.finalizeMaintenanceOutcomeLocked(j, outcome)
+	}
 	if j.focus && outcome.Status == StatusCompleted && outcome.Focus != nil {
 		if e.state == StateReady && !e.cleanupPending && !e.cleanupRunning &&
 			(e.lease == nil || e.lease.State != LeaseStateReleasing) {
@@ -345,19 +349,29 @@ func (e *Executor) commitJobLocked(j *job, outcome Outcome) {
 	if outcome.LeaseGeneration == 0 {
 		outcome.LeaseGeneration = j.leaseGeneration
 	}
+	terminalAt := e.currentTime()
 	started := !j.startedAt.IsZero()
 	var duration time.Duration
 	if started {
-		now := time.Now()
-		if e.now != nil {
-			now = e.now()
-		}
-		duration = now.Sub(j.startedAt)
-		if duration < 0 {
-			duration = 0
+		duration = nonNegativeDuration(terminalAt.Sub(j.startedAt))
+	}
+	exactKind := e.jobKindExactForJob(j)
+	statusMetric := jobStatusMetric(outcome.Status)
+	effectMetric := jobEffectMetric(outcome.Effect)
+	e.metrics.JobTerminal(e.jobKindForJob(j), statusMetric, effectMetric, duration, started)
+	e.metrics.JobTerminalCorrelation(exactKind, statusMetric, effectMetric)
+	if isInputJob(j) {
+		e.metrics.JobCompletedLogical(exactKind, outcome.Completed)
+	}
+	if !j.admittedAt.IsZero() {
+		e.metrics.JobAdmissionToTerminal(exactKind, nonNegativeDuration(terminalAt.Sub(j.admittedAt)))
+	}
+	if started {
+		if source, ok := probeSourceForJob(j); ok {
+			e.metrics.ProbeOutcome(source, probeResultForStatus(outcome.Status))
+			e.metrics.ProbeDuration(source, duration)
 		}
 	}
-	e.metrics.JobTerminal(e.jobKindForJob(j), jobStatusMetric(outcome.Status), jobEffectMetric(outcome.Effect), duration, started)
 	if j.maintenance {
 		if e.maintenanceJob == j {
 			e.maintenanceJob = nil

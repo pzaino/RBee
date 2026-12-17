@@ -136,29 +136,35 @@ type Snapshot struct {
 }
 
 type job struct {
-	ctx                context.Context
-	commands           []api.Command
-	principalID        string
-	leaseID            string
-	leaseGeneration    uint64
-	request            *requestRecord
-	requestID          string
-	probe              bool
-	geometry           bool
-	focus              bool
-	maintenance        bool
-	maintenanceStopped bool
-	cleanup            bool
-	cleanupLeaseID     string
-	cleanupGeneration  uint64
-	done               chan struct{}
-	outcome            Outcome
-	committed          bool
-	cancelled          bool
-	started            bool
-	startedAt          time.Time
-	progress           int
-	cancel             context.CancelFunc
+	ctx                    context.Context
+	commands               []api.Command
+	principalID            string
+	leaseID                string
+	leaseGeneration        uint64
+	request                *requestRecord
+	requestID              string
+	probe                  bool
+	geometry               bool
+	focus                  bool
+	maintenance            bool
+	maintenanceStopped     bool
+	cleanup                bool
+	cleanupLeaseID         string
+	cleanupGeneration      uint64
+	cleanupUnconfirmed     bool
+	cleanupDeadlineExpired bool
+	cleanupLateRecorded    bool
+	done                   chan struct{}
+	outcome                Outcome
+	committed              bool
+	cancelled              bool
+	started                bool
+	startedAt              time.Time
+	admittedAt             time.Time
+	workerReturned         bool
+	progress               int
+	cancel                 context.CancelFunc
+	requestKind            string
 }
 
 // Executor serialises native work for one desktop.
@@ -206,15 +212,22 @@ type Executor struct {
 	requests           map[requestKey]*requestRecord
 	now                func() time.Time
 
-	metrics            *metrics.Collector
-	logger             *slog.Logger
-	probeInterval      time.Duration
-	queuePeak          int
-	maintenanceJob     *job
-	maintenanceStop    chan struct{}
-	maintenanceDone    chan struct{}
-	maintenanceStopOne sync.Once
-	lastProbeSuccess   time.Time
+	metrics              *metrics.Collector
+	logger               *slog.Logger
+	probeInterval        time.Duration
+	queuePeak            int
+	maintenanceJob       *job
+	maintenanceStop      chan struct{}
+	maintenanceDone      chan struct{}
+	maintenanceStopOne   sync.Once
+	lastProbeSuccess     time.Time
+	startupProbeKnown    bool
+	lastStartupProbe     time.Time
+	lifecycleEvents      chan lifecycleEvent
+	lifecycleStop        chan struct{}
+	lifecycleDone        chan struct{}
+	lifecycleStopOnce    sync.Once
+	maintenanceCommitBar func()
 }
 
 // New validates its dependencies and starts the serial worker.
@@ -279,8 +292,14 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 		probeInterval:      cfg.ProbeInterval,
 		maintenanceStop:    make(chan struct{}),
 		maintenanceDone:    make(chan struct{}),
+		lifecycleStop:      make(chan struct{}),
+		lifecycleDone:      make(chan struct{}),
+	}
+	if cfg.Logger != nil {
+		e.lifecycleEvents = make(chan lifecycleEvent, lifecycleEventBuffer)
 	}
 	e.cond = sync.NewCond(&e.mu)
+	e.startLifecycleLogger()
 	go e.worker()
 	if cfg.ProbeInterval > 0 {
 		go e.maintenanceLoop()
@@ -348,7 +367,7 @@ func (e *Executor) runGeometryJob(ctx context.Context, charge WorkCharger) (desk
 		return desktop.Info{}, fmt.Errorf("geometry: nil context")
 	}
 	if err := ctx.Err(); err != nil {
-		return desktop.Info{}, err
+		return desktop.Info{}, wrapAdmission(err)
 	}
 	jobCtx, cancel := context.WithTimeout(ctx, e.commandTimeout)
 	j := &job{ctx: jobCtx, geometry: true, done: make(chan struct{}), cancel: cancel}
@@ -360,25 +379,25 @@ func (e *Executor) runGeometryJob(ctx context.Context, charge WorkCharger) (desk
 		e.mu.Unlock()
 		cancel()
 		if state == StateDraining {
-			return desktop.Info{}, ErrShuttingDown
+			return desktop.Info{}, wrapAdmission(ErrShuttingDown)
 		}
-		return desktop.Info{}, ErrUnavailable
+		return desktop.Info{}, wrapAdmission(ErrUnavailable)
 	}
 	if len(e.queue) >= e.queueCapacity {
 		e.mu.Unlock()
 		cancel()
-		return desktop.Info{}, ErrQueueFull
+		return desktop.Info{}, wrapAdmission(ErrQueueFull)
 	}
 	if err := jobCtx.Err(); err != nil {
 		e.mu.Unlock()
 		cancel()
-		return desktop.Info{}, err
+		return desktop.Info{}, wrapAdmission(err)
 	}
 	if charge != nil {
 		if err := charge(1); err != nil {
 			e.mu.Unlock()
 			cancel()
-			return desktop.Info{}, err
+			return desktop.Info{}, wrapAdmission(err)
 		}
 		e.metrics.WorkUnitsAdmitted(metrics.WorkGeometry, 1)
 	}
@@ -531,29 +550,66 @@ func (e *Executor) Snapshot() Snapshot {
 	return snapshot
 }
 
+func (e *Executor) currentTime() time.Time {
+	if e.now != nil {
+		return e.now()
+	}
+	return time.Now()
+}
+
+func nonNegativeDuration(duration time.Duration) time.Duration {
+	if duration < 0 {
+		return 0
+	}
+	return duration
+}
+
 // MetricsSnapshot copies fixed runtime gauges and counter state. The caller
 // renders and writes exposition bytes only after this method has released the
 // executor mutex, so no executor lock is held during response I/O.
 func (e *Executor) MetricsSnapshot() metrics.Snapshot {
 	e.mu.Lock()
-	now := time.Now()
-	if e.now != nil {
-		now = e.now()
+	now := e.currentTime()
+	var waiting [metrics.JobKindCount]int
+	for _, queued := range e.queue {
+		kind := e.jobKindExactForJob(queued)
+		if int(kind) >= 0 && int(kind) < len(waiting) {
+			waiting[kind]++
+		}
+	}
+	ownership := metrics.LeaseOwnershipNone
+	if e.lease != nil {
+		switch e.lease.State {
+		case LeaseStateLeased:
+			ownership = metrics.LeaseOwnershipLeased
+		case LeaseStateReleasing:
+			ownership = metrics.LeaseOwnershipReleasing
+		case LeaseStateFailed:
+			ownership = metrics.LeaseOwnershipFailed
+		default:
+			ownership = metrics.LeaseOwnershipNone
+		}
 	}
 	snapshot := metrics.Snapshot{
 		Runtime: metrics.Runtime{
-			State:            string(e.state),
-			Ready:            e.state == StateReady,
-			Faulted:          e.state == StateFaulted,
-			QueueDepth:       len(e.queue),
-			QueueCapacity:    e.queueCapacity,
-			QueuePeak:        e.queuePeak,
-			ActiveJob:        e.active != nil,
-			LeaseActive:      e.lease != nil,
-			GeometryLoaded:   e.geometrySet,
-			ProbeInterval:    e.probeInterval,
-			LastProbeSuccess: e.lastProbeSuccess,
-			Now:              now,
+			State:               string(e.state),
+			Ready:               e.state == StateReady,
+			Faulted:             e.state == StateFaulted,
+			QueueDepth:          len(e.queue),
+			QueueCapacity:       e.queueCapacity,
+			QueuePeak:           e.queuePeak,
+			QueueWaiting:        waiting,
+			ActiveJob:           e.active != nil,
+			LeaseActive:         e.lease != nil,
+			LeaseOwnership:      ownership,
+			GeometryLoaded:      e.geometrySet,
+			ProbeInterval:       e.probeInterval,
+			LastProbeSuccess:    e.lastProbeSuccess,
+			StartupProbeKnown:   e.startupProbeKnown,
+			StartupProbeSuccess: e.lastStartupProbe,
+			OutcomeRecords:      len(e.requests),
+			OutcomeCapacity:     e.outcomeCapacity,
+			Now:                 now,
 		},
 		Counters: e.metrics.Snapshot(),
 	}
@@ -561,6 +617,8 @@ func (e *Executor) MetricsSnapshot() metrics.Snapshot {
 	return snapshot
 }
 
+// jobKindForJob preserves the historical legacy classifier used by existing
+// metric families (command count for single vs batch).
 func (e *Executor) jobKindForJob(j *job) metrics.JobKind {
 	switch {
 	case j == nil:
@@ -579,6 +637,76 @@ func (e *Executor) jobKindForJob(j *job) metrics.JobKind {
 		return metrics.JobCommandSingle
 	default:
 		return metrics.JobCommandBatch
+	}
+}
+
+func requestKindIsBatch(kind string) bool {
+	return kind == api.RequestKindBatch || kind == api.RequestKindV2Batch
+}
+
+func requestKindIsSingle(kind string) bool {
+	return kind == api.RequestKindSingle || kind == api.RequestKindV2Single
+}
+
+// jobKindExactForJob classifies command jobs by their actual request kind
+// (including a one-command HTTP batch), falling back to command count only for
+// direct executor submissions with no request kind.
+func (e *Executor) jobKindExactForJob(j *job) metrics.JobKind {
+	switch {
+	case j == nil:
+		return metrics.JobCommandSingle
+	case j.cleanup:
+		return metrics.JobCleanup
+	case j.maintenance:
+		return metrics.JobMaintenanceProbe
+	case j.probe:
+		return metrics.JobStartupProbe
+	case j.geometry:
+		return metrics.JobGeometry
+	case j.focus:
+		return metrics.JobFocus
+	case requestKindIsBatch(j.requestKind):
+		return metrics.JobCommandBatch
+	case requestKindIsSingle(j.requestKind):
+		return metrics.JobCommandSingle
+	case len(j.commands) == 1:
+		return metrics.JobCommandSingle
+	default:
+		return metrics.JobCommandBatch
+	}
+}
+
+func isInputJob(j *job) bool {
+	if j == nil {
+		return false
+	}
+	return !j.cleanup && !j.maintenance && !j.probe && !j.geometry && !j.focus
+}
+
+func probeSourceForJob(j *job) (metrics.ProbeSource, bool) {
+	if j == nil {
+		return 0, false
+	}
+	switch {
+	case j.probe:
+		return metrics.ProbeSourceStartup, true
+	case j.maintenance:
+		return metrics.ProbeSourcePeriodic, true
+	default:
+		return 0, false
+	}
+}
+
+func probeResultForStatus(status Status) metrics.MaintenanceResult {
+	switch status {
+	case StatusCompleted:
+		return metrics.MaintenanceResultSuccess
+	case StatusTimeout:
+		return metrics.MaintenanceResultTimeout
+	case StatusCancelled:
+		return metrics.MaintenanceResultCancelled
+	default:
+		return metrics.MaintenanceResultFailure
 	}
 }
 
@@ -640,7 +768,28 @@ func (e *Executor) recordJobAdmittedLocked(j *job) {
 	if len(e.queue) > e.queuePeak {
 		e.queuePeak = len(e.queue)
 	}
+	if j.admittedAt.IsZero() {
+		j.admittedAt = e.currentTime()
+	}
 	e.metrics.JobAdmitted(e.jobKindForJob(j))
+}
+
+func (e *Executor) markJobStartedLocked(j *job) {
+	j.started = true
+	j.startedAt = e.currentTime()
+	if !j.admittedAt.IsZero() {
+		e.metrics.JobQueueWait(e.jobKindExactForJob(j), nonNegativeDuration(j.startedAt.Sub(j.admittedAt)))
+	}
+}
+
+func (e *Executor) recordWorkerReturnLocked(j *job, returnedAt time.Time) {
+	if j == nil || j.workerReturned {
+		return
+	}
+	j.workerReturned = true
+	if !j.startedAt.IsZero() {
+		e.metrics.JobWorkerDuration(e.jobKindExactForJob(j), nonNegativeDuration(returnedAt.Sub(j.startedAt)))
+	}
 }
 
 func (e *Executor) transitionStateLocked(next State, reason string) {
@@ -649,14 +798,7 @@ func (e *Executor) transitionStateLocked(next State, reason string) {
 	}
 	from := e.state
 	e.state = next
-	if e.logger != nil {
-		attrs := []any{"from", string(from), "to", string(next), "reason", reason}
-		if next == StateFaulted {
-			e.logger.Error("executor state transition", attrs...)
-		} else {
-			e.logger.Info("executor state transition", attrs...)
-		}
-	}
+	e.enqueueLifecycleEventLocked(from, next, reason)
 }
 
 func (e *Executor) transitionLeaseStateLocked(lease *leaseRecord, next LeaseState) {
@@ -685,6 +827,7 @@ func (e *Executor) BeginShutdown() {
 		if e.lease != nil {
 			if e.lease.State == LeaseStateLeased {
 				e.transitionLeaseStateLocked(e.lease, LeaseStateReleasing)
+				e.metrics.LeaseOperation(metrics.LeaseOpReleaseInitiated)
 				active = e.active
 				e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrShuttingDown)
 				e.enqueueCleanupLocked(e.lease.ID, e.lease.Generation)
@@ -734,7 +877,11 @@ func (e *Executor) Wait(ctx context.Context) error {
 	if err := waitChan(e.workerDone); err != nil {
 		return err
 	}
-	return waitChan(e.maintenanceDone)
+	if err := waitChan(e.maintenanceDone); err != nil {
+		return err
+	}
+	e.flushLifecycle(ctx)
+	return nil
 }
 
 func (e *Executor) stopMaintenance() {
@@ -774,6 +921,7 @@ func (e *Executor) Cleanup(ctx context.Context) error {
 func (e *Executor) worker() {
 	defer func() {
 		e.stopMaintenance()
+		e.stopLifecycleLogger()
 		close(e.workerDone)
 	}()
 
@@ -795,8 +943,7 @@ func (e *Executor) worker() {
 		j := e.queue[0]
 		e.queue = e.queue[1:]
 		if j.cleanup {
-			j.started = true
-			j.startedAt = e.now()
+			e.markJobStartedLocked(j)
 			e.active = j
 			e.cleanupPending = false
 			e.cleanupRunning = true
@@ -804,12 +951,20 @@ func (e *Executor) worker() {
 
 			ctx, cancel := context.WithTimeout(context.Background(), e.cleanupTimeout)
 			cleanupErr := e.backend.Cleanup(ctx)
-			if cleanupErr == nil && ctx.Err() != nil {
-				cleanupErr = ctx.Err()
+			deadlineExpired := false
+			if cleanupCtxErr := ctx.Err(); cleanupCtxErr != nil &&
+				(cleanupErr == nil || errors.Is(cleanupErr, context.DeadlineExceeded)) {
+				deadlineExpired = true
+				if cleanupErr == nil {
+					cleanupErr = cleanupCtxErr
+				}
 			}
+			returnedAt := e.currentTime()
 			cancel()
 
 			e.mu.Lock()
+			j.cleanupDeadlineExpired = deadlineExpired
+			e.recordWorkerReturnLocked(j, returnedAt)
 			e.finishCleanupLocked(j, cleanupErr)
 			e.active = nil
 			e.cond.Broadcast()
@@ -843,14 +998,18 @@ func (e *Executor) worker() {
 			e.mu.Unlock()
 			continue
 		}
-		j.started = true
-		j.startedAt = e.now()
+		e.markJobStartedLocked(j)
 		e.active = j
 		e.mu.Unlock()
 
 		outcome := e.runJob(j)
+		returnedAt := e.currentTime()
+		if j.maintenance && e.maintenanceCommitBar != nil {
+			e.maintenanceCommitBar()
+		}
 
 		e.mu.Lock()
+		e.recordWorkerReturnLocked(j, returnedAt)
 		e.commitJobLocked(j, outcome)
 		e.active = nil
 		e.cond.Broadcast()
@@ -952,10 +1111,16 @@ func (e *Executor) runJob(j *job) Outcome {
 			e.faultWithReason(metrics.FaultStartupProbeFailure)
 			return Outcome{Status: StatusTimeout, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 		}
+		if err := validateDesktopObservation(info); err != nil {
+			e.faultWithReason(metrics.FaultStartupProbeFailure)
+			return Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
+		}
 		e.mu.Lock()
 		if e.state == StateStarting {
 			e.geometry = info
 			e.geometrySet = true
+			e.startupProbeKnown = true
+			e.lastStartupProbe = e.currentTime()
 			e.transitionStateLocked(StateReady, "startup_probe_succeeded")
 			e.mu.Unlock()
 			return Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Info: info}
@@ -1123,6 +1288,7 @@ func (e *Executor) faultLocked(reason metrics.FaultReason) {
 		return
 	}
 	e.transitionStateLocked(StateFaulted, metrics.FaultReasonName(reason))
+	e.stopMaintenance()
 	e.metrics.Fault(reason)
 	if e.leaseTimer != nil {
 		e.leaseTimer.Stop()
@@ -1149,10 +1315,24 @@ func (e *Executor) failPendingCleanupLocked(err error) {
 	if e.cleanupErr == nil {
 		e.cleanupErr = err
 	}
+	leaseUnconfirmedRecorded := false
 	for _, queued := range e.queue {
 		if queued.cleanup {
+			kind := cleanupKindForJob(queued)
+			if !queued.cleanupUnconfirmed {
+				queued.cleanupUnconfirmed = true
+				e.metrics.CleanupOutcome(kind, metrics.CleanupOutcomeUnconfirmed)
+			}
+			if kind == metrics.CleanupKindLease && !leaseUnconfirmedRecorded {
+				e.metrics.LeaseOperation(metrics.LeaseOpReleaseUnconfirmed)
+				leaseUnconfirmedRecorded = true
+			}
 			e.commitJobLocked(queued, Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err})
 		}
+	}
+	if !leaseUnconfirmedRecorded && e.lease != nil {
+		e.metrics.CleanupOutcome(metrics.CleanupKindLease, metrics.CleanupOutcomeUnconfirmed)
+		e.metrics.LeaseOperation(metrics.LeaseOpReleaseUnconfirmed)
 	}
 	e.queue = nil
 	e.failLeaseLocked(LeaseStateFailed)

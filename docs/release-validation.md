@@ -1056,3 +1056,250 @@ counts and changed-file inventory.
   fixture lifecycle, not a production keepalive; `xvfb-run` was unavailable and
   the equivalent owned authenticated Xvfb was used locally while CI retains its
   job.
+
+## D05-R observability acceptance and lifecycle closure
+
+This section records the incremental D05-R closure on top of the published D05
+baseline. The historical D05 section above is preserved unchanged as historical
+evidence; it is not rewritten or retroactively re-scoped.
+
+| Item | Value |
+|---|---|
+| Reviewed baseline | `b8258d32c44411d41b62f8350c7a4c5a3b03e8e1` (`develop`, accepted/published D05) |
+| Baseline CI | GitHub Actions run `49955774263` completed `success` on `b8258d3`; `build` and `native-x11` jobs both `success` |
+| Toolchain | Go 1.26.11, `GOTOOLCHAIN=local`; linux/amd64, CGO_ENABLED=1 |
+| Dependency pins | RobotGo v0.110.8, XGB v0.10.0, x/image v0.38.0; unchanged; module graph 133 edges; `go mod verify` passes and `go mod tidy` produces no module diff |
+| Isolated workspace | `/media/data/opencode/rbee/d05r-b8258d3-20261217` (detached clean clone at `b8258d3`) |
+| Original checkout | `/home/pzaino/workspace/github/RBee` clean before and after; never used for edits, staging or builds |
+| Ordinary tests | **550 top-level pass, 1 conditional skip, 0 fail; 544 subtests pass** (551 top-level total; the skip is the private-namespace-gated D04 transport test) |
+| Ordinary coverage | **80.5% total statements** (ordinary loopback tests; native tagged coverage is separate) |
+| Conditional private-netns run | `TestD04PrivateNetworkTransportOutsideLoopback` **1 top-level pass, 4 subtests pass, 0 skip** inside `unshare -Urn` with RFC1918 IPv4 and IPv6 ULA dummy interfaces |
+| Native tagged run | Exact fixture invocation **2 top-level tests pass, 2 subtests pass, 0 skip**; native tagged coverage **60.5%**; **20/20** fresh owned authenticated Xvfb servers and **20/20** same-server repetitions pass |
+| Govulncheck | Exit 3: only the three known deferred standard-library findings `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, all fixed in Go 1.26.12; no new reachable finding. This is not a clean-scan claim; the pins remain closed at Go 1.26.11. |
+| Local status | **LOCAL PASS / PUBLICATION PENDING** — successor CI is pending until the maintainer publishes; no commit, tag, push, merge or publication performed |
+
+### Implementation summary
+
+- Expanded the fixed metrics schema to **51 families, 1,220 series and 1,322
+  lines**. Typical payload is about 97 KiB (97,478 bytes in the repeated-scrape
+  check); the worst-case finite saturated fixed-schema width is **120,339
+  bytes**, enforced by the existing 256 KiB render guard. HELP/TYPE headers,
+  fixed labels, fixed bucket bounds and deterministic sample order are
+  preserved; legacy families retain their names, meanings and 12-bucket job
+  duration set.
+- Added saturating unsigned counter/histogram count and bucket arithmetic
+  (`MaxCounterValue`) and finite non-negative histogram sum saturation
+  (`MaxHistogramSum = 1e300`); bucket monotonicity and `+Inf == count` are
+  preserved. Tests cover near-ceiling counters, buckets, sums and rendered
+  values.
+- Added a separate bounded server collector and outer HTTP middleware recording
+  request count by finite route category and finite status class plus duration
+  by route. It wraps all server handlers, including pre-auth, auth, slots,
+  validation and not-found paths, while preserving response-writer capabilities.
+  Status is the attempted HTTP response result, not execution success or client
+  delivery. The scrape does not include its own request in its own rendered
+  body because the middleware records it after the handler returns.
+- Added fixed admission-denial stage/reason accounting for pre-auth, auth, authz,
+  request, lease, concurrency, native/control/scrape rate, queue, outcome
+  registry, state and fallback paths, counted once at the first decisive
+  rejection. Added the explicit executor admission-rejection marker for
+  geometry/focus pre-admission failures and pass request kind through even when
+  no request ID is present. Terminal execution failures are not counted as
+  admission denials.
+- Added handler-slot in-use/capacity gauges for native, control and scrape
+  scopes with exactly-once release ordering so in-use cannot exceed capacity or
+  underflow; shed requests record concurrency denials without acquiring slots.
+- Added replay terminal versus coalescing breakdown, conflicts, request-kind
+  exact terminal correlation (`kind`/`status`/`effect`) and committed completed
+  logical-command prefix counter. A one-command HTTP batch is classified as
+  `command_batch` in the new exact-kind families while legacy length-based
+  aggregates remain compatible. Scroll detents and incomplete commands are not
+  counted as completed logical commands.
+- Added outcome-registry gauges copied without purging or scanning, queue
+  waiting breakdown by fixed job kind (including reserved cleanup/maintenance),
+  queue-wait, admission-to-terminal and actual worker-return duration
+  histograms. The worker-return histogram observes once even when a fence
+  already committed a timeout outcome.
+- Added one-hot lease ownership and fixed lease operation counters
+  (acquire/renew/expire/release initiated/completed/failed/unconfirmed), plus
+  cleanup outcomes distinguishing `startup_shutdown` from `lease` and
+  `confirmed_success`, `confirmed_failure`, `unconfirmed` and one-time
+  `late_return`. Late returns cannot confirm success or permit lease handover.
+- Added explicit startup versus periodic probe known flags, startup timestamp
+  and age, probe outcomes and duration histograms while preserving the original
+  periodic probe timestamp/age names and semantics.
+- Moved lifecycle transition logging off the executor mutex into a bounded
+  16-event channel consumed by a single goroutine that invokes normal JSON/text
+  `slog` handlers. Enqueue is non-blocking, diagnostic overflow is dropped
+  without touching state/fault accounting, and Wait has a bounded flush grace so
+  a stalled log sink cannot block native work or shutdown. Fault transitions and
+  error counters still emit/count once.
+- Fixed maintenance observation validation and commit semantics: nil-error
+  observations must have positive width/height/generation and root origin
+  `(0,0)` with overflow-safe bounds; invalid observations fault once with a
+  bounded reason and never update cached geometry or probe age. Valid `Info` is
+  staged in the job outcome and applied only at the first authoritative commit
+  after current-state, stop/cancellation, context-deadline and lease checks. A
+  deterministic pre-commit seam test crosses shutdown, lease invalidation and
+  deadline expiry, and fenced/cancelled late returns cannot revive an
+  observation or double-count outcomes/durations.
+- Stopped the maintenance scheduler from `faultLocked` so `maintenanceDone`
+  closes independently of a blocked serial worker stuck in a non-cooperative
+  native call.
+- Updated `docs/metrics.md`, `docs/supervisor-runbook.md`, `docs/operations.md`,
+  `docs/configuration.md`, `docs/api.md`, `docs/release-notes.md` and this
+  validation record: exact schema/sizes/accounting, probe known/startup/periodic
+  distinctions, corrected runbook metric references, startup-unreachable versus
+  saturation/draining/faulted handling, bounded readiness polling, safe curl
+  examples with token headers on stdin, bounded timeouts, TLS verification and
+  no `--insecure`/`-k`. The credential/TLS rotation ordering limitation is
+  explicitly recorded in `docs/operations.md` as outstanding D06 deployment work
+  only; no D06 implementation or remote activation was added.
+
+### Original D05 T01–T32 traceability reconciliation and evidence gap
+
+The original D05-specific assignment/evidence document was not present in the
+targeted maintainer or evidence searches; the only available related general
+document covers D02–D08 capabilities and its T01–T32 matrix is the overall
+deployment/regression matrix, not D05-specific wording. The original D05-specific
+T01–T32 text therefore cannot be independently recovered or line-for-line
+re-mapped.
+
+| Evidence source | Disposition |
+|---|---|
+| Historical published D05 T01–T32 matrix above | Preserved unchanged as historical self-reported evidence; not rewritten or relabelled |
+| Original D05 T01–T07, T09–T32 | **EVIDENCE GAP (original source unavailable)** — no fabricated PASS under original numbering; current D05-R R01–R15 closure evidence below is independently executed |
+| Original D05 T08 (rejection accounting) | **MISMATCH / EVIDENCE GAP** — published D05 T08 covers credentials/scope, not rejection accounting; original T08 is not marked PASS by inheritance and is independently covered by D05-R R03 |
+
+### D05-R closure test matrix (R01–R15)
+
+| ID | Result | Scenario and named tests/evidence |
+|---|---|---|
+| R01 | PASS | Fixed schema, deterministic HELP/TYPE/labels, saturation and maximum width: `TestRenderFixedSchemaFamiliesAndHistogramSemantics`, `TestCollectorInstancesAreIndependentAndBoundsAreFixed`, `TestExpandedMetricsFamiliesAndAccountingValues`, `TestCounterAndHistogramSaturationNeverWrapOrBecomeNonFinite`, `TestMaximumFixedSchemaPayloadWidthUnderLimit` (51 families, 1,220 series, 1,322 lines, max 120,339 bytes), `TestRenderBoundedLabelsAndZeroValues`, `TestNilCollectorMethodsAreSafe`; historical legacy families/buckets preserved. |
+| R02 | PASS | HTTP request count by finite route/status and duration by route, response-writer behavior and self-scrape timing: `TestHTTPRequestMetricsByRouteStatusAndDuration`, `TestServerMetricsJSONResponseStillValidWithMetricsMiddleware`, existing `TestMetricsNoSideEffectsRedactionAndFixedSchema`, `TestMetricsAccessibleUnderNativeSaturationAndWhenFaultedOrDraining`. |
+| R03 | PASS | One decisive admission denial per attempt across fixed stages/reasons and admission marker: `TestAdmissionDenialsCountedOnceByFixedStageAndReason` (pre_auth, duplicate/unauthenticated auth, authz, method/media/body/invalid/action/geometry/request-id/not-found/unsupported/cancelled/conflict request, required/not-found/conflict lease, native/control/scrape concurrency, native principal/global, control/metrics rate, queue full, outcome-registry capacity, state), `TestGeometryAndFocusAdmissionErrorsCarryMarker`, `TestHTTPRequestMetricsByRouteStatusAndDuration`. Covers original T08 rejection-accounting intent independently. |
+| R04 | PASS | Handler-slot in-use/capacity gauges for native/control/scrape and independent saturation/release: `TestAdmissionDenialsCountedOnceByFixedStageAndReason/concurrency_native`, `/concurrency_control`, `/concurrency_metrics`, `TestServerMetricsSlotsCapacityAndReleaseAllScopes`, `TestMetricsHasSeparateSmallConcurrencyBudget`, existing `TestMetricsAccessibleUnderNativeSaturationAndWhenFaultedOrDraining/native_saturation`. |
+| R05 | PASS | Replay terminal/coalescing breakdown, conflicts, actual request-kind correlation (including one-command HTTP batch) and completed logical prefix: `TestReplayTerminalCoalescingAndExactKindMetrics`, `TestServerMetricsReplayActualKindAndTimingBreakdown`, existing replay/conflict tests (`TestCommandRequestReplayIsIdempotent`, `TestBatchRequestReplayIsIdempotent`, `TestRequestIDConflictOverHTTP`, `TestRequestReplayAvoidsSecondExecution`). |
+| R06 | PASS | Outcome registry gauges without purge/scan, queue waiting breakdown including reserved cleanup and timing histograms/worker return: `TestOutcomeRegistryGaugesDoNotPurgeOrScan`, `TestQueueWaitingBreakdownReservedCleanupAndLeaseGauges`, `TestReplayTerminalCoalescingAndExactKindMetrics`, `TestMaintenanceLateReturnAfterFenceCannotReviveOrRecount`; live smoke checks schema and completed/correlation/replay metrics. |
+| R07 | PASS | One-hot lease ownership, acquire/renew/expire/release operations and confirmed/unconfirmed/late cleanup outcomes for startup/shutdown vs lease: `TestLeaseOperationsAndCleanupOutcomeMetrics` (confirmed release, startup/shutdown success and failure, unconfirmed+late return, confirmed cleanup failure, lease expiry), `TestMaintenanceSchedulerStopsOnFaultWhileWorkerBlocked` (faulted ownership/cleanup reconciliation), existing lease lifecycle tests. |
+| R08 | PASS | Explicit startup/periodic probe known flags, ages, outcomes and durations: `TestProbeKnownFlagsStartupPeriodicOutcomesAndDurations`, `TestMaintenanceObservationValidationRejectsInvalidNilError/startup_probe_invalid_observation`, `TestMaintenanceProbeGenuineFailureAndTimeoutFault`, `TestMaintenanceProbeCooperativeStopCancellationDoesNotFault`, `TestD05PeriodicIdleProbeWiringAndMetrics`, live smoke known/success checks. |
+| R09 | PASS | Lifecycle logging outside executor lock with bounded buffer, single consumer, bounded Wait/join, JSON/text redaction and once-per-transition fault counting: `TestLifecycleLoggingNeverBlocksCriticalPathAndWaitIsBounded` (blocking `slog.Handler` with channels, saturated buffer, bounded Wait, unblocked consumer join, exactly one fault log and no duplicate fault counter), `TestMaintenanceProbeLoggingBoundedRedactedTextAndJson`, `TestD05LifecycleEventsRedactedInProcessLogs/{json,text}`. |
+| R10 | PASS | Maintenance nil-error observation validation, root-origin/overflow-safe bounds, bounded single fault and no cache/age update: `TestMaintenanceObservationValidationRejectsInvalidNilError` (zero generation, zero/negative dimensions, non-root/negative origin, startup invalid, root max valid), `docs/metrics.md` accounting. |
+| R11 | PASS | Valid `Info` staged and applied only at authoritative first commit with state/stop/context/lease checks; deterministic pre-commit seam and late return: `TestMaintenanceCommitSeamChecksCurrentStateStopContextAndLease/{shutdown_before_commit,lease_invalid_before_commit,deadline_expires_during_pre-commit_seam}`, `TestMaintenanceLateReturnAfterFenceCannotReviveOrRecount`, existing `TestMaintenanceProbeGenuineFailureAndTimeoutFault/timeout_noncooperative`. |
+| R12 | PASS | Fault stops maintenance scheduler so `maintenanceDone` closes while serial worker remains blocked in non-cooperative call: `TestMaintenanceSchedulerStopsOnFaultWhileWorkerBlocked`, `TestMaintenanceProbePeriodicTickerRunsAndStops`. |
+| R13 | PASS | Documentation/schema/runbook/example closure: `docs/metrics.md` (51 families/1,220 series/1,322 lines, legacy/extended buckets, saturation, accounting, safe scrape/TLS examples), `docs/supervisor-runbook.md` (startup-unreachable vs saturation/draining/faulted, corrected startup/periodic probe references, bounded poll, safe token header on stdin, no `-k`), `docs/operations.md` (bounded poll, probe troubleshooting, D06 rotation-ordering deferral only), `docs/{api,configuration,release-notes}.md`; search confirms no curl `-H "Authorization` token argv examples and no `-k`/insecure examples. |
+| R14 | PASS | Native owned authenticated Xvfb validation (local `xvfb-run` unavailable; equivalent manually owned `Xvfb :860/:861/:862/:871..890 -screen 0 800x600x24 -noreset -nolisten tcp -auth <private xauth>` with fixture keeper connection, never host display): exact fixture 2 top-level/2 subtests pass, native tagged coverage 60.5%, 20/20 fresh servers and 20/20 same-server repetitions pass; logs under `native/`. CI retains its own `native-x11` runner job. |
+| R15 | PASS | Incremental patch generated from actual baseline files, `git apply --check` and applied to a fresh baseline clone, changed-file hashes match isolated workspace, applied tree reruns full/race/CGO-free/vet/build/staticcheck and focused D05-R/native checks; no commit/tag/push/merge/publication; original checkout unchanged. Details recorded under “Patch and applied-tree validation” below. |
+
+### Validation executed
+
+All Go commands used Go 1.26.11 and `GOTOOLCHAIN=local` from the isolated clone
+unless stated otherwise; evidence is under
+`/media/data/opencode/rbee/evidence/d05r/final-validation/`.
+
+| Command | Result |
+|---|---|
+| `go version` / `go env GOVERSION GOOS GOARCH CGO_ENABLED` | `go1.26.11 linux amd64 1` |
+| `git diff --check` / `gofmt -l cmd internal pkg integration` | clean |
+| `go mod verify` / `go mod tidy` | all modules verified; `go.mod` and `go.sum` unchanged |
+| `go test -count=1 -v ./...` | pass; 550 top-level pass, 1 conditional skip, 0 fail; 544 subtests pass (`test-full-v.log`, `test-counts.txt`) |
+| `go test -count=1 -coverprofile=... ./...` | pass; total statements 80.5% (`coverage.log`, `coverage-summary.txt`) |
+| `go test -race -count=1 ./...` | pass (`test-race.log`) |
+| `go test -race -count=20 -timeout=20m ./cmd/rbee ./internal/config ./internal/executor ./internal/metrics ./internal/ratelimit ./internal/security ./internal/server ./integration ./pkg/client` | pass across all 9 packages; `RACE20_OK` (`race-repeat20.log`) |
+| `CGO_ENABLED=0 go test -count=1 ./...` | pass (`test-cgo0.log`) |
+| `go vet ./...` / `CGO_ENABLED=0 go vet ./...` | pass, no diagnostics (`vet.log`, `vet-cgo0.log`) |
+| `go build ./...` / `./autobuild.sh all` | pass; `./bin/rbee` built (`build.log`, `autobuild.log`) |
+| `CGO_ENABLED=1 go build -trimpath -o .../rbee-linux-amd64 ./cmd/rbee` | pass (`rbee-linux-amd64`) |
+| Windows amd64 CGO=0 build / Linux arm64 CGO=0 build | pass (`rbee-windows-amd64.exe`, `rbee-linux-arm64`) |
+| `staticcheck ./...` | clean (`staticcheck.log`) |
+| `shellcheck -x` over tracked `*.sh` | clean (`shellcheck.log`) |
+| `govulncheck ./...` | exit 3; only the three known deferred standard-library findings `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, all fixed in Go 1.26.12; no new reachable finding (`govulncheck.log`, `govulncheck-exit.txt`) |
+| Exact native fixture under owned Xvfb (`go test -count=1 -tags nativex11 -run '^TestNativeX11(Focus)?Fixture$' -v ./internal/desktop/native`) | pass; 2 top-level tests/2 subtests; Info median 387.908 µs/p95 511.904 µs, focus median 987.689 µs/p95 1.875999 ms, fds 15→16 (`native/exact-go-test.log`) |
+| Native tagged coverage (`-coverprofile ... -cover`) | pass; 60.5% native package statements; Info median 218.285 µs/p95 252.971 µs, focus median 495.262 µs/p95 1.911677 ms, fds 15→16 (`native/native-cover.log`) |
+| Native 20 fresh owned authenticated Xvfb servers | pass 20/20 (`native/fresh-summary.log`) |
+| Native 20 same-server repetitions on owned `-noreset` Xvfb | pass 20/20 (`native/same-summary.log`) |
+| `unshare -Urn` private-network rerun (`TestD04PrivateNetworkTransportOutsideLoopback`) | pass; 1 top-level/4 subtests; IPv4 RFC1918 + IPv6 ULA, tls_token + mTLS; `private-network.log` |
+| Shipped CLI checks | pass: 9 remote-refusal cases, 9 startup-material failure cases, valid startup health 200/SIGTERM 0, no key/CA marker leaks (`cli-checks.log`) |
+| Live loopback SDK smoke (real binary, owned Xvfb :863, 1s periodic idle probe) | pass: `active_metrics_bytes=97584`, `active_metrics_lines=1322`, `active_metrics_series=1220`, `active_scrape_us=28343`, `after_scrape_us=35562`, `maintenance_success=1`, `lease_released=released`, `replay_metric=1`, `faulted=false`, `RBEE_EXIT=0`; known flags, terminal/coalescing replay, completed logical batch, terminal correlation, slot capacity, lease ops and cleanup outcome assertions passed (`live-smoke.log`) |
+| Controlled display-loss live run (owned Xvfb :864) | pass: `health_http=200`, `ready_http=503`, `lease_http=503`, faulted gauge `1`, `maintenance_probe_failure` count `1`, one `to=faulted` transition log, `RBEE_EXIT=1`; startup/periodic known flags present before loss (`display-loss.log`, `display-loss/state-summary.txt`) |
+| Repeated 20-scrape descriptor/goroutine test | pass: payload 97,478 bytes, 1,322 lines, 1,220 series; fds 8→8; goroutines 6→6; avg 19,788.8 µs; max 24,400 µs (`test-full-v.log`) |
+| New schema/focused tests | pass: saturation/max-width (`TestMaximumFixedSchemaPayloadWidthUnderLimit`: 120,339 bytes), HTTP route/status/duration, all admission-denial stages, slots, replay/coalescing/exact-kind, registry gauges/no purge, queue breakdown/timings, lease/cleanup outcomes, probe known/startup/periodic, lifecycle stalled-handler bounded Wait/join, maintenance validation/seam/fence-late-return/scheduler-stop, R01–R14 named tests in `test-full-v.log` |
+| Patch apply-check and fresh applied-tree validation | pass: patch applied cleanly to fresh clone at `b8258d3`; 23/23 changed-file hashes matched isolated workspace; applied tree passed diff-check/gofmt, module verify/tidy unchanged, full ordinary tests, race tests, CGO-free tests, both vet modes, build/autobuild, staticcheck, shellcheck, focused D05-R tests and exact native fixture on owned Xvfb (:865) (`applied-validation/`, `applied-apply-summary.txt`, `applied-hash-compare.txt`) |
+
+### Recorded first-attempt failures and fixes
+
+All failures observed during D05-R implementation/validation were investigated
+and addressed; none were suppressed:
+- Initial `internal/metrics` and server metrics tests retained the D05
+  `64 KiB`/`300 line` assertions and failed on the expanded fixed schema
+  (97,382 bytes observed). The tests were intentionally updated to the exact
+  new fixed schema (1,220 series/1,322 lines), the 256 KiB bound, saturation
+  cases and exact maximum-width assertion; the schema expansion was the
+  requirement, not a product failure.
+- First run of the new server observability tests had two test-harness defects:
+  the HTTP metrics test accidentally constructed its server with metrics
+  enabled instead of default-disabled, and the concurrency-control/scrape
+  denials filled one slot rather than the configured full capacity. Both were
+  corrected and the failed subtests reran pass; production accounting was not
+  weakened.
+- First run of `TestQueueWaitingBreakdownReservedCleanupAndLeaseGauges` timed out
+  waiting for a queued cleanup observation because a cooperative backend block
+  returned immediately on lease-release cancellation, letting cleanup finish too
+  quickly to observe. The test now blocks the active native call
+  non-cooperatively until explicitly released, deterministically observing the
+  reserved cleanup queue and ownership transitions; it reran pass.
+- The maximum-payload-width test initially used an out-of-range UnixNano
+  timestamp (overflowing into a negative timestamp string) and an initial
+  expected width of 120,333 bytes. It was corrected to the maximum non-overflowing
+  timestamp and the measured exact valid in-schema width of **120,339 bytes**;
+  documentation was updated to match.
+- No product-code test/race failure remained after these corrections; see the
+  validation table for the complete green matrix except the known Go 1.26.11
+  standard-library advisory report.
+
+### Patch and applied-tree validation
+
+The increment was generated from the isolated D05-R workspace against
+`b8258d32c44411d41b62f8350c7a4c5a3b03e8e1` with the repository's Git diff
+facility including new source/test/documentation files via an isolated
+temporary index (no staging or edits in the original checkout), producing
+`rbee-d05r-b8258d3.patch` under `/media/data/opencode/rbee/evidence/d05r/`.
+The patch contains no secrets, logs, binaries or temporary files. It was
+validated with `git apply --check` and applied to a fresh clone of the baseline;
+changed-file hashes match the isolated workspace. The applied tree was rerun
+through `git diff --check`, gofmt, module verification/tidy, full ordinary
+tests, race tests, CGO-free tests, both vet modes, build/autobuild, staticcheck,
+shellcheck, focused D05-R observability/lifecycle tests and the exact native
+fixture on an owned authenticated Xvfb server. Evidence logs are under
+`/media/data/opencode/rbee/evidence/d05r/applied-validation/`. No commit, tag,
+push, merge, PR or publication was performed; the original checkout remained
+unmodified. The external `D05-R-REPORT.md` records the final patch path,
+SHA-256, byte/line counts, changed-file inventory, applied-tree hash comparison
+and exact validation outcomes.
+
+### Limitations and deferred gates
+
+- CI for this successor candidate is pending until the maintainer publishes;
+  green CI run `49955774263` applies to baseline `b8258d3`, not this unpublished
+  patch. GitHub `build` and `native-x11` jobs must pass on the successor.
+- The original D05-specific assignment/evidence document was unavailable in
+  targeted searches; original T01–T32 numbering is therefore not re-claimed
+  PASS, and the published D05 T08 credentials/scope row is explicitly not used
+  as evidence for original T08 rejection accounting (independently covered by
+  D05-R R03). Published historical D05 evidence and prior validation sections
+  are preserved.
+- Known Go 1.26.11 standard-library advisories `GO-2026-7052`, `GO-2026-7051`
+  and `GO-2026-7049` remain OPEN/DEFERRED until a coordinated Go 1.26.12/CROWler
+  migration; govulncheck is not a clean-scan claim.
+- No D06–D08 deployment/rotation implementation, CROWler edit, remote activation,
+  commit/tag/push/merge/PR or publication was performed. The operations rotation
+  ordering limitation is documented as outstanding D06 work only.
+- `xvfb-run` was unavailable locally; the equivalent manually owned,
+  authenticated `Xvfb -noreset -nolisten tcp -auth <private>` fixture (with test
+  keeper connection) was used and never touched the host display. CI retains its
+  native X11 job. Native arm64 CGO input, real VDI/browser/DPI testing and remote
+  activation remain deferred.
+- Metrics remain optional pull-only process-local aggregates, not audit logs or
+  proof of application receipt/delivery. Separate executor and HTTP collector
+  snapshots can show slight cross-subsystem skew; no nested lock order or lock
+  during response rendering/I/O was introduced.

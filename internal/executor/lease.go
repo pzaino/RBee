@@ -112,6 +112,7 @@ func (e *Executor) AcquireLease(principalID string) (Lease, error) {
 	e.leaseTimer = time.AfterFunc(e.leaseDuration, func() {
 		e.expireLease(lease.ID, lease.Generation)
 	})
+	e.metrics.LeaseOperation(metrics.LeaseOpAcquireSuccess)
 	return lease.Lease, nil
 }
 
@@ -140,6 +141,7 @@ func (e *Executor) RenewLease(principalID, leaseID string) (Lease, error) {
 	e.leaseTimer = time.AfterFunc(e.leaseDuration, func() {
 		e.expireLease(lease.ID, lease.Generation)
 	})
+	e.metrics.LeaseOperation(metrics.LeaseOpRenewSuccess)
 	return lease.Lease, nil
 }
 
@@ -175,6 +177,7 @@ func (e *Executor) ReleaseLease(ctx context.Context, principalID, leaseID string
 	}
 
 	e.transitionLeaseStateLocked(lease, LeaseStateReleasing)
+	e.metrics.LeaseOperation(metrics.LeaseOpReleaseInitiated)
 	if e.leaseTimer != nil {
 		e.leaseTimer.Stop()
 		e.leaseTimer = nil
@@ -223,6 +226,13 @@ func (e *Executor) failCleanupIfCurrent(principalID, leaseID string, cleanup *jo
 		return e.releaseResult(principalID, leaseID, cause)
 	}
 	e.cleanupErr = fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, cause)
+	if !cleanup.cleanupUnconfirmed {
+		cleanup.cleanupUnconfirmed = true
+		e.metrics.CleanupOutcome(cleanupKindForJob(cleanup), metrics.CleanupOutcomeUnconfirmed)
+		if cleanupKindForJob(cleanup) == metrics.CleanupKindLease {
+			e.metrics.LeaseOperation(metrics.LeaseOpReleaseUnconfirmed)
+		}
+	}
 	e.faultLocked(metrics.FaultReleaseUnconfirmed)
 	if e.lease != nil && e.lease.ID == leaseID {
 		e.failLeaseLocked(LeaseStateFailed)
@@ -274,6 +284,8 @@ func (e *Executor) expireLease(leaseID string, generation uint64) {
 		return
 	}
 	e.transitionLeaseStateLocked(lease, LeaseStateReleasing)
+	e.metrics.LeaseOperation(metrics.LeaseOpExpire)
+	e.metrics.LeaseOperation(metrics.LeaseOpReleaseInitiated)
 	e.leaseTimer = nil
 	active := e.active
 	if active != nil && active.maintenance {
@@ -314,13 +326,39 @@ func (e *Executor) enqueueCleanupLocked(leaseID string, generation uint64) *job 
 	return cleanup
 }
 
+func cleanupKindForJob(cleanup *job) metrics.CleanupKind {
+	if cleanup != nil && cleanup.cleanupLeaseID != "" {
+		return metrics.CleanupKindLease
+	}
+	return metrics.CleanupKindStartupShutdown
+}
+
+func (e *Executor) recordCleanupLateReturnLocked(cleanup *job) {
+	if cleanup == nil || !cleanup.cleanupUnconfirmed || cleanup.cleanupLateRecorded {
+		return
+	}
+	cleanup.cleanupLateRecorded = true
+	e.metrics.CleanupOutcome(cleanupKindForJob(cleanup), metrics.CleanupOutcomeLateReturn)
+}
+
 // finishCleanupLocked publishes the cleanup job result and the terminal lease
 // state. It is called by the worker while holding e.mu.
 func (e *Executor) finishCleanupLocked(cleanup *job, cleanupErr error) {
+	cleanupKind := cleanupKindForJob(cleanup)
 	if cleanup.cleanupLeaseID != "" &&
 		(e.lease == nil || e.lease.ID != cleanup.cleanupLeaseID || e.lease.Generation != cleanup.cleanupGeneration) {
 		// The originating lease already reached a terminal state, or a later
 		// lease now owns the executor. Never fault or release that later lease.
+		switch {
+		case cleanup.cleanupUnconfirmed:
+			e.recordCleanupLateReturnLocked(cleanup)
+		case cleanup.cleanupDeadlineExpired:
+			e.metrics.CleanupOutcome(cleanupKind, metrics.CleanupOutcomeUnconfirmed)
+		case cleanupErr != nil:
+			e.metrics.CleanupOutcome(cleanupKind, metrics.CleanupOutcomeConfirmedFailure)
+		default:
+			e.metrics.CleanupOutcome(cleanupKind, metrics.CleanupOutcomeConfirmedSuccess)
+		}
 		if cleanupErr != nil {
 			e.commitJobLocked(cleanup, Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: cleanupErr})
 		} else {
@@ -340,16 +378,44 @@ func (e *Executor) finishCleanupLocked(cleanup *job, cleanupErr error) {
 				e.cleanupErr = ErrLeaseReleaseUnconfirmed
 			}
 		}
+		switch {
+		case cleanup.cleanupUnconfirmed:
+			e.recordCleanupLateReturnLocked(cleanup)
+		case cleanup.cleanupDeadlineExpired:
+			cleanup.cleanupUnconfirmed = true
+			e.metrics.CleanupOutcome(cleanupKind, metrics.CleanupOutcomeUnconfirmed)
+			if cleanupKind == metrics.CleanupKindLease {
+				e.metrics.LeaseOperation(metrics.LeaseOpReleaseUnconfirmed)
+			}
+		case cleanupErr != nil:
+			e.metrics.CleanupOutcome(cleanupKind, metrics.CleanupOutcomeConfirmedFailure)
+			if cleanupKind == metrics.CleanupKindLease {
+				e.metrics.LeaseOperation(metrics.LeaseOpReleaseFailed)
+			}
+		default:
+			e.metrics.CleanupOutcome(cleanupKind, metrics.CleanupOutcomeConfirmedSuccess)
+			if cleanupKind == metrics.CleanupKindLease {
+				e.metrics.LeaseOperation(metrics.LeaseOpReleaseFailed)
+			}
+		}
 		e.faultLocked(metrics.FaultCleanupFailure)
 		e.failLeaseLocked(LeaseStateFailed)
 		e.commitJobLocked(cleanup, Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: cleanupErr})
 		return
+	}
+	if cleanup.cleanupUnconfirmed {
+		e.recordCleanupLateReturnLocked(cleanup)
+	} else {
+		e.metrics.CleanupOutcome(cleanupKind, metrics.CleanupOutcomeConfirmedSuccess)
 	}
 	e.cleanupErr = nil
 	lease := e.lease
 	if lease != nil {
 		e.closeLeaseRequestsLocked(lease.ID, lease.Generation, e.now())
 		e.transitionLeaseStateLocked(lease, LeaseStateReleased)
+		if cleanupKind == metrics.CleanupKindLease {
+			e.metrics.LeaseOperation(metrics.LeaseOpReleaseCompleted)
+		}
 		released := lease.Lease
 		e.lease = nil
 		e.leaseTimer = nil

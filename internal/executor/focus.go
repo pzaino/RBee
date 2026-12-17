@@ -79,7 +79,7 @@ func (e *Executor) runFocusJob(ctx context.Context, charge WorkCharger) (FocusSn
 		return FocusSnapshot{}, fmt.Errorf("focus: nil context")
 	}
 	if err := ctx.Err(); err != nil {
-		return FocusSnapshot{}, err
+		return FocusSnapshot{}, wrapAdmission(err)
 	}
 	jobCtx, cancel := context.WithTimeout(ctx, e.commandTimeout)
 	j := &job{ctx: jobCtx, focus: true, done: make(chan struct{}), cancel: cancel}
@@ -91,25 +91,25 @@ func (e *Executor) runFocusJob(ctx context.Context, charge WorkCharger) (FocusSn
 		e.mu.Unlock()
 		cancel()
 		if state == StateDraining {
-			return FocusSnapshot{}, ErrShuttingDown
+			return FocusSnapshot{}, wrapAdmission(ErrShuttingDown)
 		}
-		return FocusSnapshot{}, ErrUnavailable
+		return FocusSnapshot{}, wrapAdmission(ErrUnavailable)
 	}
 	if len(e.queue) >= e.queueCapacity {
 		e.mu.Unlock()
 		cancel()
-		return FocusSnapshot{}, ErrQueueFull
+		return FocusSnapshot{}, wrapAdmission(ErrQueueFull)
 	}
 	if err := jobCtx.Err(); err != nil {
 		e.mu.Unlock()
 		cancel()
-		return FocusSnapshot{}, err
+		return FocusSnapshot{}, wrapAdmission(err)
 	}
 	if charge != nil {
 		if err := charge(1); err != nil {
 			e.mu.Unlock()
 			cancel()
-			return FocusSnapshot{}, err
+			return FocusSnapshot{}, wrapAdmission(err)
 		}
 		e.metrics.WorkUnitsAdmitted(metrics.WorkFocus, 1)
 	}
