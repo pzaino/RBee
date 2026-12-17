@@ -67,7 +67,14 @@ The configuration file is a single JSON object.
 - Token values, private keys and other secrets are not configuration fields.
   Credential material is referenced by file path.
 
-`configs/rbee.example.json` contains a complete example.
+`configs/rbee.example.json` contains a complete example. Minimal validated
+loopback examples for each security profile are in `deploy/configs/`
+(`local_token`, `tls_token`, `mtls`); they use the same strict schema, set
+`server.allow_remote`/`api.enable_v1` to `false`, keep metrics off by default
+and reference separate restricted runtime secret paths. Deployment,
+provisioning, launch-guard, Supervisor and rotation guidance is in
+[../deploy/README.md](../deploy/README.md); do not add extra pseudo-fields to
+configuration for deployment purposes.
 
 ## Defaults
 
@@ -276,7 +283,9 @@ schema has 51 families, 1,220 series and 1,322 lines (about 97 KiB typical,
 collector snapshot copies fixed gauges/counters under executor/collector locks
 and releases them before rendering or response I/O. See
 [docs/metrics.md](metrics.md) for the families, labels, histogram buckets and
-accounting points.
+accounting points, and [../deploy/README.md](../deploy/README.md) for
+deployment sizing, dedicated scraper/provisioning guidance and fleet bandwidth
+estimates.
 
 The `metrics.read` scope is accepted in token and certificate principals for the
 selected security profile. Configure a dedicated scraping principal with

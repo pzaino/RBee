@@ -1,0 +1,668 @@
+# RBee deployment and per-VDI credential isolation
+
+This directory contains the standalone deployment examples for one RBee
+process owning one isolated Linux X11 display. These files are recipes and
+local lab tooling, not a production PKI service, host installer, browser
+manager or replacement for a VDI supervisor. Remote management remains
+disabled by the shipped CLI and no production deployment approval is claimed.
+
+The operational state machine is described in
+[../docs/supervisor-runbook.md](../docs/supervisor-runbook.md); the API and
+metrics contracts are in [../docs/api.md](../docs/api.md) and
+[../docs/metrics.md](../docs/metrics.md).
+
+## Files in this directory
+
+| File | Purpose |
+|---|---|
+| `build.sh` | Release/candidate native build of the complete source tree with source pin, module/pin verification and build manifest/checksum output. |
+| `build-container.sh` | Builds and smokes the linux/amd64 container recipe from a pinned source tree with immutable base digests and a checked package lock. |
+| `Dockerfile`, `Dockerfile.dockerignore` | Multi-stage linux/amd64 build and minimal unprivileged runtime stage. |
+| `container-package-lock.txt` | Exact APK package versions for the build and runtime stages. |
+| `provision-lab.sh` | Lab-only ephemeral generator for protected tokens or short-lived TLS/mTLS material and runnable loopback configuration. |
+| `configs/rbee.local_token.example.json` | Strict-loader loopback example for trusted co-located lab use. |
+| `configs/rbee.tls_token.example.json` | Strict-loader loopback TLS-token example. |
+| `configs/rbee.mtls.example.json` | Strict-loader loopback mTLS example. |
+| `supervisord-rbee.conf.example` | Supervisor example for one RBee process per isolated display, with automatic restart and startup retry disabled. |
+
+`cmd/rbee-deploy` provides the small bounded helpers used by the examples:
+`launch` enforces one canonical per-display owner with a protected Linux
+`flock`, and `wait-ready` performs bounded health/readiness polling with
+optional TLS/mTLS and authenticated metrics classification. It is not a new
+management service or API.
+
+## Supported native runtime and build matrix
+
+- Native runtime: Linux, X11/XTEST via CGO and RobotGo, linux/amd64 is the
+  validated build/test architecture for this increment.
+- Required runtime shared libraries include libX11, libXtst, libXext and their
+  transitive libxcb/libXau/libXdmcp dependencies; verify the exact closure with
+  `ldd` on the target and in the built image. The container recipe pins the
+  matching Alpine 3.20 musl packages in `container-package-lock.txt`.
+- Wayland is not supported. Multi-monitor coordinate spaces, multiple X screens
+  and non-ASCII text input are outside the current backend.
+- Non-Linux secret-file opens and the native backend fail closed; non-Linux is
+  not a supported deployment target.
+- `CGO_ENABLED=0` cross-builds are portability checks only. They are not native
+  arm64 qualification and cannot exercise the X11 backend. A native arm64 build
+  recipe must use an arm64 CGO toolchain and matching X11/XTest libraries and
+  must be executed on arm64 before any arm64 claim; that execution was not part
+  of D06.
+- Toolchain pin: Go 1.26.11 with `GOTOOLCHAIN=local`, `CGO_ENABLED=1`,
+  `-mod=readonly` and `-trimpath`. Keep the existing RobotGo v0.110.8, XGB
+  v0.10.0 and x/image v0.38.0 pins unchanged.
+
+The official Go release metadata for this pin lists:
+
+```text
+go1.26.11.linux-amd64.tar.gz  sha256 9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+go1.26.11.linux-arm64.tar.gz  sha256 6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+```
+
+The container recipe uses only the linux/amd64 archive and verifies the SHA-256
+in the build stage before extraction. It does not download anything at runtime
+and does not fetch a floating default branch.
+
+## Reproducible build recipes
+
+### Host build
+
+```sh
+export PATH="/path/to/go1.26.11/bin:$PATH"
+export GOTOOLCHAIN=local
+
+deploy/build.sh \
+  --expected-rev baed0ff9cc17647a349f92435f90c390152a3d5f \
+  --output /path/outside/repo/rbee-build
+```
+
+For a candidate tree carrying an applied patch, identify it explicitly as a
+candidate build; never describe it as the base release:
+
+```sh
+deploy/build.sh \
+  --expected-rev baed0ff9cc17647a349f92435f90c390152a3d5f \
+  --candidate-patch /path/outside/repo/rbee-d06-baed0ff.patch \
+  --output /path/outside/repo/rbee-candidate-build
+```
+
+Release mode requires `HEAD` to equal `--expected-rev` and a completely clean
+working tree. Candidate mode requires the same base `HEAD`, a regular readable
+patch and a reverse-apply check proving the patch matches the applied tree.
+Both modes verify `go.mod`/`go.sum` and the exact Go version/pins, run
+`go mod verify`, build the whole tree with `-mod=readonly`, and refuse an output
+directory inside the source tree or non-empty output directory. They write:
+
+- `rbee` and `rbee-deploy` native executables;
+- `source-manifest.txt` (SHA-256 of every tracked/applied source file);
+- `build-manifest.txt` (base revision, release/candidate mode, patch SHA-256 in
+  candidate mode, tree manifest SHA-256, Go/toolchain/GOOS/GOARCH/CGO values,
+  module file hashes, artifact SHA-256/bytes, `file` output and `ldd` closure);
+- `build-info.txt` (`go version -m` for both executables);
+- `SHA256SUMS`.
+
+The build never runs `go get`, changes `go.mod`/`go.sum`, or embeddings runtime
+secrets. The build script verifies that module files are unchanged after the
+build. Reproducible inputs do not imply that every output bit is identical
+across arbitrary toolchains or environments; byte-for-byte reproducibility was
+not claimed without repeated identical-input evidence.
+
+### Container recipe
+
+`Dockerfile` is a linux/amd64 native-CGO multi-stage recipe using Alpine 3.20
+(`musl`) in both stages with explicit immutable image digests:
+
+```sh
+deploy/build-container.sh \
+  --expected-rev baed0ff9cc17647a349f92435f90c390152a3d5f \
+  --image-tag rbee-d06 \
+  --output-dir /path/outside/repo/rbee-container
+```
+
+Requirements:
+
+- Docker with the two immutable Alpine 3.20 digests of
+  `BASE_IMAGE`/`RUNTIME_IMAGE` already present locally (the script refuses a
+  floating tag, missing digest or `--pull` fallback). The default digest is
+  `alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc`.
+- Outbound HTTPS access during the build stage to the official Go archive URL
+  `https://go.dev/dl/go1.26.11.linux-amd64.tar.gz`; its SHA-256 is checked
+  before extraction. There is no network access or package install at runtime.
+- An explicit source allowlist context assembled by `build-container.sh`;
+  sensitive-looking files (credentials, private keys, certificates, tokens,
+  PEM files, Xauthority, `.env`) are refused rather than copied. No real
+  credentials or Xauthority are placed in layers or build args.
+
+The script builds `build` and `runtime` targets, verifies the exact APK package
+lists against `container-package-lock.txt`, checks no image port is exposed,
+runs an unprivileged runtime smoke (`id -u == 10001`, `ldd` no `not found`,
+`rbee-deploy --help`), and verifies that starting without mounted
+config/display fails closed. It records package inventories, image config
+digest, logs and a `container-manifest.txt` in the output directory. Runtime
+contract:
+
+- runs as UID/GID `10001:10001`, with no build toolchain, source tree or Go
+  compiler in the runtime stage;
+- no `EXPOSE` and no host port publication; the management listener stays
+  loopback-only inside the isolated VDI namespace;
+- entrypoint is `/opt/rbee/bin/rbee-deploy` with default
+  `launch -binary /opt/rbee/bin/rbee -config /etc/rbee/config.json -lock-dir /run/rbee/locks`;
+  `launch` execs RBee as the same PID so `SIGTERM` and exit status propagate;
+- runtime must not be privileged, must not mount the host Docker socket, must
+  not mount host `/tmp/.X11-unix` or pass a host `DISPLAY`, and must not publish
+  ports. Run with read-only config/secret mounts, a tmpfs or restricted
+  writable `/run/rbee` for the lock directory, bounded core dumps
+  (`--ulimit core=0:0`), dropped capabilities or rootless Docker, and the VDI's
+  own isolated network namespace. A container in `--network none` cannot serve
+  a management client outside that namespace; the trusted management client
+  must run in the VDI's isolated namespace or an equivalently controlled
+  private transport. Never use host networking or a proxy/tunnel to expose the
+  management port.
+- Inspect image history and layer contents as part of deployment review; the
+  recipe and automated source/policy checks are not a substitute for scanning a
+  built image. Actual image inspection reports belong in the D06 evidence/report,
+  not in this example file.
+
+## Configuration examples
+
+All three files in `configs/` are minimal strict-loader examples and are
+validated in the test suite with the real `config.Load` and
+`security.LoadProfile` paths. They set:
+
+- `server.host` to literal `127.0.0.1`, `server.port` to `3000` and
+  `server.allow_remote` to `false`; wildcard, public and private non-loopback
+  production listeners remain refused by the shipped CLI for every profile;
+- `api.enable_v1` to `false` (v1 is opt-in legacy; do not enable it for new
+  deployments);
+- an explicit `desktop.id`;
+- default `desktop.probe_interval: "15s"` (startup probe is always mandatory;
+  `0s` disables periodic probing only);
+- `observability.enable_metrics: false`; enable metrics only after provisioning
+  a dedicated `metrics.read` principal with the same desktop grant;
+- a separate read-only config path and credential/secret paths under
+  `/run/rbee/secrets/`; omitted fields retain the existing default execution,
+  connection, rate and timeout bounds.
+
+The `local_token` example is only for trusted co-located lab/VDI use. The
+`tls_token` and `mtls` examples still bind loopback in this revision. Do not
+add pseudo-fields or edit these examples into a remote production listener.
+The shared bind policy contains future private-address validation used only by
+isolated internal D04 tests; it is not an activation switch. Future remote
+activation requires explicit maintainer approval, a separately reviewed exact
+bind/route policy and deployment isolation, security-patch risk review and
+D07 qualification. The D04 private-network test harness uses a fake backend and
+ephemeral credentials in owned namespaces; loopback inside a namespace is not
+the Engine host's loopback and is never a standalone remote binary example.
+
+## Lab-only ephemeral provisioning
+
+`provision-lab.sh` is a lab helper, not a production PKI or secret manager. It
+must be run as the target VDI owner or as root with an explicit matching
+`--owner-uid`/`--owner-gid`. Use a private, owner-only parent directory created
+for this purpose (for example `mktemp -d` under the development SSD) and a new
+output path per generation:
+
+```sh
+umask 077
+parent="$(mktemp -d)"
+chmod 700 "$parent"
+deploy/provision-lab.sh \
+  --output "$parent/generation-1" \
+  --profile mtls \
+  --desktop vdi-lab-a \
+  --port 3000 \
+  --engine-id engine-a \
+  --reader-id reader-a \
+  --metrics-id metrics-a \
+  --enable-metrics \
+  --probe-seconds 1 \
+  --tls-days 1 \
+  --generation gen-a1
+```
+
+The script rejects an existing output path, a symlinked or group/other-writable
+parent, unsupported identifiers/profiles, invalid ports/probe intervals/TLS
+days, duplicate role IDs, and non-root ownership mismatches. It creates the
+generation with mode `0700` directories and `0400` files owned by the required
+UID/GID. Generated layout:
+
+- `runtime/`: minimal `config.json`, server `credentials.json`, server
+  `server.crt`/`server.key` for TLS/mTLS and the server trust CA where needed.
+  This is the only generation directory that may be mounted read-only into the
+  RBee runtime. `config.json` is non-secret read-only; `credentials.json` and
+  server keys remain owner-only.
+- `client/`: raw tokens (local/tls token profiles) or client leaf certificate
+  and private key pairs, plus client trust `ca.crt`; distributed only through a
+  trusted management channel. Never mount `client/` into the RBee runtime or
+  browser profile.
+- `ca/`: lab CA certificate and signing key for TLS/mTLS profiles; never mount
+  `ca/` or `ca.key` into the RBee runtime.
+- `metadata.json`: non-secret generation metadata, IDs and relative paths.
+
+Each profile generates unique per-role token/certificate material and a fresh
+CA per mTLS/TLS generation. `credentials.json` contains exact token SHA-256
+digests of the token bytes (no trailing newline) or leaf certificate DER
+SHA-256 fingerprints; scopes are explicit:
+
+- Engine identity: `desktop.read`, `lease.manage`, `input.mouse`,
+  `input.keyboard`;
+- reader identity: `desktop.read`;
+- metrics-only identity: `metrics.read`.
+
+TLS/mTLS leaf validity is short (1 day default, 1–30 days allowed), server SAN
+includes IP `127.0.0.1` and `localhost`, server EKU is `serverAuth`, client EKU
+is `clientAuth`, and CA material is distinct from server keys. Raw tokens and
+private keys are never printed, passed on the command line, or placed in the
+non-secret config. Production deployments must instead use the platform's
+secret manager/mount mechanism with trusted local or supported mounted secret
+storage and coherent immutable generations; RBee validates regular files at
+startup and supports trusted restricted symlinks to regular files, but
+non-blocking descriptor opens do not make an untrusted or slow network
+filesystem safe.
+
+Credential lifecycle guidance:
+
+- Generations are immutable directories; do not overwrite an active credential
+  or key file in place or swap individual symlinks while an old process is
+  running or starting.
+- Treat the client token/private key as sensitive material for backup and
+  access control; deliver via the trusted management channel and never into
+  browser page context, logs, command arguments or container metadata.
+- Revocation is performed by replacing the complete mapping/trust generation
+  and restarting RBee. There is no hot reload, online revocation list or token
+  expiry field.
+- Retire old secret generations according to the incident/retention policy.
+  Deleting a file is not a cryptographic erasure guarantee for SSD/backup
+  copies; use platform media sanitisation where required.
+- Disable core dumps or ensure the supervisor/runtime protects memory dumps;
+  keep process logs bounded and secret-free.
+
+## Trust boundaries and threat model
+
+Assume the VDI lifecycle owner, Supervisor, trusted management client and RBee
+service identity are trusted. RBee is privileged relative to the X11 display
+(any process running RBee can inject input and query geometry/focus). Browser
+content, web pages and untrusted VDI processes are untrusted.
+
+- **One isolated display/VDI per RBee.** X11 is a shared trust domain: clients
+  authorised on the same X server can observe or inject other X11 input. RBee
+  API authentication, leases, focus guards and OS file permissions do not
+  isolate the browser from RBee if both share an X server or service UID. Do
+  not claim same-display isolation from a different UID or Xauthority cookie
+  alone; use a separate isolated display/VDI and, where feasible, a separate
+  browser UID and protected runtime/secret directories.
+- **Secrets.** Keep configuration, credentials, server keys and Xauthority
+  owner-only and read-only where applicable; keep client tokens, client keys,
+  CA signing keys and Xauthority out of browser documents, command-line
+  arguments, environment variables, image layers, logs and artifacts. RBee
+  is given only `DISPLAY` and `XAUTHORITY` paths in its runtime environment (in
+  addition to the explicit `-config` argument); do not inherit credential file
+  descriptors or secret environment variables into the browser or child
+  processes. Use `/run/rbee/secrets` or a trusted secret mount, not the browser
+  profile directory.
+- **Server/display authority.** The VDI owner creates the isolated X server
+  with an authenticated Xauthority and an owner-only socket. Do not use
+  `xhost +`, `-ac`, TCP X11, a global privileged cookie or a host
+  `/tmp/.X11-unix` mount. Xvfb creates a `0777` socket by default in the lab
+  fixture; the owned test harness hardens its exact per-display socket to
+  `0600`, and the launch helper refuses group/other-accessible sockets and
+  Xauthority files. A real VDI must create its socket/authority with equivalent
+  owner-only controls. The test-only Xvfb `-noreset` keeper connection is not a
+  production keepalive; production X servers keep their own deterministic
+  lifecycle.
+- **Management network plane.** The listener is loopback-only. A browser in the
+  same VDI network namespace could reach that loopback unless external network
+  policy/namespace separation denies it. Require an enforceable policy or
+  isolated VDI network namespace that denies untrusted browser access to the
+  management plane on all loopback aliases/IPv6 equivalents (`127.0.0.0/8`,
+  `::1`, including mapped/alternate forms); do not rely on CORS/CSP or browser
+  sandboxing for this control. Provide rules in the VDI platform, not by
+  modifying host firewall/services from this repository. If the platform
+  cannot enforce that separation, label the example lab-only and not production
+  eligible. Do not expose ports, proxies, tunnels or management credentials in
+  page scripts or third-party documents.
+- **Per-display ownership.** RBee's in-process lease protects one desktop from
+  another RBee client, not from a second RBee binary/process. The standalone
+  launcher `rbee-deploy launch` validates a canonical local `DISPLAY=:N`,
+  matching optional `-display :N`, owner-only real lock directory, owner-only
+  non-empty `XAUTHORITY`, owner-only X11 socket, explicit regular executable
+  and non-secret config, then acquires a non-blocking exclusive Linux `flock`
+  on a protected per-display lock file and clears `FD_CLOEXEC` so the lock
+  descriptor is inherited across `syscall.Exec` for the entire RBee process
+  lifetime. A second launch for the same display is refused even with a
+  different port or credentials; an independent display has an independent
+  lock; clean process exit releases the lock; the lock path is verified not to
+  change inode during acquisition and is never unlinked by the helper. The
+  launcher rejects display aliases (`localhost:N`, `:N.0`, leading zeros) and
+  mismatched display flags. Availability of the lock after a crash or SIGKILL
+  is **not** evidence that the display is healthy or safe to reuse: no PID is
+  killed, no stale-PID heuristic authorizes restart, and no automatic restart
+  or state marker silently clears a reset requirement. The trusted supervisor
+  or operator must require a reset/recreate of the isolated display and
+  Xauthority after a fault, non-zero/SIGKILL exit or unknown cleanup result.
+  Directly invoking `rbee` or another binary outside the trusted launcher and
+  supervisor bypasses this guard; the external manager must enforce one owner
+  per display.
+- **Supervisor and logs.** Supervisor control uses a restricted local Unix
+  socket with no inet HTTP server; logs are bounded/rotated and are diagnostic,
+  not authoritative delivery proof. Bounded log rotation and a trusted log
+  sink avoid unbounded disk consumption/backpressure; external timeouts must
+  still handle a stalled logger. Lifecycle/fault events are redacted and fixed
+  field; do not put secrets in commands/environment. Set core dump protection
+  and least capabilities/no privilege escalation on the service identity.
+
+## Bounded launcher and readiness helper
+
+`rbee-deploy launch` usage:
+
+```sh
+DISPLAY=:99 XAUTHORITY=/run/rbee/xauthority \
+  /opt/rbee/bin/rbee-deploy launch \
+    -binary /opt/rbee/bin/rbee \
+    -config /etc/rbee/rbee/config.json \
+    -lock-dir /run/rbee/locks \
+    -display :99
+```
+
+The helper validates material and then execs RBee with `-config` and the same
+PID/environment. It refuses before exec if display/socket/auth/config/material
+or lock directory is invalid, or if another live process holds the display
+lock. It prints only a bounded error line (no tokens/secrets) and returns
+non-zero. It does not start/restart RBee automatically, signal other processes
+or interpret lock availability as display health.
+
+`rbee-deploy wait-ready` demonstrates bounded startup/lifecycle classification
+without acting as a management service:
+
+```sh
+rbee-deploy wait-ready \
+  -url https://127.0.0.1:3000 \
+  -metrics-url https://127.0.0.1:3000/metrics \
+  -metrics-token-file /run/rbee/secrets/metrics.token \
+  -ca /run/rbee/client/ca.crt \
+  -cert /run/rbee/client/metrics.crt \
+  -key /run/rbee/client/metrics.key \
+  -timeout 10s -interval 200ms -request-timeout 2s \
+  -pid "$RBEE_PID"
+```
+
+Use `-metrics-token-file` for token profiles and `-ca`/`-cert`/`-key` for
+TLS/mTLS (a dedicated metrics/probe client certificate may be used; it is
+verified at TLS and must not be granted input/lease scopes merely to poll
+health). No token is accepted on argv; the metrics token is read from a
+protected owner-only bounded file. `-url` plaintext HTTP is accepted only for
+loopback hosts; redirects and response sniffing are not followed. Per-request
+timeouts, finite total deadline, monotonic elapsed measurement and optional PID
+liveness are enforced with small bounded reads and no wildcard host trust.
+`/healthz` and `/readyz` require no bearer; in mTLS the TLS transport still
+requires a verified client certificate. Health/readiness probes never add a
+lease or call native input.
+
+Exit/status contract:
+
+| Status | Exit | Meaning |
+|---|---|---|
+| `ready` | 0 | `/healthz` and `/readyz` both 200; only now may the trusted client start authenticated capability/identity/fresh-lease checks. |
+| `error` | 1 | Invalid arguments/material (URL, token file mode/contents, cert/key/CA, etc.) or terminal TLS validation failure. |
+| `unreachable` | 2 | Bounded deadline expired with pre-bind connection refusal, connection reset/timeout or blocked/saturated connection; not a desktop fault judgment. |
+| `faulted` | 3 | Reachable health 200, readiness 503, and authenticated metrics confirmed `state="faulted"`. |
+| `draining` | 4 | Reachable health/readiness plus metrics confirmed `state="draining"`. |
+| `process_exit` | 5 | PID liveness check observed the process gone. |
+| `unready` | 6 | Reachable health/ready/other bounded polling expired without a confirmed fault/drain state; a failed metrics scrape never by itself classifies desktop failure. |
+
+The helper distinguishes pre-bind unreachable, alive ready, TCP saturation
+(connection blocking/timeout), reachable faulted/draining and process exit; it
+does not busy-spin, retry native work or restart anything. Readiness 200 is
+only a gate; the client must still verify authenticated capabilities/identity
+and acquire a fresh lease. `rbee` opens its listener only after configuration,
+credentials/TLS and the serial startup probe succeed, so connection refusal
+during early startup is expected only while the owned process is alive and
+within the deadline.
+
+Normal stop is a trusted orchestration procedure, not a helper restart:
+
+1. stop scheduling and reconcile accepted request IDs while the original
+   process is alive; release the lease safely at a boundary;
+2. send `SIGTERM` once to the owned RBee process/PID (no broad process-group
+   signal unless the group is exclusively RBee-owned; `stopasgroup=false` and
+   `killasgroup=false` in the example);
+3. wait within the configured shutdown + cleanup budget plus overhead and
+   require exit status 0 before same-display replacement;
+4. if exit is non-zero/signal, cleanup is unconfirmed, or the process is
+   blocked/stuck, treat the display as quarantined: stop/escalate only the
+   owned RBee process after its deadline, verify it is actually gone, reset or
+   recreate the isolated display/Xauthority, and do not start a replacement
+   until that reset is confirmed. Unknown command effects remain unknown; never
+   retry uncertain input or forge an authoritative outcome after process death.
+   The shutdown path never calls the backend directly.
+
+## Supervisor example and preconditions
+
+`supervisord-rbee.conf.example` defines one `[program:rbee]` using
+`rbee-deploy launch` with explicit `-config`, protected lock directory and
+canonical display. It is a standalone example and does not modify
+`selenium-patches` or downstream CROWler files. It has:
+
+- `[unix_http_server] file=/run/rbee/supervisor.sock` with `chmod=0700` and no
+  `[inet_http_server]` (no public/internet control endpoint);
+- `[rpcinterface:supervisor]` with the standard
+  `supervisor.rpcinterface:make_main_rpcinterface` factory required by
+  Supervisor configuration docs;
+- `autostart=false`, `autorestart=false`, `startretries=0`, `startsecs=2` so
+  Supervisor neither starts RBee before the external display/ownership gate nor
+  auto-restarts it in a crash loop; `RUNNING` is a process state, not `/readyz`;
+- `stopsignal=TERM`, `stopwaitsecs=45` covering the default shutdown 30s +
+  cleanup 5s = 35s plus supervisor/exit overhead (adjust if configured budgets
+  are larger; never silently truncate the configured budget);
+- `stopasgroup=false`, `killasgroup=false` so signals apply only to the owned
+  RBee process, not the X server, browser or host; `rbee-deploy launch` keeps
+  the same PID via exec;
+- `directory=/opt/rbee`, `user=rbee`, bounded `stdout_logfile` rotation
+  (`5MB`, 3 backups), `redirect_stderr=true`, bounded Supervisor logs
+  (`10MB`, 3 backups), `umask=077`, and only non-secret `DISPLAY`/`XAUTHORITY`
+  environment paths.
+
+Directive names/semantics were checked against the official Supervisor
+configuration documentation (`[unix_http_server]`, `[rpcinterface:supervisor]`,
+`[program:x]` restart/start/stop/log/environment/user keys, `[supervisord]`
+bounds). The actual `supervisord`/`supervisorctl` binary is not installed in
+the D06 authoring environment, so real Supervisor parse/start/stop execution is
+BLOCKED for that environment; static directive/policy tests were run instead.
+On a target VDI with Supervisor installed, preconditions are:
+
+1. Create the dedicated unprivileged `rbee` service user/group and directories
+   `/opt/rbee/bin`, `/etc/rbee/rbee`, `/run/rbee/locks` (`0700` owned by
+   `rbee`), `/var/log/rbee`, and a protected secret mount (runtime only; never
+   mount client keys/CA signing key). Do not change the user's host services
+   from this repository; an operator applies these steps explicitly.
+2. Install verified `rbee` and `rbee-deploy`, the chosen strict config and
+   runtime secret generation; create/verify the isolated display/Xauthority
+   and hardened owner-only socket; ensure only one owner and no auto-start
+   before the gate.
+3. Review paths/users in a copy of `supervisord-rbee.conf.example`, place it in
+   the VDI's service config location (not the host default without review), and
+   run Supervisor's configuration check/foreground start for that isolated VDI
+   only. Start/stop one program explicitly (`supervisorctl -c ... start rbee`
+   / `stop rbee`), then use `wait-ready` and authenticated SDK checks. Verify
+   `supervisorctl` exit status and process log/exit code; do not treat
+   Supervisor `RUNNING` or `/healthz` 200 as desktop readiness.
+4. On stop, allow the full `stopwaitsecs`; if the process must be killed after
+   the deadline, restart only after VDI display/Xauthority reset/recreation.
+   Do not run a `while true` wrapper or blind restart policy. For containers,
+   forward `SIGTERM` through the entrypoint PID (the helper execs RBee) and
+   preserve exit status; no host port or host X mount.
+
+## Safe sequential rotation and rollback
+
+This replaces the old unsafe overlapping rotation instructions. Same-display
+replacement is a sequential maintenance window, not a rolling overlap. A
+different listener port does not make concurrent native control of one display
+safe, and in-process leases do not coordinate separate processes.
+
+1. **Pre-stage a complete immutable generation.** Provision a new config +
+   credentials + certificate/key/CA generation in a separate protected
+   directory, using the lab script in tests/labs or the platform secret
+   manager in production. Validate strict syntax, modes/ownership, cert-key
+   pair, certificate SAN/EKU/trust chain, token/certificate fingerprints and
+   client compatibility with actual loaders/SDK/OpenSSL checks, without
+   starting a second RBee on the same display. Plan client updates, downtime,
+   revocation window and rollback before starting. Never mix per-file
+   generations, overwrite active files in place, or swap symlinks while the
+   old process is still running or reading startup material.
+2. **Freeze and stop the old owner.** Stop scheduling new commands for that
+   display; reconcile already accepted request IDs while the original process
+   is still available; release the lease safely at a boundary; persist only
+   necessary redacted operational state. Do not retry ambiguous input. Stop the
+   old service with bounded `SIGTERM` and confirm process exit and status 0. If
+   exit is abnormal/signalled or cleanup is unconfirmed, mark reset required
+   and reset/recreate the isolated display and Xauthority before any
+   replacement. A cleanly confirmed worker may permit planned reuse of the
+   same healthy display; uncertain external state may not.
+3. **Select the staged generation and start one replacement.** With the old
+   process confirmed gone, switch the trusted Supervisor/config path atomically
+   to the entire staged generation while preserving one canonical per-display
+   lock and its protected namespace. Start exactly one replacement from the
+   verified binary/config/material via the launcher; RBee reads files only at
+   startup (no hot reload). Run bounded readiness and TLS checks, then verify
+   authenticated `Capabilities`, fresh instance/desktop identity and a fresh
+   lease binding. Switch clients to the new generation credentials; confirm
+   old tokens/certificate mappings are revoked and old leases/focus
+   tokens/outcomes are missing on the new instance. No commands may be sent
+   until readiness and new ownership are verified.
+4. **Failure/rollback.** On startup or qualification failure, stop the failed
+   replacement, verify no old/new overlap, quarantine/reset the display if
+   state is uncertain, and roll back only to a known-safe pinned
+   binary/config/generation compatible with current credential revocation and
+   trust. Never resurrect a compromised/revoked credential just to restore
+   service; stage fresh compatible material if needed or remain unavailable.
+   Never fall back to legacy unauthenticated/v1, weakened TLS, a public bind
+   or automatic replay. Keep a protected non-secret audit of generation,
+   version, time and outcome. The operational controller is responsible for
+   revoking old credentials across all clients and avoiding races with
+   concurrent deployments; do not automate production rotation/reset from lab
+   scripts.
+
+The D06 lab tests exercise both token and mTLS sequential rotation/rollback on
+owned Xvfb displays: old tokens/certificates are denied, new credentials
+succeed, an attempted overlap launch is refused by the per-display lock,
+invalid replacement generations fail closed before listening, rollback uses
+only the known-safe non-revoked generation, fresh process identities/leases/
+outcomes are checked and no secret appears in logs. These tests are lab
+evidence, not production automation.
+
+## Capacity, sizing and telemetry
+
+Defaults are in [../docs/configuration.md](../docs/configuration.md); derive
+deployment capacity from the actual configured values, not only rate limits.
+
+- Accepted TCP connections: `server.max_connections` default 128, legal
+  1..4096, counted across TLS handshaking, idle keepalive, active and slow
+  sockets, independent of handler concurrency. Native and control
+  `server.max_concurrent_requests` defaults are 64 each; optional scrape
+  handler slots are 2. Queue capacity default 16 with one serial native worker.
+  Default TLS handshake bound is the minimum positive of `read_header_timeout`,
+  `read_timeout` and `write_timeout` (default 5s); default idle keepalive is
+  30s; read timeout default 10s, write timeout 45s. Budget persistent client
+  and monitor connections and limited keepalive; health/control do not bypass
+  raw TCP saturation.
+- Native work is weighted: each non-scroll command costs 1, scroll costs one
+  unit per wheel detent, guarded single-step adds 1, guarded targeted
+  click/right-click adds 2, geometry/focus reads cost 1. A batch is admitted
+  atomically as its total cost. With default max batch 32 and scroll magnitude
+  10, a worst-case all-scroll batch costs 320 units, exceeding default
+  per-principal burst 32/global burst 100; that batch is deliberately rejected
+  whole with 429. Size `rate_limit.burst`/`global_burst` for the intended job
+  mix or lower max scroll/batch limits; never silently split or replay an
+  ambiguous batch.
+- Outcome registry default capacity 4096 records and retention 5 minutes after
+  close/completion; live-lease records are protected. At 10 unique admitted
+  jobs/s a single long lease fills it in ~409.6s; multiple recently closed
+  leases also consume capacity. Size `execution.outcome_capacity` from peak
+  live-lease unique request IDs + retained earlier leases + margin, rotate
+  leases deliberately at safe boundaries, and watch
+  `rbee_outcome_registry_records` / `rbee_outcome_registry_capacity`. Capacity
+  backpressure is `503` with `Retry-After: 1` before side effects; never
+  disable dedup to reclaim space.
+- Default lease duration 60s exceeds default max command timeout 30s; renew
+  early without unbounded retries. Default SDK timeout 20s vs effective command
+  timeout 10s (max configured 30s); release upper bound is
+  `execution.command_timeout + execution.cleanup_timeout + 100ms` (default
+  15.1s). Distinguish client/transport deadlines from authoritative executor
+  outcomes; reconcile via outcomes, do not infer no side effect.
+- Supervisor shutdown/wait budget default 35s plus overhead; the example uses
+  `stopwaitsecs=45`. Increase it when configured shutdown/cleanup budgets grow;
+  do not silently truncate budgets.
+- Monitor actual fixed metrics (labels are fixed; no dynamic secret IDs):
+  `rbee_outcome_registry_records`, `rbee_outcome_registry_capacity`,
+  `rbee_executor_active_job`, `rbee_executor_queue_depth`,
+  `rbee_executor_job_worker_duration_seconds`,
+  `rbee_executor_job_admission_to_terminal_seconds`,
+  `rbee_admission_denials_total`, `rbee_lease_ownership_state`,
+  `rbee_desktop_observation_known`, `rbee_executor_faults_total`, and the
+  handler-slot/TCP gauges documented in [../docs/metrics.md](../docs/metrics.md).
+  Keep semantics: aggregates are monitoring signals, not audit/delivery proof.
+- Use a dedicated `metrics.read` principal with the same desktop grant; scrape at
+  a modest interval with jitter (for example 30s) and bounded exponential
+  backoff on connection/429/5xx failures. Do not scrape in a tight loop; a
+  failed scrape never classifies a desktop as faulted. Scrape budgets are
+  independent of native work (2/s burst 2 per principal, 5/s burst 5 global,
+  2 handler slots). Transport/connection failures are handled with bounded
+  backoff; no automatic retry of uncertain commands.
+- Fleet bandwidth estimate using the fixed D05-R schema: typical payload
+  ~97,478 bytes (51 families, 1,220 series, 1,322 lines; defensive limit
+  256 KiB, max fixed width 120,339 bytes). For N VDIs scraping every T seconds
+  with no compression: typical `≈ 97.5 kB × N / T`, worst-case fixed width
+  `≈ 120.3 kB × N / T` (e.g. 100 VDIs at 30s: ~325 kB/s typical, ~401 kB/s
+  worst-case; 1000 VDIs at 30s: ~3.25 MB/s typical, ~4.01 MB/s worst-case
+  before protocol overhead). Collector cardinality is ~1,220 series/target plus
+  external metadata. The historical 19.8ms local average scrape time is a small
+  experiment, not a universal latency promise. Logs and authoritative outcomes
+  remain the reconciliation path, not metrics.
+
+## Deployment acceptance checklist and current limits
+
+Before any VDI deployment is approved:
+
+- [ ] verified source revision/patch SHA-256 and manifest; Go 1.26.11,
+      `GOTOOLCHAIN=local`, unchanged module/tool pins; native build and `ldd`
+      closure verified on matching runtime (or container recipe built and
+      smoked with immutable inputs);
+- [ ] isolated per-VDI generation/config/secrets with owner-only modes and
+      ownership, no raw secrets in repo/artifacts/argv/env/logs/image layers;
+      CA signing key/client material excluded from runtime mount;
+- [ ] strict loaded config with loopback host, `allow_remote:false`,
+      `api.enable_v1:false`, explicit desktop ID, metrics off unless dedicated
+      grant;
+- [ ] owned authenticated X11 display with restricted socket/Xauthority;
+      no host X socket, host display, TCP X11, `xhost +`/`-ac`; separate
+      browser/RBee identities where feasible and enforced network-plane
+      separation from browser to management loopback; if not feasible, mark
+      lab-only/not production eligible;
+- [ ] single-owner supervisor/launch guard verified, no automatic restart or
+      startup retry, bounded logs/control socket, signal/exit-status
+      propagation and shutdown budget >= configured drain+cleanup;
+- [ ] bounded readiness and TLS/mTLS identity checks, authenticated
+      capabilities/identity/fresh lease, no commands before readiness and new
+      ownership;
+- [ ] sequential token/mTLS rotation and rollback procedure tested in the lab;
+      no overlapping same-display replacement, no in-place active credential
+      overwrite, no revoked credential resurrection;
+- [ ] capacity/outcome/rate/connection budgets sized for workload, dedicated
+      metrics scraper, backoff and fleet bandwidth planned;
+- [ ] known risk review: Go 1.26.11 deferred advisories GO-2026-7052/7051/7049
+      (fixed in Go 1.26.12; report govulncheck exit 3, not a clean scan),
+      RobotGo mid-CGO display loss can terminate the process and requires
+      supervisor reset, X11 shared-display trust limitation, no arm64 native
+      qualification, no real browser/VDI qualification, real Supervisor parse/
+      start/stop and container/image/layer scan evidence recorded separately
+      where available;
+- [ ] maintainer review of the published increment and successor CI on the
+      published SHA before D07; baseline CI is not candidate CI; no commit/
+      push/merge/tag or production deployment is performed by this repository
+      task.
+
+Current D06 delivery status is **local evidence only; publication pending and
+external gates open**. Real arm64 CGO execution, real browser/VDI
+qualification and external CodeQL are D07/external gates (not executed here),
+downstream CROWler changes are D08 (not made here), and production remote
+activation remains disabled and requires explicit future approval.

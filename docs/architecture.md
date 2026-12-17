@@ -20,6 +20,11 @@ Non-goals in this revision:
 - Unicode text expansion.
 - Remote management over an untrusted network.
 - Distributed leases or cross-replica deduplication.
+- A production PKI/secret manager, host installer or generic supervisor daemon.
+
+Standalone deployment helpers (`cmd/rbee-deploy`, `internal/deployment` and
+`deploy/`) wrap the same RBee binary and API; they do not add routes or a
+management service.
 
 ## Process context
 
@@ -57,6 +62,9 @@ the executor's serial worker.
 | Component | Responsibility |
 |---|---|
 | `cmd/rbee` | Process composition, configuration, credentials, TLS, signals and lifecycle |
+| `cmd/rbee-deploy` | Standalone bounded launch guard (`flock` inherited across `exec`) and startup/lifecycle readiness helper; not a management service |
+| `internal/deployment` | Canonical display/lock/socket validation and bounded readiness/TLS/mTLS classification used by deployment examples and tests |
+| `deploy/` | Build/container recipes, config examples, lab provisioning, Supervisor example and deployment threat/sizing/rotation documentation |
 | `internal/server` | HTTP routes, admission, authentication, authorization, response mapping and audit events |
 | `internal/executor` | Queue, leases, request deduplication, deadlines, focus state/tokens, periodic idle probe scheduling, fault state, outcome publication and per-instance metric accounting |
 | `internal/metrics` | Fixed-schema per-instance collector and bounded Prometheus text exposition 0.0.4 renderer (no global singleton state) |
@@ -308,8 +316,16 @@ RBee keeps all state in memory:
 - fault state.
 
 There is no database, message broker or external queue. A restart clears all of
-it. Credentials and TLS material are read from files at startup; rotation is
-restart-based.
+it. Credentials and TLS material are read from files at startup; rotation is a
+sequential maintenance-window restart procedure (see
+[../deploy/README.md](../deploy/README.md)), never a hot reload or overlapping
+same-display replacement.
+
+The cross-process per-display ownership guard is external host-local state: a
+protected Linux lock file held via `flock` inherited across `exec` by the
+trusted `rbee-deploy launch` helper. RBee's in-process lease is not a
+cross-process display mutex. Lock availability after a crash is not health
+evidence; trusted orchestration owns reset/recreate before restart.
 
 ## Trust boundaries
 
@@ -318,9 +334,12 @@ restart-based.
 | Management client to HTTP | Bounded accepted TCP connections, TLS minimum-version policy, authentication profile, desktop/action/material scope authorization, lease ownership, request IDs, rate/work/control/scrape admission; optional `/metrics` requires explicit `metrics.read` and exposes only fixed aggregate schema |
 | Metrics scrape principal to `/metrics` | Active security profile, explicit `metrics.read` scope plus desktop grant, dedicated small scrape rate/concurrency budget, no lease/native/work/request side effects, fixed labels with no secrets/IDs/paths/raw errors |
 | Executor and metrics to logs/exposition | Fixed fields and enumerated labels; lifecycle/fault events only on transitions; metric render after releasing executor locks; redacted error classes only |
-| Browser page to management port | Loopback-only listener, no CORS enablement, credentials never placed in page context; SDK supplied HTTPClient/transport is a trusted boundary |
-| RBee to X11 | One isolated display per service, XTEST input, supervisor fencing |
-| VDI supervisor to RBee | Readiness, fault state, exit status, graceful shutdown |
+| Browser page to management port | Loopback-only listener, no CORS enablement, credentials never placed in page context; external VDI/namespace network policy must deny browser access to management loopback (including IPv6/aliases); SDK supplied HTTPClient/transport is a trusted boundary |
+| RBee to X11 | One isolated display per service, XTEST input, owner-only Xauthority/socket, supervisor fencing; X11 is a shared trust domain |
+| VDI supervisor/owner to RBee | Restricted local control, no auto-restart/startup retry before ownership gate, bounded term/stop budget, signal/exit-status propagation, reset/recreate after fault or signalled exit |
+| Deployment launcher to display | Canonical `DISPLAY=:N`, owner-only socket/auth/lock directory, protected non-blocking per-display `flock` inherited across exec; no stale-PID killing; direct `rbee` start bypass is prevented by trusted orchestration only |
+| Credential/lifecycle provisioning | Protected immutable generations, owner-only modes/ownership, separate runtime vs client/CA material, no secrets in argv/env/logs/image layers; lab helper is not production PKI; restart-based sequential rotation/rollback |
+| Container/VDI runtime | Unprivileged UID, matching ABI shared libraries, no published ports/privileged mode/host X socket/Docker socket, read-only config/secret mounts, bounded logs/core dumps |
 | Credential files | Restricted permissions, descriptor `fstat` validation, bounded reads, strict parsing, token digests rather than tokens |
 | Logs | Fixed-field audit events; no payloads, focus tokens, raw window IDs, bearer/private-key material, typed text or raw backend errors |
 

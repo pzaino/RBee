@@ -1,0 +1,21 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 3000,
+    "allow_remote": false
+  },
+  "security": {
+    "mode": "local_token",
+    "credentials_file": "/run/rbee/secrets/credentials.json"
+  },
+  "desktop": {
+    "id": "vdi-example-local",
+    "probe_interval": "15s"
+  },
+  "api": {
+    "enable_v1": false
+  },
+  "observability": {
+    "enable_metrics": false
+  }
+}

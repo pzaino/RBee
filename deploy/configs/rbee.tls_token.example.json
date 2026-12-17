@@ -1,0 +1,23 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 3000,
+    "allow_remote": false
+  },
+  "security": {
+    "mode": "tls_token",
+    "cert_file": "/run/rbee/secrets/server.crt",
+    "key_file": "/run/rbee/secrets/server.key",
+    "credentials_file": "/run/rbee/secrets/credentials.json"
+  },
+  "desktop": {
+    "id": "vdi-example-tls",
+    "probe_interval": "15s"
+  },
+  "api": {
+    "enable_v1": false
+  },
+  "observability": {
+    "enable_metrics": false
+  }
+}

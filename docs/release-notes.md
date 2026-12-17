@@ -145,11 +145,56 @@ published artifact associated with this workspace.
   per actual transition, never include raw backend errors/secrets, and emit no
   per-tick log for successful idle probes. See
   [supervisor-runbook.md](supervisor-runbook.md).
-- Added deterministic, race and loopback/TLS/mTLS tests for fixed metrics
-  schema and counts, scrape auth/scope/admission/redaction, D05-A zero-charge
-  regression, idle probe skip/single-flight/current-update/fault/cooperative
-  cancellation/logging, config strictness and repeated-scrape descriptor/
-  goroutine stability.
+- Deterministic, race and loopback/TLS/mTLS tests for fixed metrics schema and
+  counts, scrape auth/scope/admission/redaction, D05-A zero-charge regression,
+  idle probe skip/single-flight/current-update/fault/cooperative cancellation/
+  logging, config strictness and repeated-scrape descriptor/goroutine
+  stability.
+
+### Deployment and credential isolation
+
+- Added `deploy/`: verified native host build recipe (`build.sh`), immutable
+  linux/amd64 container recipe (`Dockerfile`, `build-container.sh`, exact APK
+  package lock), strict loopback config examples for `local_token`, `tls_token`
+  and `mtls`, lab-only ephemeral provisioning (`provision-lab.sh`), and a
+  Supervisor example (`supervisord-rbee.conf.example`). The container uses
+  pinned Alpine 3.20 musl digests, the checksum-verified official Go 1.26.11
+  archive, unprivileged UID 10001, no EXPOSE/port publication and no runtime
+  download/build toolchain.
+- Added `cmd/rbee-deploy` and `internal/deployment`: a small bounded readiness/
+  lifecycle helper (`wait-ready`) with finite monotonic deadlines, per-request
+  timeouts, PID liveness, verified TLS/mTLS and distinct exit statuses for
+  ready/unreachable/faulted/draining/process exit/unready/setup error, plus a
+  cross-process per-display launch guard (`launch`) using canonical `:N`
+  display validation, owner-only Xauth/socket/lock directory and a protected
+  non-blocking exclusive `flock` inherited across `syscall.Exec`. Lock
+  availability after a crash is explicitly not health evidence; no stale-PID
+  kill or automatic restart is provided.
+- Added lab provisioning secrets generation with protected `0700`/`0400`
+  generations, per-role unique tokens or short-lived TLS/mTLS CA/leaf keys with
+  correct SAN/EKU/CA-key separation and fingerprint/digest mappings, strict
+  owner/mode/parent validation, fail-closed bad material handling and no raw
+  secret in output, argv, environment or logs. `deploy/README.md` documents
+  trust boundaries, same-X11-display responsibility, network separation,
+  secret lifecycle/revocation/retention, capacity/fleet sizing/metrics
+  budgets, Supervisor preconditions and the safe sequential token/mTLS
+  rotation and rollback procedure that replaces the previous unsafe overlapping
+  rotation text in `operations.md`/`security.md`.
+- Added unit/lab tests for config examples, provisioning profiles and failure
+  paths, launch guard/alias cases, readiness classification, Supervisor/Docker
+  asset security policy, two real owned authenticated Xvfb VDI identities with
+  separate credentials/leases/metrics/role isolation, token and mTLS sequential
+  rotation/rollback, invalid replacement fail-closed, idle display-loss/reset/
+  kill lifecycle, idle probe leaving pointer/focus/event stream unchanged,
+  repeated build/start/stop/rotation cycles with FD/goroutine/temp/lock cleanup,
+  untrusted-UID credential denial and cross-namespace loopback isolation.
+- Historical D05/D05-R evidence tables remain unchanged; restored original D05
+  T01–T32 and D05-R R01–R15 reconciliation is appended in
+  `release-validation.md`. D06 is local evidence only: successor CI and
+  publication are pending; real Supervisor parse/start/stop in the authoring
+  environment, real arm64 CGO, real browser/VDI qualification and external
+  CodeQL remain blocked/external gates, and Go 1.26.11 advisories remain
+  deferred.
 
 ## Breaking changes
 
@@ -361,11 +406,23 @@ capacity is backpressure, not permission to disable deduplication.
   handled the scroll. Cancellation is observed between detents, not inside a
   RobotGo wheel call; a partial scroll is not counted as a completed logical
   command.
-- `staticcheck` and `shellcheck` are clean; `govulncheck` reports three
+- `staticcheck` and `shellcheck` are clean (`staticcheck 2026.2.2/0.8.2` and
+  ShellCheck 0.10.0 were invoked from their explicit local tool paths because
+  they were not on the default PATH); `govulncheck` reports three
   standard-library findings fixed only in Go 1.26.12, deferred until
-  coordinated CROWler migration.
-- GitHub CI, arm64 CGO-native input and a real VDI native fixture were not
-  executed in the final validation environment.
+  coordinated CROWler migration. The scanner result is exit 3 with only
+  `GO-2026-7052`/`GO-2026-7051`/`GO-2026-7049`, not a clean-scan claim.
+- GitHub CI, arm64 CGO-native input, a real VDI/browser native fixture,
+  external CodeQL, actual Supervisor execution where Supervisor is not
+  installed, and production image layer/secret scanning were not executed or
+  were environment-dependent in the final validation environment and are
+  recorded as blocked/external gates, not inferred passes.
+- The D06 deployment/credential-isolation increment are local examples/tests
+  and evidence, not deployment approval. The per-display lock launcher does not
+  prevent direct invocation of `rbee` outside trusted orchestration; display
+  reset after fault/SIGKILL remains a trusted supervisor/operator gate. Real
+  remote activation stays disabled and requires explicit future approval and
+  D07 qualification.
 
 ## Upgrade checklist
 
@@ -376,13 +433,26 @@ capacity is backpressure, not permission to disable deduplication.
 4. Decide whether legacy v1 routes must remain enabled.
 5. Ensure the client acquires a lease, sends the lease header and optionally
    sends request IDs.
-6. Keep the management port on loopback.
-7. Start the service under a supervisor that observes readiness and exit status.
-8. Verify `/readyz`, lease acquisition, geometry, focus capabilities and a
+6. Choose a validated deployment config example and keep the management port
+   private on loopback; do not enable remote listeners.
+7. Provision per-VDI/per-role secrets in protected immutable generations; keep
+   client material and CA signing keys off the RBee runtime mount.
+8. Start one process per isolated display through the trusted per-display
+   launch guard/Supervisor example with automatic restart/startup retry
+   disabled; `RUNNING` is not readiness.
+9. Use bounded readiness/TLS/mTLS verification, then verify authenticated
+   capabilities, fresh instance/desktop identity, lease acquisition and a
    non-destructive command before resuming automation.
-9. Size `server.max_connections` and `server.write_timeout` for the deployment;
-   keep secret files on trusted local restricted paths.
-10. On any fault or non-quiescent shutdown, reset the display/VDI before reuse.
+10. Size connections/handlers/queue, weighted work bursts, outcome registry,
+    timeouts and Supervisor stop budget from the actual deployment profile;
+    scrape metrics only with a dedicated `metrics.read` principal and backoff.
+11. Follow the sequential maintenance-window rotation/rollback procedure in
+    [../deploy/README.md](../deploy/README.md); never overlap same-display
+    processes or overwrite active credential files in place.
+12. On any fault, abnormal/signalled exit or non-quiescent shutdown, treat the
+    display as quarantined, verify the old process is gone and reset/recreate
+    the isolated display/Xauthority before replacement; lock availability alone
+    is not reset evidence.
 
 ## Documentation
 

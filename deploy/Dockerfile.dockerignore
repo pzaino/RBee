@@ -1,0 +1,16 @@
+# Build-context hygiene for deploy/Dockerfile (BuildKit per-Dockerfile ignore).
+.git
+.github
+bin
+*.out
+*.test
+coverage*
+**/*.key
+**/*.crt
+**/*.pem
+**/*.token
+**/credentials.json
+**/Xauthority
+**/.env
+evidence
+deploy/lab*

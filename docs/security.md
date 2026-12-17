@@ -120,7 +120,11 @@ read through the same validated descriptors before parsing; PEM material is
 size-bounded. Public certificate/CA permissions remain separate from the
 private-key and credential permission rules. Ordinary regular files on network
 filesystems remain subject to filesystem availability; provisioning should use
-trusted local mounts. Rotation remains restart-based.
+trusted local or supported restricted mounted storage. Rotation is restart-based
+and uses the sequential maintenance-window procedure in
+[../deploy/README.md](../deploy/README.md), never an overlapping start on one
+display. Never place client tokens/private keys, CA signing keys or shared
+Xauthority cookies in the RBee runtime mount or browser profile.
 
 Duplicate `Authorization`, `X-RBee-Lease-ID` or `X-RBee-Request-ID` headers are
 rejected rather than selecting one value. This prevents ambiguous identity or
@@ -380,21 +384,73 @@ protocol versions.
 
 ## Rotation and revocation
 
-The credentials file is read at startup; there is no hot reload.
+The credentials file, certificate mappings, trust roots and TLS key pairs are
+read at startup; there is no hot reload, online revocation list or token-expiry
+field. Rotation is a sequential maintenance-window operation, not a rolling
+same-display replacement:
 
-To rotate a token:
+1. pre-stage and validate a complete immutable generation in protected separate
+   paths using strict loaders/SDK/OpenSSL (never start a second RBee on the
+   display, never mix per-file generations or overwrite active files in place);
+2. freeze scheduling, reconcile accepted request IDs while the original process
+   is alive, release the lease safely, stop the old process with bounded
+   `SIGTERM` and require confirmed exit status 0; if abnormal/unconfirmed,
+   quarantine the display and reset/recreate it plus Xauthority before reuse;
+3. with the old process gone, switch the trusted supervisor/config path
+   atomically to the entire staged generation, preserve one canonical per-display
+   owner lock, start one replacement and verify readiness, TLS/mTLS,
+   authenticated capabilities/fresh instance/fresh lease; revoke old tokens and
+   certificate mappings for clients;
+4. on failure stop the replacement, verify no overlap, quarantine if uncertain
+   and roll back only to known-safe pinned material compatible with current
+   revocation/trust (or remain unavailable). Never resurrect compromised/revoked
+   credentials or fall back to unauthenticated/v1/weak TLS/public bind/replay.
+   Keep protected non-secret generation/audit records and retire old secrets
+   per retention policy (deletion is not a cryptographic erasure guarantee).
 
-1. add a new principal with a new token digest, or replace the existing
-   principal's digest;
-2. restart the service;
-3. distribute the new token through the trusted management channel;
-4. remove the old principal or digest and restart again.
+The operational controller owns client revocation coordination and avoiding
+concurrent deployment races. Lab tests exercise sequential token and mTLS
+rotation/rollback; production automation is not provided. Full steps, threat
+model and examples are in [../deploy/README.md](../deploy/README.md).
 
-To revoke a token, remove its principal from the file and restart. Certificate
-mappings and trust roots follow the same restart-based model; replacing
-`ca_file` or a `certificates` entry requires a restart. A process restart
-terminates existing connections; there is no separate token-expiry or
-online-revocation mechanism yet.
+## Deployment isolation and trust boundaries
+
+The trusted VDI lifecycle owner, Supervisor, launch helper and management
+client are trusted; browser/web content, web pages and untrusted VDI
+processes are not. RBee is privileged relative to its X11 display. The display
+and VDI boundary is the real isolation boundary: X11 has no per-client input
+isolation, so any client authorised on the same X server can observe/inject
+input. RBee API authentication, leases, focus guards and owner-only files do
+not provide same-display isolation between a browser and RBee; use one isolated
+display/VDI per RBee and, where feasible, a separate browser UID and protected
+runtime/secret directories. Do not claim isolation from UID/Xauthority alone.
+
+The owned X server must use an authenticated Xauthority with an owner-only
+socket and no global access (`xhost +`, server `-ac`, TCP X11, host
+`/tmp/.X11-unix` mount or host `DISPLAY` are prohibited). The management
+listener remains loopback-only; browser-to-management separation must be
+enforced by VDI/network policy or namespace separation covering all loopback
+aliases (including IPv6), not by CORS/CSP or browser sandboxing. No proxy/tunnel
+or published port may bridge the browser plane to management. If the platform
+cannot enforce route/namespace separation, treat the example as lab-only and
+not production eligible. See [../deploy/README.md](../deploy/README.md) for the
+complete trust model and topology checklist.
+
+Because RBee's in-process lease is not a cross-process display mutex, the
+standalone launcher `rbee-deploy launch` enforces one canonical display owner
+with a protected per-display Linux `flock` inherited across `syscall.Exec`,
+after validating owner-only Xauthority/socket/lock directory/binary/config and
+canonical `DISPLAY=:N` (no aliases/leading zeros/mismatched flag). A lock being
+available after a crash or SIGKILL is not health evidence: no stale-PID killing
+or auto-restart is provided; trusted orchestration must quarantine and reset the
+display/Xauthority before replacement. Directly starting `rbee` outside the
+trusted launcher/supervisor bypasses this guard. Supervisor control must stay
+a restricted local Unix socket with no inet endpoint, automatic start/restart
+disabled, signals scoped to the owned RBee process and stop budget covering
+configured drain+cleanup+overhead. Use bounded rotated logs, core-dump
+protection and least capabilities; logs/metrics are not authoritative delivery
+evidence. Credentials/provisioning, lifecycle/revocation/retention and
+least-privilege guidance are in [../deploy/README.md](../deploy/README.md).
 
 ## Desktop lease safety
 
@@ -569,8 +625,12 @@ cancellation retains its typed outcome.
   loss can still terminate the process and requires supervisor recovery.
 - An execution timeout after native input has begun does not prove that no side
   effect occurred. Clients must not automatically retry ambiguous commands.
-- Token and certificate mapping rotation/revocation are restart-based; there is
-  no hot reload or token-expiry field.
+- Credential/TLS mapping rotation/revocation are restart-based with the
+  sequential maintenance-window procedure in
+  [../deploy/README.md](../deploy/README.md); there is no hot reload, overlap
+  on one display or token-expiry field. Secret lifecycle/retention and lab
+  provisioning are deployment-helper concerns, not a production PKI service.
+  Deletion of old files is not a cryptographic erasure guarantee.
 - Client certificate chain and expiry are enforced by TLS. `pkg/client` verifies
   the server against system roots or a configured CA and can present a client
   certificate for mTLS.
@@ -587,6 +647,16 @@ cancellation retains its typed outcome.
   `WithLease` returns a bound copy rather than mutating a shared client. It does
   not renew leases automatically; callers must renew before expiry or handle
   `409 lease_expired`.
-- The service must remain loopback-only and is not a production security
-  boundary or a network-accessible desktop controller until a separately
-  reviewed remote activation and later deployment gates are complete.
+- The service remains loopback-only and is not a production security boundary
+  or network-accessible desktop controller until a separately reviewed remote
+  activation and later deployment gates (including D07 qualification) are
+  complete. The D06 deployment examples/launch guard/supervisor recipe are
+  local evidence, not deployment approval; real arm64 CGO execution, real
+  browser/VDI qualification, external CodeQL, actual Supervisor execution
+  where unavailable, and image layer/secret scanning must be recorded as
+  BLOCKED or separately verified rather than inferred. Known Go 1.26.11
+  standard-library advisories `GO-2026-7052`, `GO-2026-7051` and `GO-2026-7049`
+  remain deferred until coordinated Go 1.26.12/CROWler migration; the scanner
+  is not a clean-scan claim. RobotGo mid-CGO display loss can still terminate
+  the process and requires supervisor reset; no in-process recovery or native
+  retry exists.

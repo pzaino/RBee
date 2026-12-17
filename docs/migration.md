@@ -130,6 +130,21 @@ dedicated metrics scraper principal when the optional endpoint is enabled; it
 does not imply command or lease rights and requires the configured desktop
 grant.
 
+Keep credentials per-VDI and per-role rather than sharing one global secret.
+The `deploy/provision-lab.sh` helper and `deploy/configs/*.example.json` files
+demonstrate protected local lab provisioning with separate runtime/client/CA
+material; they are not a production PKI or secret manager. In production use
+the platform secret manager with protected immutable generations and trusted
+local/mounted storage. Rotation/revocation is restart-based using the
+sequential maintenance-window procedure in
+[../deploy/README.md](../deploy/README.md): stage and validate a complete new
+generation, reconcile/stop the old owner with confirmed exit 0 (or reset the
+display/Xauthority if abnormal), switch the whole generation atomically, start
+one replacement with the per-display lock, verify readiness/TLS/fresh
+identity/lease, and revoke old material; never overwrite active files in place,
+start an overlapping process on the same display, or resurrect compromised
+credentials.
+
 ## API migration
 
 ### 1. Enable authentication and a desktop grant
@@ -326,31 +341,65 @@ integration. Legacy clients do not need focus guards to remain compatible on v1;
 The downstream checklist is:
 
 - pin the RBee revision instead of cloning an unpinned branch;
-- build with Go 1.26.11 and verified archives;
-- copy the full source tree including `internal/`, `pkg/` and configuration
-  examples;
-- install `bin/rbee` and invoke it with an explicit config, `DISPLAY` and
+- build with Go 1.26.11 and verified archives using the complete source tree
+  (including `internal/`, `pkg/`, `cmd/`, `deploy/`, `docs/` and module files)
+  or the pinned `deploy/build.sh`/container recipe;
+- install both `rbee` and `rbee-deploy`, invoke RBee through the trusted
+  per-display `rbee-deploy launch` guard under one process per isolated display,
+  and use `rbee-deploy wait-ready` with explicit `-config`/`DISPLAY`/
   `XAUTHORITY`;
-- provide restricted credentials and, for TLS, certificates;
+- provision separate per-VDI/per-role credentials in protected generations
+  (lab script only for labs; platform secret manager for production) with
+  restricted runtime mounts and client/CA material kept off the RBee runtime;
+- start from the strict validated loopback examples in `deploy/configs/` and
+  keep `server.allow_remote:false`, `api.enable_v1:false`, explicit desktop ID
+  and metrics opt-in; remote activation remains refused and is a separate
+  future approval;
+- use an owned authenticated X11 display with owner-only socket/Xauthority and
+  no host X mount/display, `xhost +`, `-ac` or TCP X11; isolate browser and RBee
+  identities where feasible and enforce VDI/namespace network separation from
+  browser traffic to management loopback (including IPv6/aliases);
 - acquire leases and send request IDs from the Engine, not browser page context;
 - remove browser-originated XHR to the management port;
-- keep the management port private;
-- reset the display/VDI after a faulted or non-quiescent shutdown;
+- keep the management port private; no published ports, proxies/tunnels or
+  host networking;
+- use the Supervisor example/equivalents with `autostart=false`,
+  `autorestart=false`, `startretries=0`, restricted local control, bounded logs
+  and stop budget covering drain/cleanup; `RUNNING` is not readiness;
+- reset/recreate the display/VDI/Xauthority after any fault, signalled exit,
+  non-quiescent shutdown or kill; lock availability is not reset confirmation;
+- size capacity/metrics from [../deploy/README.md](../deploy/README.md), use a
+  dedicated `metrics.read` scraper with bounded backoff, and treat metrics/logs
+  as monitoring/diagnostics rather than audit/delivery proof;
+- run sequential token/mTLS rotation and rollback drills with known-safe
+  material only, revoking old credentials and never overlapping processes;
 - run CROWler integration tests against the pinned RBee before claiming
-  compatibility.
+  compatibility, keeping D07/D08 deployment/browser/native-arm64 work separate.
 
 CROWler was not modified by this repository. Its current fallback paths remain in
 place.
 
 ## Rollback
 
-To return to the previous RBee revision:
+To return to the previous RBee revision, use the same sequential
+maintenance-window rules as [../deploy/README.md](../deploy/README.md), not an
+overlapping same-display start or credential rollback that resurrects revoked
+material:
 
-1. stop the service and let it exit cleanly;
-2. restore the previous binary and configuration;
-3. restart the supervisor and wait for `/readyz`;
-4. verify lease acquisition and a non-input readiness check before resuming
-   automation.
+1. freeze scheduling, reconcile accepted request IDs while the original process
+   is available, release the lease safely and stop with bounded `SIGTERM`,
+   requiring confirmed exit 0; if abnormal or unconfirmed, quarantine and reset
+   the display/Xauthority before continuing;
+2. verify the old process is actually gone, select the known-safe pinned
+   binary/config generation and compatible non-revoked credentials atomically,
+   preserving the protected per-display lock; stage fresh material if the old
+   credential was compromised or revoked (or remain unavailable);
+3. start one replacement through the trusted launcher/Supervisor and wait with
+   a bounded readiness helper verified for TLS/mTLS;
+4. verify authenticated capabilities/fresh instance/lease and a non-input
+   readiness check before resuming automation; do not use legacy v1
+   unauthenticated mode, weakened TLS, public bind or automatic replay as a
+   rollback path.
 
 Leases, outcomes, focus tokens and metric counters/histograms are process-local,
 so a rollback or restart also clears them. Do not reuse request IDs or focus

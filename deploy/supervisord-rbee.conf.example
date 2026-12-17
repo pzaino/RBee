@@ -1,0 +1,53 @@
+; Supervisor example for one standalone RBee process owned by one isolated X11
+; display. This example does not modify or replace the host supervisor and is
+; not a container/browser lifecycle manager. Install under a service-owned
+; directory after reviewing deploy/README.md and verify the installed
+; Supervisor version's official configuration documentation.
+;
+; Only non-secret paths appear here. Keep credentials, private keys, tokens and
+; Xauthority content out of this file and out of process arguments.
+; The supervisor/operator must provision the display, authenticate Xauthority,
+; protected lock directory (/run/rbee/locks, mode 0700 owned by user rbee),
+; staged generation paths and config before granting start.
+
+[unix_http_server]
+file=/run/rbee/supervisor.sock
+chmod=0700
+; Do not configure [inet_http_server]: no public Supervisor control endpoint.
+
+[supervisord]
+logfile=/var/log/rbee/supervisord.log
+logfile_maxbytes=10MB
+logfile_backups=3
+pidfile=/run/rbee/supervisord.pid
+childlogdir=/var/log/rbee
+umask=077
+
+[supervisorctl]
+serverurl=unix:///run/rbee/supervisor.sock
+
+[rpcinterface:supervisor]
+supervisor.rpcinterface_factory = supervisor.rpcinterface:make_main_rpcinterface
+
+[program:rbee]
+; rbee-deploy execs RBee with the same PID after acquiring the protected
+; canonical per-display flock; -config is passed explicitly to RBee.
+command=/opt/rbee/bin/rbee-deploy launch -binary /opt/rbee/bin/rbee -config /etc/rbee/rbee/config.json -lock-dir /run/rbee/locks -display :99
+directory=/opt/rbee
+user=rbee
+autostart=false
+autorestart=false
+startretries=0
+startsecs=2
+stopsignal=TERM
+; Default RBee shutdown_timeout 30s + cleanup_timeout 5s = 35s plus 10s
+; supervisor/exit overhead. Increase if configured budgets are larger.
+stopwaitsecs=45
+stopasgroup=false
+killasgroup=false
+environment=DISPLAY=":99",XAUTHORITY="/run/rbee/xauthority"
+priority=999
+stdout_logfile=/var/log/rbee/rbee.log
+stdout_logfile_maxbytes=5MB
+stdout_logfile_backups=3
+redirect_stderr=true

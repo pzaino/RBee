@@ -35,6 +35,13 @@ input are not supported.
   budget. Metrics are disabled by default.
 - Strict configuration and credential parsing, including duplicate-key rejection.
 - Redacted structured audit and lifecycle/fault events with fixed fields.
+- Standalone deployment examples in `deploy/`: verified native/container
+  builds, strict loopback config examples for all security profiles, lab-only
+  protected credential provisioning, a Supervisor example, a bounded
+  `rbee-deploy launch`/`wait-ready` helper, per-display cross-process launch
+  guard, capacity/threat-model guidance and safe sequential rotation/rollback.
+  These are local deployment examples, not a production PKI or deployment
+  approval.
 
 ## Build
 
@@ -50,7 +57,12 @@ Requirements:
 GOTOOLCHAIN=go1.26.11 ./autobuild.sh rb
 ```
 
-The binary is written to `./bin/rbee`.
+The binary is written to `./bin/rbee`. For a pinned complete-tree build with
+source/module verification and build manifest/checksum output use
+`deploy/build.sh` (release-clean or explicit candidate-patch mode). See
+[deploy/README.md](deploy/README.md) for the verified container recipe,
+matching linux/amd64 runtime library closure, Supervisor example, lab
+provisioning and deployment safety requirements.
 
 ## Run
 
@@ -85,6 +97,21 @@ Create a restricted credentials file and a configuration file:
 chmod 600 /etc/rbee/credentials.json
 DISPLAY=:0 GOTOOLCHAIN=go1.26.11 ./bin/rbee -config /etc/rbee/config.json
 ```
+
+For isolated per-VDI deployments prefer the validated examples in
+`deploy/configs/` and launch through the protected cross-process helper:
+
+```sh
+DISPLAY=:99 XAUTHORITY=/run/rbee/xauthority \
+  rbee-deploy launch -binary /opt/rbee/bin/rbee \
+    -config /etc/rbee/rbee/config.json -lock-dir /run/rbee/locks -display :99
+```
+
+See [deploy/README.md](deploy/README.md) for `wait-ready` status classification,
+secret generation/mount rules, Supervisor preconditions, capacity sizing and
+the sequential rotation/rollback procedure. The helper enforces one canonical
+display owner; it does not replace trusted orchestration and lock availability
+after a crash is not health evidence.
 
 Periodic idle display probing defaults to `15s`; set `desktop.probe_interval`
 to a value between `1s` and `10m`, or `0s` to disable periodic probing only.
@@ -137,6 +164,7 @@ Raw HTTP examples and the complete error contract are in
 - [Native desktop behaviour](docs/desktop.md)
 - [Architecture](docs/architecture.md)
 - [Operations and deployment](docs/operations.md)
+- [Deployment and credential isolation](deploy/README.md)
 - [Metrics schema and scrape contract](docs/metrics.md)
 - [Supervisor state/action runbook](docs/supervisor-runbook.md)
 - [Migration from legacy RBee and v1](docs/migration.md)
@@ -164,11 +192,15 @@ xvfb-run -a -s '-screen 0 800x600x24 -noreset -nolisten tcp' \
 
 ## Security status
 
-RBee refuses remote listeners in this revision. It is intended to run on
-loopback behind a trusted VDI supervisor. Bounded accepted connections, TLS
-minimum-version enforcement, credential descriptor validation, optional
-authenticated metrics and unauthenticated empty health probes are covered in
-[docs/security.md](docs/security.md), with known limitations and deferred
-remote-activation requirements. Leases, request outcomes, focus tokens and
-metric counters are process-local; a restart clears them. Do not expose the
-management port to an untrusted network.
+The service remains loopback-only and is not a production security boundary
+until separately reviewed remote activation and later deployment gates are
+complete. Start from the strict loopback examples in `deploy/configs/`, use the
+trusted per-display launcher/Supervisor example and read
+[deploy/README.md](deploy/README.md) for per-VDI credential isolation, secret
+lifecycle, trust boundaries, same-X11-display limitations, network separation,
+capability/capacity sizing and safe sequential rotation/rollback. Known
+limitations and deferred gates include Go 1.26.11 advisories
+`GO-2026-7052`/`GO-2026-7051`/`GO-2026-7049` (fixed in Go 1.26.12; scanner is
+not a clean-scan claim), native arm64 CGO execution, real browser/VDI and
+external CodeQL qualification, and RobotGo mid-CGO crash requiring supervisor
+reset. Do not expose the management port to an untrusted network.
