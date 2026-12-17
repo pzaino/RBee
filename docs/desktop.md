@@ -19,6 +19,30 @@ extension-less display fails startup; readiness is never claimed from a nonempty
 The probe runs on the same serial worker that owns all later native calls. It
 does not run concurrently with command execution or cleanup.
 
+## Periodic idle display probe
+
+The optional periodic idle probe runs `backend.Info` only, on the same serial
+worker, with a whole-job deadline. It is configured by `desktop.probe_interval`
+(default `15s`; `0s` disables periodic probing only, while the startup probe
+remains mandatory) and accepts legal non-zero values from `1s` to `10m`.
+
+Each tick offers a maintenance job only when the executor is `ready`, the
+waiting queue is empty, no job is active, no release or cleanup is reserved and
+the desktop is either unleased or has a valid unexpired `leased` idle state.
+Starting, busy, releasing, cleanup, draining, faulted and invalid-lease ticks
+are skipped without calling the backend; at most one maintenance job can be
+pending or active, so slow or blocked native work cannot accumulate queued
+probes. No per-tick log is emitted for skipped or successful idle probes.
+
+The maintenance probe does not mutate lease state, focus state or tokens, input
+state or request/outcome records. It updates cached display geometry and the
+successful-probe age/timestamp only when the observation is still current; a
+late return after a fence or state change cannot overwrite geometry or age.
+Cooperative cancellation during shutdown or lease release is classified as
+cancelled without faulting a healthy desktop. A genuine `Info` failure, timeout
+or non-cooperative call that remains past its deadline uses the existing
+fault/fence machinery and requires supervised recovery/reset.
+
 ## Geometry and movement
 
 Pointer coordinates are X11 root-window pixels with origin `0,0`. The backend
@@ -72,7 +96,9 @@ on existing v1 commands.
 `GET /v2/geometry` enqueues a geometry read on the same serial worker as every
 native call. It does not require a lease, cannot overlap a command, probe or
 cleanup, and updates the cached geometry and generation. A display-unavailable
-result faults the executor and changes readiness to 503. The root origin must be
+result faults the executor and changes readiness to 503. A successful periodic
+idle probe also refreshes cached geometry and probe age only while the executor
+remains current; it does not mutate focus/token state. The root origin must be
 `0,0`; a changed root size increments the geometry generation and therefore also
 invalidates focus tokens produced for the previous generation.
 
@@ -195,8 +221,11 @@ after restart, and a previous lease ID is never valid in a new process.
 ## Readiness, faults and cleanup
 
 `/healthz` stays available while native work is blocked. `/readyz` follows the
-executor state. A startup probe failure, a display-unavailable result or an
-ambiguous stuck native call faults the executor and rejects new commands.
+executor state. A startup probe failure, a display-unavailable result, a genuine
+periodic idle-probe failure/timeout or an ambiguous stuck native call faults the
+executor and rejects new commands. Cooperative stop cancellation of a periodic
+idle probe during shutdown/release preserves a healthy desktop and does not
+fault, update geometry/age or mutate lease/focus/request state.
 
 When a native call remains active past its absolute deadline, RBee marks the
 desktop faulted, cancels waiting jobs and never starts a replacement call. The

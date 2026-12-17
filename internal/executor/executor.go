@@ -21,11 +21,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/pzaino/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/metrics"
 	"github.com/pzaino/RBee/pkg/api"
 )
 
@@ -112,41 +114,51 @@ type Config struct {
 	OutcomeRetention   time.Duration
 	OutcomeCapacity    int
 	MaxScrollMagnitude int
+	ProbeInterval      time.Duration
+	Logger             *slog.Logger
 }
 
 // Snapshot is a point-in-time executor state for tests and diagnostics.
 type Snapshot struct {
-	State           State
-	QueueLen        int
-	Active          bool
-	Geometry        desktop.Info
-	GeometryLoaded  bool
-	LeaseID         string
-	LeaseState      LeaseState
-	LeaseGeneration uint64
+	State             State
+	QueueLen          int
+	QueuePeak         int
+	QueueCapacity     int
+	Active            bool
+	Geometry          desktop.Info
+	GeometryLoaded    bool
+	LeaseID           string
+	LeaseState        LeaseState
+	LeaseGeneration   uint64
+	ProbeInterval     time.Duration
+	LastProbeSuccess  time.Time
+	MaintenanceActive bool
 }
 
 type job struct {
-	ctx               context.Context
-	commands          []api.Command
-	principalID       string
-	leaseID           string
-	leaseGeneration   uint64
-	request           *requestRecord
-	requestID         string
-	probe             bool
-	geometry          bool
-	focus             bool
-	cleanup           bool
-	cleanupLeaseID    string
-	cleanupGeneration uint64
-	done              chan struct{}
-	outcome           Outcome
-	committed         bool
-	cancelled         bool
-	started           bool
-	progress          int
-	cancel            context.CancelFunc
+	ctx                context.Context
+	commands           []api.Command
+	principalID        string
+	leaseID            string
+	leaseGeneration    uint64
+	request            *requestRecord
+	requestID          string
+	probe              bool
+	geometry           bool
+	focus              bool
+	maintenance        bool
+	maintenanceStopped bool
+	cleanup            bool
+	cleanupLeaseID     string
+	cleanupGeneration  uint64
+	done               chan struct{}
+	outcome            Outcome
+	committed          bool
+	cancelled          bool
+	started            bool
+	startedAt          time.Time
+	progress           int
+	cancel             context.CancelFunc
 }
 
 // Executor serialises native work for one desktop.
@@ -193,6 +205,16 @@ type Executor struct {
 	outcomeCapacity    int
 	requests           map[requestKey]*requestRecord
 	now                func() time.Time
+
+	metrics            *metrics.Collector
+	logger             *slog.Logger
+	probeInterval      time.Duration
+	queuePeak          int
+	maintenanceJob     *job
+	maintenanceStop    chan struct{}
+	maintenanceDone    chan struct{}
+	maintenanceStopOne sync.Once
+	lastProbeSuccess   time.Time
 }
 
 // New validates its dependencies and starts the serial worker.
@@ -220,6 +242,9 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 	}
 	if cfg.OutcomeCapacity < 1 {
 		return nil, fmt.Errorf("outcome capacity must be positive")
+	}
+	if cfg.ProbeInterval < 0 {
+		return nil, fmt.Errorf("probe interval must not be negative")
 	}
 	instanceID, err := randomHex(16)
 	if err != nil {
@@ -249,9 +274,19 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 		outcomeCapacity:    cfg.OutcomeCapacity,
 		requests:           make(map[requestKey]*requestRecord),
 		now:                time.Now,
+		metrics:            metrics.NewCollector(),
+		logger:             cfg.Logger,
+		probeInterval:      cfg.ProbeInterval,
+		maintenanceStop:    make(chan struct{}),
+		maintenanceDone:    make(chan struct{}),
 	}
 	e.cond = sync.NewCond(&e.mu)
 	go e.worker()
+	if cfg.ProbeInterval > 0 {
+		go e.maintenanceLoop()
+	} else {
+		close(e.maintenanceDone)
+	}
 	return e, nil
 }
 
@@ -270,6 +305,7 @@ func (e *Executor) Probe(ctx context.Context) error {
 	}
 	e.probeRequested = true
 	e.queue = append(e.queue, j)
+	e.recordJobAdmittedLocked(j)
 	e.cond.Signal()
 	e.mu.Unlock()
 
@@ -311,8 +347,11 @@ func (e *Executor) runGeometryJob(ctx context.Context, charge WorkCharger) (desk
 	if ctx == nil {
 		return desktop.Info{}, fmt.Errorf("geometry: nil context")
 	}
+	if err := ctx.Err(); err != nil {
+		return desktop.Info{}, err
+	}
 	jobCtx, cancel := context.WithTimeout(ctx, e.commandTimeout)
-	j := &job{ctx: jobCtx, geometry: true, done: make(chan struct{})}
+	j := &job{ctx: jobCtx, geometry: true, done: make(chan struct{}), cancel: cancel}
 
 	e.mu.Lock()
 	state := e.state
@@ -330,14 +369,21 @@ func (e *Executor) runGeometryJob(ctx context.Context, charge WorkCharger) (desk
 		cancel()
 		return desktop.Info{}, ErrQueueFull
 	}
+	if err := jobCtx.Err(); err != nil {
+		e.mu.Unlock()
+		cancel()
+		return desktop.Info{}, err
+	}
 	if charge != nil {
 		if err := charge(1); err != nil {
 			e.mu.Unlock()
 			cancel()
 			return desktop.Info{}, err
 		}
+		e.metrics.WorkUnitsAdmitted(metrics.WorkGeometry, 1)
 	}
 	e.queue = append(e.queue, j)
+	e.recordJobAdmittedLocked(j)
 	e.cond.Signal()
 	e.mu.Unlock()
 
@@ -466,11 +512,16 @@ func (e *Executor) Snapshot() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	snapshot := Snapshot{
-		State:          e.state,
-		QueueLen:       len(e.queue),
-		Active:         e.active != nil,
-		Geometry:       e.geometry,
-		GeometryLoaded: e.geometrySet,
+		State:             e.state,
+		QueueLen:          len(e.queue),
+		QueuePeak:         e.queuePeak,
+		QueueCapacity:     e.queueCapacity,
+		Active:            e.active != nil,
+		Geometry:          e.geometry,
+		GeometryLoaded:    e.geometrySet,
+		ProbeInterval:     e.probeInterval,
+		LastProbeSuccess:  e.lastProbeSuccess,
+		MaintenanceActive: e.maintenanceJob != nil,
 	}
 	if e.lease != nil {
 		snapshot.LeaseID = e.lease.ID
@@ -480,12 +531,150 @@ func (e *Executor) Snapshot() Snapshot {
 	return snapshot
 }
 
+// MetricsSnapshot copies fixed runtime gauges and counter state. The caller
+// renders and writes exposition bytes only after this method has released the
+// executor mutex, so no executor lock is held during response I/O.
+func (e *Executor) MetricsSnapshot() metrics.Snapshot {
+	e.mu.Lock()
+	now := time.Now()
+	if e.now != nil {
+		now = e.now()
+	}
+	snapshot := metrics.Snapshot{
+		Runtime: metrics.Runtime{
+			State:            string(e.state),
+			Ready:            e.state == StateReady,
+			Faulted:          e.state == StateFaulted,
+			QueueDepth:       len(e.queue),
+			QueueCapacity:    e.queueCapacity,
+			QueuePeak:        e.queuePeak,
+			ActiveJob:        e.active != nil,
+			LeaseActive:      e.lease != nil,
+			GeometryLoaded:   e.geometrySet,
+			ProbeInterval:    e.probeInterval,
+			LastProbeSuccess: e.lastProbeSuccess,
+			Now:              now,
+		},
+		Counters: e.metrics.Snapshot(),
+	}
+	e.mu.Unlock()
+	return snapshot
+}
+
+func (e *Executor) jobKindForJob(j *job) metrics.JobKind {
+	switch {
+	case j == nil:
+		return metrics.JobCommandSingle
+	case j.cleanup:
+		return metrics.JobCleanup
+	case j.maintenance:
+		return metrics.JobMaintenanceProbe
+	case j.probe:
+		return metrics.JobStartupProbe
+	case j.geometry:
+		return metrics.JobGeometry
+	case j.focus:
+		return metrics.JobFocus
+	case len(j.commands) == 1:
+		return metrics.JobCommandSingle
+	default:
+		return metrics.JobCommandBatch
+	}
+}
+
+func commandWorkKind(commandCount int) metrics.WorkKind {
+	if commandCount == 1 {
+		return metrics.WorkCommandSingle
+	}
+	return metrics.WorkCommandBatch
+}
+
+func jobStatusMetric(status Status) metrics.JobStatus {
+	switch status {
+	case StatusCompleted:
+		return metrics.JobStatusCompleted
+	case StatusFailed:
+		return metrics.JobStatusFailed
+	case StatusTimeout:
+		return metrics.JobStatusTimeout
+	case StatusCancelled:
+		return metrics.JobStatusCancelled
+	case StatusUnavailable:
+		return metrics.JobStatusUnavailable
+	default:
+		return metrics.JobStatusFailed
+	}
+}
+
+func jobEffectMetric(effect Effect) metrics.JobEffect {
+	switch effect {
+	case EffectNotStarted:
+		return metrics.JobEffectNotStarted
+	case EffectDispatched:
+		return metrics.JobEffectDispatched
+	case EffectPartial:
+		return metrics.JobEffectPartial
+	case EffectUnknown:
+		return metrics.JobEffectUnknown
+	default:
+		return metrics.JobEffectUnknown
+	}
+}
+
+func leaseStateMetric(state LeaseState) (metrics.LeaseState, bool) {
+	switch state {
+	case LeaseStateLeased:
+		return metrics.LeaseStateLeased, true
+	case LeaseStateReleasing:
+		return metrics.LeaseStateReleasing, true
+	case LeaseStateReleased:
+		return metrics.LeaseStateReleased, true
+	case LeaseStateFailed:
+		return metrics.LeaseStateFailed, true
+	default:
+		return 0, false
+	}
+}
+
+func (e *Executor) recordJobAdmittedLocked(j *job) {
+	if len(e.queue) > e.queuePeak {
+		e.queuePeak = len(e.queue)
+	}
+	e.metrics.JobAdmitted(e.jobKindForJob(j))
+}
+
+func (e *Executor) transitionStateLocked(next State, reason string) {
+	if e.state == next {
+		return
+	}
+	from := e.state
+	e.state = next
+	if e.logger != nil {
+		attrs := []any{"from", string(from), "to", string(next), "reason", reason}
+		if next == StateFaulted {
+			e.logger.Error("executor state transition", attrs...)
+		} else {
+			e.logger.Info("executor state transition", attrs...)
+		}
+	}
+}
+
+func (e *Executor) transitionLeaseStateLocked(lease *leaseRecord, next LeaseState) {
+	if lease == nil || lease.State == next {
+		return
+	}
+	lease.State = next
+	if state, ok := leaseStateMetric(next); ok {
+		e.metrics.LeaseTransition(state)
+	}
+}
+
 // BeginShutdown stops admission, cancels queued jobs and leaves the active job
 // to finish or fault. It does not wait for the worker.
 func (e *Executor) BeginShutdown() {
 	e.mu.Lock()
 	if e.state == StateStarting || e.state == StateReady {
-		e.state = StateDraining
+		e.transitionStateLocked(StateDraining, "shutdown_requested")
 	}
 	if e.leaseTimer != nil {
 		e.leaseTimer.Stop()
@@ -495,17 +684,25 @@ func (e *Executor) BeginShutdown() {
 	if e.state != StateFaulted {
 		if e.lease != nil {
 			if e.lease.State == LeaseStateLeased {
-				e.lease.State = LeaseStateReleasing
+				e.transitionLeaseStateLocked(e.lease, LeaseStateReleasing)
 				active = e.active
 				e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrShuttingDown)
 				e.enqueueCleanupLocked(e.lease.ID, e.lease.Generation)
 			} else if e.lease.State == LeaseStateReleasing && e.cleanupJob == nil {
+				active = e.active
 				e.enqueueCleanupLocked(e.lease.ID, e.lease.Generation)
 			}
 		} else if !e.cleanupDone && (e.cleanupJob == nil || e.cleanupJob.committed) {
 			e.enqueueCleanupLocked("", 0)
 		}
+		if e.active != nil && e.active.maintenance && active == nil {
+			active = e.active
+		}
+		if active != nil && active.maintenance {
+			active.maintenanceStopped = true
+		}
 	}
+	e.stopMaintenance()
 	e.cond.Broadcast()
 	e.mu.Unlock()
 
@@ -521,17 +718,32 @@ func (e *Executor) Wait(ctx context.Context) error {
 	if ctx == nil {
 		return fmt.Errorf("wait: nil context")
 	}
-	select {
-	case <-e.workerDone:
-		return nil
-	default:
+	waitChan := func(done <-chan struct{}) error {
+		select {
+		case <-done:
+			return nil
+		default:
+		}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	select {
-	case <-e.workerDone:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := waitChan(e.workerDone); err != nil {
+		return err
 	}
+	return waitChan(e.maintenanceDone)
+}
+
+func (e *Executor) stopMaintenance() {
+	if e.maintenanceStop == nil {
+		return
+	}
+	e.maintenanceStopOne.Do(func() {
+		close(e.maintenanceStop)
+	})
 }
 
 // Cleanup reports the result of the cleanup job that BeginShutdown enqueued on
@@ -560,7 +772,10 @@ func (e *Executor) Cleanup(ctx context.Context) error {
 }
 
 func (e *Executor) worker() {
-	defer close(e.workerDone)
+	defer func() {
+		e.stopMaintenance()
+		close(e.workerDone)
+	}()
 
 	for {
 		e.mu.Lock()
@@ -581,6 +796,7 @@ func (e *Executor) worker() {
 		e.queue = e.queue[1:]
 		if j.cleanup {
 			j.started = true
+			j.startedAt = e.now()
 			e.active = j
 			e.cleanupPending = false
 			e.cleanupRunning = true
@@ -610,7 +826,7 @@ func (e *Executor) worker() {
 			e.mu.Unlock()
 			continue
 		}
-		if j.focus && (e.state != StateReady || e.cleanupPending || e.cleanupRunning ||
+		if (j.focus || j.maintenance) && (e.state != StateReady || e.cleanupPending || e.cleanupRunning ||
 			(e.lease != nil && e.lease.State == LeaseStateReleasing)) {
 			errOut := ErrUnavailable
 			if e.state == StateDraining {
@@ -621,13 +837,14 @@ func (e *Executor) worker() {
 			e.mu.Unlock()
 			continue
 		}
-		if !j.probe && !j.geometry && !j.focus && !j.cleanup && !e.leaseValidForJobLocked(j) {
+		if !j.probe && !j.geometry && !j.focus && !j.maintenance && !j.cleanup && !e.leaseValidForJobLocked(j) {
 			outcome := Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: len(j.commands), FailedIndex: -1, Err: ErrLeaseExpired}
 			e.commitJobLocked(j, outcome)
 			e.mu.Unlock()
 			continue
 		}
 		j.started = true
+		j.startedAt = e.now()
 		e.active = j
 		e.mu.Unlock()
 
@@ -658,7 +875,7 @@ func (e *Executor) runJob(j *job) Outcome {
 		obs, err := e.focusObserver.ObserveFocus(j.ctx)
 		if err != nil {
 			if errors.Is(err, desktop.ErrUnavailable) {
-				e.fault()
+				e.faultWithReason(metrics.FaultDisplayUnavailable)
 				return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 			}
 			status := StatusFailed
@@ -694,7 +911,7 @@ func (e *Executor) runJob(j *job) Outcome {
 		info, err := e.backend.Info(j.ctx)
 		if err != nil {
 			if errors.Is(err, desktop.ErrUnavailable) {
-				e.fault()
+				e.faultWithReason(metrics.FaultDisplayUnavailable)
 				return Outcome{Status: StatusUnavailable, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 			}
 			status := StatusFailed
@@ -713,27 +930,33 @@ func (e *Executor) runJob(j *job) Outcome {
 			return Outcome{Status: status, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 		}
 		e.mu.Lock()
-		e.geometry = info
-		e.geometrySet = true
+		if !j.committed && e.active == j {
+			e.geometry = info
+			e.geometrySet = true
+		}
 		e.mu.Unlock()
 		return Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Info: info}
+	}
+
+	if j.maintenance {
+		return e.runMaintenanceProbe(j)
 	}
 
 	if j.probe {
 		info, err := e.backend.Info(j.ctx)
 		if err != nil {
-			e.fault()
+			e.faultWithReason(metrics.FaultStartupProbeFailure)
 			return Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 		}
 		if err := j.ctx.Err(); err != nil {
-			e.fault()
+			e.faultWithReason(metrics.FaultStartupProbeFailure)
 			return Outcome{Status: StatusTimeout, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: err}
 		}
 		e.mu.Lock()
 		if e.state == StateStarting {
 			e.geometry = info
 			e.geometrySet = true
-			e.state = StateReady
+			e.transitionStateLocked(StateReady, "startup_probe_succeeded")
 			e.mu.Unlock()
 			return Outcome{Status: StatusCompleted, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Info: info}
 		}
@@ -797,7 +1020,7 @@ func (e *Executor) runJob(j *job) Outcome {
 				}
 				switch {
 				case errors.Is(preDispatch.err, desktop.ErrUnavailable):
-					e.fault()
+					e.faultWithReason(metrics.FaultDisplayUnavailable)
 					outcome.Status = StatusUnavailable
 				case errors.Is(preDispatch.err, ErrLeaseExpired), errors.Is(preDispatch.err, ErrUnavailable):
 					outcome.Status = StatusUnavailable
@@ -817,12 +1040,12 @@ func (e *Executor) runJob(j *job) Outcome {
 			unknownEffect := dispatched
 			switch {
 			case errors.Is(err, desktop.ErrUnavailable):
-				e.fault()
+				e.faultWithReason(metrics.FaultDisplayUnavailable)
 				outcome.Status = StatusUnavailable
 			case errors.Is(err, desktop.ErrStaleGeometry), errors.Is(err, desktop.ErrStaleFocus), errors.Is(err, desktop.ErrInvalidInput), errors.Is(err, desktop.ErrUnsupported):
 				outcome.Status = StatusFailed
 			case errors.Is(err, desktop.ErrUncertain):
-				e.fault()
+				e.faultWithReason(metrics.FaultNativeUncertain)
 				outcome.Status = StatusFailed
 				unknownEffect = true
 			case errors.Is(err, context.Canceled):
@@ -866,7 +1089,14 @@ func (e *Executor) fenceJob(j *job, status Status, effect Effect, err error) {
 		return
 	}
 	progress := j.progress
-	e.faultLocked()
+	reason := metrics.FaultCancellationFence
+	if errors.Is(err, ErrExecutionTimeout) || status == StatusTimeout {
+		reason = metrics.FaultExecutionTimeout
+	}
+	if j.maintenance && errors.Is(err, ErrExecutionTimeout) {
+		reason = metrics.FaultMaintenanceProbeTimeout
+	}
+	e.faultLocked(reason)
 	outcome := Outcome{
 		Status:      status,
 		Effect:      effect,
@@ -879,26 +1109,27 @@ func (e *Executor) fenceJob(j *job, status Status, effect Effect, err error) {
 	e.mu.Unlock()
 }
 
-func (e *Executor) fault() {
+func (e *Executor) faultWithReason(reason metrics.FaultReason) {
 	e.mu.Lock()
-	e.faultLocked()
+	e.faultLocked(reason)
 	e.mu.Unlock()
 }
 
 // faultLocked applies the single fault transition. The active native call, if
 // any, is not cleared until the worker actually returns; its terminal outcome
 // is committed separately by the fence or worker.
-func (e *Executor) faultLocked() {
+func (e *Executor) faultLocked(reason metrics.FaultReason) {
 	if e.state == StateFaulted {
 		return
 	}
-	e.state = StateFaulted
+	e.transitionStateLocked(StateFaulted, metrics.FaultReasonName(reason))
+	e.metrics.Fault(reason)
 	if e.leaseTimer != nil {
 		e.leaseTimer.Stop()
 		e.leaseTimer = nil
 	}
 	if e.lease != nil {
-		e.lease.State = LeaseStateFailed
+		e.transitionLeaseStateLocked(e.lease, LeaseStateFailed)
 		e.closeLeaseRequestsLocked(e.lease.ID, e.lease.Generation, e.now())
 	}
 	e.focusObserved = false

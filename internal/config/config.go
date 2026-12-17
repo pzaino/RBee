@@ -67,13 +67,14 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 
 // Config is the complete service configuration.
 type Config struct {
-	Server    ServerConfig    `json:"server"`
-	Security  SecurityConfig  `json:"security"`
-	Desktop   DesktopConfig   `json:"desktop"`
-	Execution ExecutionConfig `json:"execution"`
-	RateLimit RateLimitConfig `json:"rate_limit"`
-	API       APIConfig       `json:"api"`
-	Logging   LoggingConfig   `json:"logging"`
+	Server        ServerConfig        `json:"server"`
+	Security      SecurityConfig      `json:"security"`
+	Desktop       DesktopConfig       `json:"desktop"`
+	Execution     ExecutionConfig     `json:"execution"`
+	RateLimit     RateLimitConfig     `json:"rate_limit"`
+	API           APIConfig           `json:"api"`
+	Observability ObservabilityConfig `json:"observability"`
+	Logging       LoggingConfig       `json:"logging"`
 }
 
 // ServerConfig controls the HTTP listener and its resource bounds.
@@ -102,7 +103,8 @@ type SecurityConfig struct {
 
 // DesktopConfig identifies the isolated desktop owned by this service.
 type DesktopConfig struct {
-	ID string `json:"id" env:"RBEE_DESKTOP_ID"`
+	ID            string   `json:"id" env:"RBEE_DESKTOP_ID"`
+	ProbeInterval Duration `json:"probe_interval" env:"RBEE_DESKTOP_PROBE_INTERVAL"`
 }
 
 // ExecutionConfig bounds command execution, leases and retained outcomes.
@@ -135,6 +137,41 @@ type APIConfig struct {
 	EnableV1 bool `json:"enable_v1" env:"RBEE_API_ENABLE_V1"`
 }
 
+// ObservabilityConfig controls optional observability surfaces. Metrics are
+// disabled by default and must be enabled explicitly.
+type ObservabilityConfig struct {
+	EnableMetrics bool `json:"enable_metrics" env:"RBEE_OBSERVABILITY_ENABLE_METRICS"`
+}
+
+// UnmarshalJSON rejects explicit null and non-boolean metric switches so a
+// malformed observability block cannot silently fall back to defaults.
+func (o *ObservabilityConfig) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("observability must be a JSON object")
+	}
+	var raw struct {
+		EnableMetrics json.RawMessage `json:"enable_metrics"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&raw); err != nil {
+		return err
+	}
+	if len(raw.EnableMetrics) > 0 {
+		value := bytes.TrimSpace(raw.EnableMetrics)
+		if bytes.Equal(value, []byte("null")) {
+			return fmt.Errorf("observability.enable_metrics must be a boolean")
+		}
+		var enabled bool
+		if err := json.Unmarshal(value, &enabled); err != nil {
+			return fmt.Errorf("observability.enable_metrics must be a boolean: %w", err)
+		}
+		o.EnableMetrics = enabled
+	}
+	return nil
+}
+
 // LoggingConfig controls structured log output.
 type LoggingConfig struct {
 	Level  string `json:"level" env:"RBEE_LOGGING_LEVEL"`
@@ -159,6 +196,7 @@ func Default() Config {
 			MaxConnections:        128,
 		},
 		Security: SecurityConfig{Mode: "tls_token"},
+		Desktop:  DesktopConfig{ProbeInterval: Duration(15 * time.Second)},
 		Execution: ExecutionConfig{
 			QueueCapacity:      16,
 			CommandTimeout:     Duration(10 * time.Second),
@@ -180,8 +218,9 @@ func Default() Config {
 			PreAuthPerSecond: 20,
 			PreAuthBurst:     20,
 		},
-		API:     APIConfig{EnableV1: false},
-		Logging: LoggingConfig{Level: "info", Format: "json"},
+		API:           APIConfig{EnableV1: false},
+		Observability: ObservabilityConfig{EnableMetrics: false},
+		Logging:       LoggingConfig{Level: "info", Format: "json"},
 	}
 }
 

@@ -3,8 +3,9 @@
 RBee is a loopback management service for one isolated X11 desktop. This guide
 covers build, configuration, credentials, startup, shutdown, fault recovery and
 deployment constraints. The API contract is in [api.md](api.md), configuration
-fields in [configuration.md](configuration.md), and security rules in
-[security.md](security.md).
+fields in [configuration.md](configuration.md), metrics in [metrics.md](metrics.md),
+security rules in [security.md](security.md), and state/action recovery guidance
+in [supervisor-runbook.md](supervisor-runbook.md).
 
 ## Build and install
 
@@ -84,8 +85,11 @@ minimal loopback configuration is:
 ```
 
 Defaults fill the remaining fields. Validation is strict: unknown fields,
-duplicate keys, malformed durations, inconsistent limits and non-loopback binds
-fail startup.
+duplicate keys, malformed/null/overflowing durations, non-boolean/null
+observability switches, inconsistent limits and non-loopback binds fail startup.
+Periodic idle probing defaults to `desktop.probe_interval: "15s"`; `0s`
+disables periodic probing only while the startup probe remains mandatory.
+Metrics are disabled unless `observability.enable_metrics=true`.
 
 Remote listeners are refused in this revision by the shipped CLI.
 `security.mode` may be `local_token`, `tls_token` or `mtls`; the latter two
@@ -121,6 +125,13 @@ as `Authorization: Bearer <token>`.
 For mTLS, add a `certificates` section containing the SHA-256 fingerprints of
 trusted leaf certificates. Common Name and SAN are not identities.
 
+The accepted scopes are `desktop.read`, `lease.manage`, `input.mouse`,
+`input.keyboard` and `metrics.read`. Add `metrics.read` only to a dedicated
+metrics scraper principal (token or mTLS certificate) that also has the
+configured desktop grant. The optional `/metrics` endpoint does not require a
+lease and never consumes native work, but it requires the active security
+profile and this explicit scope.
+
 ## Display and user environment
 
 RBee must run with:
@@ -134,7 +145,10 @@ RBee must run with:
   systems, including the resolved target of any trusted secret-manager symlink.
 
 The service probes the display before readiness. A nonempty `DISPLAY` alone is
-not sufficient.
+not sufficient. After readiness, the optional periodic idle probe runs
+`backend.Info` on the single serial worker only when the service is idle and
+eligible, skipping client work, release/cleanup, drain, fault and invalid lease
+states. It does not mutate lease, focus/token, input or request state.
 
 The isolated X server is owned by the VDI lifecycle and must remain ready for
 the service lifetime. A genuine server reset, death or lost display invalidates
@@ -163,10 +177,17 @@ should wait for `/readyz`:
 until curl -fsS http://127.0.0.1:3000/readyz >/dev/null; do sleep 0.2; done
 ```
 
-`/healthz` reports process liveness. `/readyz` returns 503 while unready or
-faulted. Both accept `GET` and `HEAD`; they are intentionally unauthenticated,
-return an empty body, expose no privileged output and never call the native
-backend. Keep the management port private regardless.
+`/healthz` reports process liveness. `/readyz` returns 503 while unready,
+draining or faulted. Both accept `GET` and `HEAD`; they are intentionally
+unauthenticated, return an empty body, expose no privileged output and never call
+the native backend. Keep the management port private regardless.
+
+The executor emits one structured `executor state transition` record with fixed
+`from`, `to` and `reason` fields for actual lifecycle transitions
+(`startup_probe_succeeded`, `shutdown_requested` or a fixed fault reason).
+Fault transitions are error-level and never duplicated; successful periodic
+probes do not log per tick. Supervisors should wait for `/readyz` and consult
+[supervisor-runbook.md](supervisor-runbook.md) for state/action handling.
 
 ## Shutdown
 
@@ -193,12 +214,21 @@ RBee faults the executor when:
 - a display-unavailable result is returned by input, geometry or focus
   observation;
 - a native result is explicitly uncertain;
-- a native call does not return within the cancellation grace;
+- a native call (including a periodic idle probe) does not return within its
+  deadline or the cancellation grace;
+- a periodic idle probe returns a genuine failure or timeout;
 - cleanup or release quiescence cannot be confirmed.
 
+A cooperative stop cancellation of an in-flight idle probe during shutdown or
+lease release is classified as cancelled and does not fault a healthy desktop,
+update geometry/age or mutate lease/focus state.
+
 A faulted process remains alive for health checks but `/readyz` returns 503 and
-new commands are rejected. There is no automatic recovery. The supervisor must
-terminate the process, reset the display/VDI, and start a new instance.
+new commands/leases are rejected. There is no automatic recovery. The supervisor
+must terminate the process, reset the display/VDI, and start a new instance.
+The error-level `executor state transition` log is emitted once with a fixed
+fault reason and does not include raw backend errors or secrets. See
+[supervisor-runbook.md](supervisor-runbook.md) for the full state/action matrix.
 
 An execution timeout after native input has begun does not prove that no input
 occurred. Do not automatically retry ambiguous commands.
@@ -216,14 +246,25 @@ bodies, typed text, key names, credentials, tokens, focus tokens, raw X11 window
 identifiers, raw backend errors or unknown action names. Lease identifiers are
 not logged; desktop and generation are recorded instead. Focus logs may record
 the state, geometry generation and focused window dimensions, never the token or
-raw window ID. Successful high-volume events are debug-level.
+raw window ID. Successful high-volume events are debug-level. Executor lifecycle
+and fault transitions use bounded fixed fields (`from`, `to`, `reason`), log
+only on actual transitions, and never emit per-tick logs for successful periodic
+probes.
 
 Request outcomes include the process instance, lease and generation, so a
 missing or mismatched identity is visible. A missing outcome is not proof that
 no input occurred; do not automatically retry an ambiguous command.
 
-There is no metrics endpoint and no separate tamper-evident audit sink in this
-revision. Collect logs through the supervisor or platform logging layer.
+Optional bounded Prometheus metrics are available only when
+`observability.enable_metrics=true` at `GET /metrics`, requiring the active
+security profile, `metrics.read` scope and desktop grant. Scrapes require no
+lease, consume no native work and create no outcome record; they remain
+available while faulted or draining. The fixed schema, labels, histograms and
+accounting points are documented in [metrics.md](metrics.md). Metrics are
+aggregates, not audit logs or proof of application receipt, and reset on
+restart. There is no push exporter, metrics endpoint for state/outcome labels,
+or separate tamper-evident audit sink in this revision; collect logs and metrics
+through the supervisor or platform monitoring layer.
 
 ## Capacity and rate tuning
 
@@ -236,7 +277,11 @@ Defaults:
 - outcome retention 5 minutes / 4096 records;
 - per-client rate 10 per second, burst 32;
 - global rate 100 per second, burst 100;
-- pre-authentication rate 20 per second, burst 20.
+- pre-authentication rate 20 per second, burst 20;
+- periodic idle probe interval 15s (`0s` disables periodic only; legal non-zero
+  range 1s..10m);
+- metrics disabled by default; when enabled, scrape limits are fixed at 2/s
+  burst 2 per principal and 5/s burst 5 global with 2 scrape handler slots.
 
 `server.max_connections` counts accepted TCP sockets (TLS handshaking, idle
 keepalive, active and slow) separately from `server.max_concurrent_requests`
@@ -273,7 +318,15 @@ available burst is rejected with 429 as a whole and is never split
 automatically. Work is charged only when the executor accepts the job; rejected
 work and replays never consume budget. Lease control and outcome reconciliation
 use a separate fixed control budget and separate handler concurrency so they
-remain available while native work is saturated.
+remain available while native work is saturated. Optional `/metrics` scrapes
+share pre-authentication admission and the TCP connection cap but use their own
+small fixed rate/concurrency budget; a scrape consumes no native work and
+renders a fixed schema under 256 KiB (typically about 17 KiB) after releasing
+executor locks. A scrape does not require a lease, does not call the native
+backend and does not create a request outcome record. Missing `metrics.read`
+scope or desktop grant is 403; scrape-budget exhaustion is 429; disabled metrics
+is 404. The executor snapshot is copied under lock and rendered/written after
+unlock, so monitoring does not hold native-execution locks during response I/O.
 
 V2 coordinate commands require `expected_generation` from
 `GET /v2/geometry`. A v2 `moveMouse` must also carry both coordinates
@@ -349,7 +402,11 @@ management path. Do not copy them into logs, tickets or image layers.
 - Run the browser and RBee under separate service identities when possible.
 - Do not send management traffic from browser page context.
 - Pin the RBee revision used in the image.
-- Provide a supervisor that observes readiness and exit status.
+- Provide a supervisor that observes readiness, optional metrics and exit status,
+  and follow [supervisor-runbook.md](supervisor-runbook.md) for state/action
+  handling.
+- Scrape `/metrics` only with a dedicated `metrics.read` principal when metrics
+  are enabled; keep the scrape interval within the small scrape budget.
 - Reset the display or VDI after any faulted or non-quiescent shutdown.
 - Verify the runtime image contains the X11/XTest libraries reported by `ldd`.
 
@@ -363,16 +420,20 @@ The downstream CROWler/VDI changes are summarized in
 | Startup exits 1 before listening | Invalid configuration, credentials, TLS files or display probe |
 | `/readyz` returns 503 | Executor not ready, faulted or shutting down |
 | `401 unauthorized` | Missing/invalid token, unverified certificate or unmapped certificate |
-| `403 forbidden` | Missing desktop grant or action scope |
+| `403 forbidden` | Missing desktop grant or action/metrics scope (including missing `metrics.read`) |
+| `404 not_found` on `/metrics` | Metrics are disabled by default; set `observability.enable_metrics=true` |
+| `400 invalid_request` on `/metrics` | Query string or request body supplied; use plain bodyless `GET` (other methods return 405) |
 | `409 lease_required` | No lease header, expired/released lease or foreign lease |
 | `409 lease_conflict` | Another lease owns the desktop |
 | `409 request_id_conflict` | Request ID reused for a different request |
 | `409 stale_focus` | Observed focus changed after the guard token was read |
-| `429 rate_limited` | Pre-auth, principal, global or work budget exhausted |
+| `429 rate_limited` | Pre-auth, principal, global, work, control or scrape budget exhausted |
 | `503 unavailable` with `Retry-After` | Queue full, concurrency limit, lease registry capacity or service shutdown |
 | `504 execution_timeout` | Whole-job deadline expired |
 | Pointer does not move on v1 click | V1 ignores click coordinates by contract; use v2 |
 | `400 invalid_request` on v2 move | `moveMouse` omitted one coordinate; use `SetTarget` or `NewMoveCommand` |
 | `400 invalid_request` on `/v2/focus` | Query string or body supplied; use a plain bodyless `GET` (other methods return 405) |
 | Focus token rejected or missing | Focus changed or state is `none`/`unknown`; re-read `GET /v2/focus` and verify capabilities |
-| New clients stall while existing connections work | `server.max_connections` saturated by idle/slow/handshaking sockets or OS backlog; close idle clients or size the cap/timeouts |
+| New clients stall while existing connections work | `server.max_connections` saturated by idle/slow/handshaking sockets or OS backlog; close clients or size the cap/timeouts |
+| `/readyz` 503 while `/healthz` 200, metrics state `faulted` | Executor faulted (including idle probe failure/timeout); follow the supervisor runbook, reset display/VDI and restart, do not retry ambiguous work |
+| `rbee_desktop_probe_age_seconds` grows while idle | Periodic probe disabled (`0s`), service busy/release/cleanup, or state not ready; check `rbee_maintenance_probe_skips_total` and state; do not force input probing |

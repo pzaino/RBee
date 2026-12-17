@@ -36,6 +36,11 @@ const (
 	controlGlobalPerSecond = 50
 	controlGlobalBurst     = 50
 
+	metricsPerPrincipal    = 2
+	metricsPrincipalBurst  = 2
+	metricsGlobalPerSecond = 5
+	metricsGlobalBurst     = 5
+
 	preAuthGlobalPerSecond = 1000
 	preAuthGlobalBurst     = 1000
 )
@@ -59,6 +64,8 @@ type Set struct {
 	global            *rate.Limiter
 	controlPrincipals *keyedLimiter
 	controlGlobal     *rate.Limiter
+	metricsPrincipals *keyedLimiter
+	metricsGlobal     *rate.Limiter
 }
 
 // WorkReservation is a committed or cancellable admission reservation.
@@ -106,6 +113,8 @@ func New(cfg Config) (*Set, error) {
 		global:            rate.NewLimiter(cfg.GlobalPerSecond, cfg.GlobalBurst),
 		controlPrincipals: newKeyedLimiter(controlPerPrincipal, controlPrincipalBurst, keyIdleTimeout, maxTrackedKeys),
 		controlGlobal:     rate.NewLimiter(controlGlobalPerSecond, controlGlobalBurst),
+		metricsPrincipals: newKeyedLimiter(metricsPerPrincipal, metricsPrincipalBurst, keyIdleTimeout, maxTrackedKeys),
+		metricsGlobal:     rate.NewLimiter(metricsGlobalPerSecond, metricsGlobalBurst),
 	}, nil
 }
 
@@ -209,6 +218,32 @@ func (s *Set) AllowControl(principalID string) bool {
 	if !globalReservation.OK() || globalReservation.Delay() > 0 {
 		principalReservation.CancelAt(now)
 		if globalReservation.OK() {
+			globalReservation.CancelAt(now)
+		}
+		return false
+	}
+	return true
+}
+
+// AllowMetrics admits a bounded metrics scrape. Its small per-principal and
+// global budgets are independent of native work so a scrape never consumes
+// command budget and remains available while commands are saturated.
+func (s *Set) AllowMetrics(principalID string) bool {
+	if s == nil || s.metricsPrincipals == nil || s.metricsGlobal == nil {
+		return false
+	}
+	now := time.Now()
+	principalReservation := s.metricsPrincipals.reserveN(principalID, 1, now)
+	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
+		if principalReservation != nil && principalReservation.OK() {
+			principalReservation.CancelAt(now)
+		}
+		return false
+	}
+	globalReservation := s.metricsGlobal.ReserveN(now, 1)
+	if !globalReservation.OK() || globalReservation.Delay() > 0 {
+		principalReservation.CancelAt(now)
+		if globalReservation != nil && globalReservation.OK() {
 			globalReservation.CancelAt(now)
 		}
 		return false

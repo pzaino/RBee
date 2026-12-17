@@ -19,12 +19,14 @@ import (
 	"flag"
 	"log"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 
 	"github.com/pzaino/RBee/internal/config"
 	"github.com/pzaino/RBee/internal/desktop/native"
 	"github.com/pzaino/RBee/internal/executor"
+	"github.com/pzaino/RBee/internal/metrics"
 	"github.com/pzaino/RBee/internal/ratelimit"
 	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/internal/server"
@@ -100,6 +102,8 @@ func main() {
 		OutcomeRetention:   cfg.Execution.OutcomeRetention.Std(),
 		OutcomeCapacity:    cfg.Execution.OutcomeCapacity,
 		MaxScrollMagnitude: cfg.Execution.MaxScrollMagnitude,
+		ProbeInterval:      cfg.Desktop.ProbeInterval.Std(),
+		Logger:             logger,
 	})
 	if err != nil {
 		fatal("Failed to initialise executor", err)
@@ -117,6 +121,7 @@ func main() {
 	if profile.Mode == security.ModeMTLS {
 		authScheme = ""
 	}
+	var listener net.Listener
 	api, err := server.New(exec, admission, logger, authenticator, server.Config{
 		DesktopID:             cfg.Desktop.ID,
 		MaxBodyBytes:          cfg.Server.MaxBodyBytes,
@@ -127,13 +132,20 @@ func main() {
 		CommandTimeout:        cfg.Execution.CommandTimeout.Std(),
 		AuthScheme:            authScheme,
 		EnableV1:              cfg.API.EnableV1,
+		EnableMetrics:         cfg.Observability.EnableMetrics,
+		TCPStats: func() metrics.TCPStats {
+			if bounded, ok := listener.(*boundedListener); ok {
+				return bounded.MetricsSnapshot()
+			}
+			return metrics.TCPStats{}
+		},
 	})
 	if err != nil {
 		shutdownExecutor(exec, cfg, logger)
 		fatal("Failed to initialise API", err)
 	}
 
-	listener, err := openListener(cfg, profile, tlsConfig != nil)
+	listener, err = openListener(cfg, profile, tlsConfig != nil)
 	if err != nil {
 		shutdownExecutor(exec, cfg, logger)
 		fatal("Unsafe listener", err)

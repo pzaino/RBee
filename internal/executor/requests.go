@@ -149,15 +149,18 @@ func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Comman
 	if meta.ID != "" {
 		if record := e.requestRecordLocked(key, e.now()); record != nil {
 			if record.fingerprint != fingerprint || record.leaseID != leaseID {
+				e.metrics.RequestConflict()
 				e.mu.Unlock()
 				return Outcome{}, ErrRequestConflict
 			}
 			if record.terminal {
+				e.metrics.RequestReplayed()
 				outcome := record.outcome
 				outcome.Replayed = true
 				e.mu.Unlock()
 				return outcome, nil
 			}
+			e.metrics.RequestReplayed()
 			done := record.done
 			e.mu.Unlock()
 			select {
@@ -232,6 +235,7 @@ func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Comman
 			e.mu.Unlock()
 			return Outcome{}, err
 		}
+		e.metrics.WorkUnitsAdmitted(commandWorkKind(len(commands)), workCost)
 	}
 	jobCtx, cancel := context.WithTimeout(jobContext, jobTimeout)
 	j := &job{
@@ -256,6 +260,7 @@ func (e *Executor) submitLeaseRequest(ctx context.Context, commands []api.Comman
 		j.request = record
 	}
 	e.queue = append(e.queue, j)
+	e.recordJobAdmittedLocked(j)
 	e.cond.Signal()
 	e.mu.Unlock()
 
@@ -339,6 +344,27 @@ func (e *Executor) commitJobLocked(j *job, outcome Outcome) {
 	}
 	if outcome.LeaseGeneration == 0 {
 		outcome.LeaseGeneration = j.leaseGeneration
+	}
+	started := !j.startedAt.IsZero()
+	var duration time.Duration
+	if started {
+		now := time.Now()
+		if e.now != nil {
+			now = e.now()
+		}
+		duration = now.Sub(j.startedAt)
+		if duration < 0 {
+			duration = 0
+		}
+	}
+	e.metrics.JobTerminal(e.jobKindForJob(j), jobStatusMetric(outcome.Status), jobEffectMetric(outcome.Effect), duration, started)
+	if j.maintenance {
+		if e.maintenanceJob == j {
+			e.maintenanceJob = nil
+		}
+		if j.cancel != nil {
+			j.cancel()
+		}
 	}
 	j.outcome = outcome
 	j.committed = true

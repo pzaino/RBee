@@ -23,6 +23,8 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/pzaino/RBee/internal/metrics"
 )
 
 var (
@@ -100,10 +102,10 @@ func (e *Executor) AcquireLease(principalID string) (Lease, error) {
 			InstanceID:  e.instanceID,
 			PrincipalID: principalID,
 			Generation:  e.leaseGeneration,
-			State:       LeaseStateLeased,
 			ExpiresAt:   now.Add(e.leaseDuration),
 		},
 	}
+	e.transitionLeaseStateLocked(lease, LeaseStateLeased)
 	e.lease = lease
 	e.cleanupDone = false
 	e.cleanupErr = nil
@@ -172,12 +174,15 @@ func (e *Executor) ReleaseLease(ctx context.Context, principalID, leaseID string
 		return e.waitReleaseCleanup(releaseCtx, principalID, leaseID, cleanup)
 	}
 
-	lease.State = LeaseStateReleasing
+	e.transitionLeaseStateLocked(lease, LeaseStateReleasing)
 	if e.leaseTimer != nil {
 		e.leaseTimer.Stop()
 		e.leaseTimer = nil
 	}
 	active := e.active
+	if active != nil && active.maintenance {
+		active.maintenanceStopped = true
+	}
 	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrLeaseExpired)
 	cleanup := e.enqueueCleanupLocked(lease.ID, lease.Generation)
 	e.cond.Broadcast()
@@ -218,7 +223,7 @@ func (e *Executor) failCleanupIfCurrent(principalID, leaseID string, cleanup *jo
 		return e.releaseResult(principalID, leaseID, cause)
 	}
 	e.cleanupErr = fmt.Errorf("%w: %v", ErrLeaseReleaseUnconfirmed, cause)
-	e.faultLocked()
+	e.faultLocked(metrics.FaultReleaseUnconfirmed)
 	if e.lease != nil && e.lease.ID == leaseID {
 		e.failLeaseLocked(LeaseStateFailed)
 	}
@@ -268,9 +273,12 @@ func (e *Executor) expireLease(leaseID string, generation uint64) {
 		e.mu.Unlock()
 		return
 	}
-	lease.State = LeaseStateReleasing
+	e.transitionLeaseStateLocked(lease, LeaseStateReleasing)
 	e.leaseTimer = nil
 	active := e.active
+	if active != nil && active.maintenance {
+		active.maintenanceStopped = true
+	}
 	e.drainQueueLocked(StatusUnavailable, EffectNotStarted, ErrLeaseExpired)
 	cleanup := e.enqueueCleanupLocked(lease.ID, lease.Generation)
 	e.cond.Broadcast()
@@ -301,6 +309,7 @@ func (e *Executor) enqueueCleanupLocked(leaseID string, generation uint64) *job 
 	e.cleanupJob = cleanup
 	e.cleanupPending = true
 	e.queue = append([]*job{cleanup}, e.queue...)
+	e.recordJobAdmittedLocked(cleanup)
 	e.cond.Signal()
 	return cleanup
 }
@@ -331,7 +340,7 @@ func (e *Executor) finishCleanupLocked(cleanup *job, cleanupErr error) {
 				e.cleanupErr = ErrLeaseReleaseUnconfirmed
 			}
 		}
-		e.faultLocked()
+		e.faultLocked(metrics.FaultCleanupFailure)
 		e.failLeaseLocked(LeaseStateFailed)
 		e.commitJobLocked(cleanup, Outcome{Status: StatusFailed, Effect: EffectNotStarted, Total: 0, FailedIndex: -1, Err: cleanupErr})
 		return
@@ -339,9 +348,9 @@ func (e *Executor) finishCleanupLocked(cleanup *job, cleanupErr error) {
 	e.cleanupErr = nil
 	lease := e.lease
 	if lease != nil {
-		released := lease.Lease
-		released.State = LeaseStateReleased
 		e.closeLeaseRequestsLocked(lease.ID, lease.Generation, e.now())
+		e.transitionLeaseStateLocked(lease, LeaseStateReleased)
+		released := lease.Lease
 		e.lease = nil
 		e.leaseTimer = nil
 		e.retainLeaseLocked(released)
@@ -354,8 +363,8 @@ func (e *Executor) failLeaseLocked(state LeaseState) {
 	if e.lease == nil {
 		return
 	}
+	e.transitionLeaseStateLocked(e.lease, state)
 	failed := e.lease.Lease
-	failed.State = state
 	e.closeLeaseRequestsLocked(failed.ID, failed.Generation, e.now())
 	e.lease = nil
 	e.leaseTimer = nil

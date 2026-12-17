@@ -87,8 +87,8 @@ Rules:
 - every certificate principal follows the same desktop and scope rules as a
   token principal;
 - each desktop list and scope list must be non-empty and free of duplicates;
-- the only accepted scopes are `desktop.read`, `lease.manage`, `input.mouse`
-  and `input.keyboard`;
+- the only accepted scopes are `desktop.read`, `lease.manage`, `input.mouse`,
+  `input.keyboard` and `metrics.read`;
 - the file must be restricted from group and other users (`0600` or stricter on
   Unix-like systems);
 - files over 1 MiB are rejected (the smaller credential limit is enforced
@@ -154,9 +154,12 @@ list. A missing grant or scope is refused with 403 before any native call.
 `desktop.read` and `lease.manage` protect the capability, geometry, focus and
 outcome read endpoints and the desktop lease endpoints respectively. A
 `desktop.read` request for focus also requires the configured desktop grant. The
-batch route checks every constituent command as a whole, so one denied command
-denies the entire batch before any command executes. Unknown actions are
-rejected without a native call.
+optional `/metrics` endpoint requires an explicit `metrics.read` scope and the
+configured desktop grant; `desktop.read` alone is not sufficient. Add
+`metrics.read` only to a dedicated scraping principal for token or mTLS
+profiles. The batch route checks every constituent command as a whole, so one
+denied command denies the entire batch before any command executes. Unknown
+actions are rejected without a native call.
 
 Every command and batch also carries `X-RBee-Lease-ID`. The authenticated
 principal must own that lease; a missing, malformed, expired or foreign lease is
@@ -195,8 +198,18 @@ reconciliation use a separate bounded control budget (5/s per principal, burst
 concurrency budget, independent of the command slots, so a release or outcome
 lookup is not shed merely because every native command handler is occupied.
 Recovery and reconciliation therefore remain available while native work is
-saturated. Keyed rate tables are bounded; a full table with no expired entries
-rejects new keys fail-closed rather than evicting an active bucket.
+saturated.
+
+Optional `/metrics` scrapes share the pre-authentication stage and raw TCP
+connection cap but use a separate small scrape budget (2/s per principal, burst
+2; 5/s global, burst 5) and their own 2-handler concurrency budget. A scrape
+never consumes native-work or control budget, never requires a lease, never
+calls the native backend and never creates a request outcome record. Scrape
+failures use the normal JSON error envelope (401/403/404/405/400/429/503);
+successful scrapes use `Content-Type: text/plain; version=0.0.4; charset=utf-8`
+with `Cache-Control: no-store` from the common header wrapper. Keyed rate tables
+are bounded; a full table with no expired entries rejects new keys fail-closed
+rather than evicting an active bucket.
 
 The source key is the TCP peer address. `X-Forwarded-For`, `X-Real-IP` and
 similar forwarding headers are not trusted, because the listener is not placed
@@ -227,9 +240,22 @@ logged. Lease identifiers are not logged; lease desktop and generation are
 recorded instead. Successful focus read logs may include the state, geometry
 generation and focused window dimensions only.
 
+Executor lifecycle and fault transitions emit one bounded `executor state
+transition` record with fixed `from`, `to` and `reason` fields (fault reasons are
+fixed enumerated classes, never raw errors) at the actual transition. Fault
+transitions are error-level and duplicate fault calls do not emit duplicate
+records; successful periodic idle probes do not log per tick. Both JSON and
+text log formats use the same fixed fields and redaction rules.
 High-volume successful command and read events are emitted at debug level.
 Authentication and rate-limit denials are warnings but remain bounded by the
 pre-authentication admission stage and the fixed event fields.
+
+Optional metrics expose only fixed family names, fixed label values and
+numeric counters/gauges/histograms. No credential, token, focus token, desktop
+or instance identifier, lease identifier, path, request body or raw backend
+error is ever a metric label. Scrape requests are authenticated and rate-limited
+like other management routes; the metrics handler does not log response values
+or credentials.
 
 ## Request limits
 
@@ -314,6 +340,16 @@ Accepted jobs publish authoritative outcomes: completed commands report
 uncertain native results `unknown`. `ErrUncertain` faults the executor
 immediately. A completed multi-command job is not labelled partial merely because
 it contains multiple commands.
+
+Optional periodic idle probing runs `backend.Info` only as one non-accumulating
+maintenance job on the serial worker when the executor is ready and idle
+(including a valid unexpired leased idle state). It skips client work, releasing
+leases, cleanup, draining, faulted, starting and invalid-lease states; it does
+not mutate lease, focus/token, input or user/request state, and updates
+geometry/age only while current. Cooperative stop cancellation during shutdown
+or lease release is not a fault; genuine failure, timeout or a non-cooperative
+call uses the existing fault/fence path. The startup display probe remains
+mandatory even when `desktop.probe_interval` is `0s`.
 
 ## mTLS identities
 
@@ -511,14 +547,26 @@ cancellation retains its typed outcome.
   quotas remain future hardening.
 - Audit records go to the configured process logger only; there is no separate
   tamper-evident audit sink or remote collector.
+- Metrics are disabled by default; when enabled, they expose only a fixed
+  bounded Prometheus 0.0.4 pull schema from a process-local per-instance
+  collector (no global singleton, no dynamic labels). There is no push
+  exporter and no metrics endpoint on a separate listener. Metrics are
+  aggregates, not audit events or proof of application receipt, and reset on
+  restart. Scrape rate/concurrency budgets are deliberately small; a scraper
+  must handle 429 and schedule within its budget.
 - Rate-limit logs are fixed-field warnings but are not sampled; the
   pre-authentication stage bounds how fast an unauthenticated source can
   generate them.
 - Without `X-RBee-Request-ID`, a lost response has no replay protection.
 - The native backend supports one Linux X11 screen. Wayland, multi-monitor
   topology and non-ASCII text input are not supported.
-- There is no periodic idle display probe or automatic recovery from a faulted
-  executor; an ambiguous stuck native call requires supervised reset.
+- The optional periodic idle probe runs `Info` only while the executor is idle
+  and eligible (`desktop.probe_interval`, default 15s; `0s` disables periodic
+  only) and is not a continuous probe during active work. There is no automatic
+  recovery from a faulted executor; cooperative probe cancellation during
+  shutdown/release preserves a healthy desktop, while a genuine failure, timeout
+  or ambiguous stuck native call requires supervised reset. A mid-CGO display
+  loss can still terminate the process and requires supervisor recovery.
 - An execution timeout after native input has begun does not prove that no side
   effect occurred. Clients must not automatically retry ambiguous commands.
 - Token and certificate mapping rotation/revocation are restart-based; there is

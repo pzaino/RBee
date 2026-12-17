@@ -60,7 +60,10 @@ The configuration file is a single JSON object.
 - Empty files are rejected.
 - Files larger than 1 MiB are rejected.
 - Durations are strings understood by Go's `time.ParseDuration`, for example
-  `"5s"`, `"30s"`, `"5m"` or `"1h30m"`. Numeric durations are rejected.
+  `"5s"`, `"30s"`, `"5m"` or `"1h30m"`. Numeric or `null` durations are
+  rejected, as are malformed or overflowed duration values.
+- `observability.enable_metrics` must be a JSON boolean; explicit `null` or
+  non-boolean values and a `null` observability object are rejected.
 - Token values, private keys and other secrets are not configuration fields.
   Credential material is referenced by file path.
 
@@ -84,6 +87,7 @@ The configuration file is a single JSON object.
 | `security.mode` | `tls_token` |
 | `security.cert_file`, `key_file`, `ca_file`, `credentials_file` | empty |
 | `desktop.id` | empty |
+| `desktop.probe_interval` | `15s` |
 | `execution.queue_capacity` | `16` |
 | `execution.command_timeout` | `10s` |
 | `execution.max_command_timeout` | `30s` |
@@ -102,6 +106,7 @@ The configuration file is a single JSON object.
 | `rate_limit.pre_auth_per_second` | `20` |
 | `rate_limit.pre_auth_burst` | `20` |
 | `api.enable_v1` | `false` |
+| `observability.enable_metrics` | `false` |
 | `logging.level` | `info` |
 | `logging.format` | `json` |
 
@@ -111,7 +116,9 @@ have no safe defaults. A configuration that omits them fails validation.
 API v2 command routes (`/v2/commands`, `/v2/commands/batch`) and
 `GET /v2/geometry` are always registered. `api.enable_v1=true` additionally
 registers the legacy `/v1/rb` and `/v1/rb/batch` routes. With the default
-`false`, v1 requests return 404. Both versions follow `docs/api.md`.
+`false`, v1 requests return 404. `observability.enable_metrics=true` additionally
+registers `GET /metrics`; with the default `false`, `/metrics` returns 404. Both
+API versions follow `docs/api.md`; metrics follow `docs/metrics.md`.
 
 ## Environment overrides
 
@@ -134,6 +141,7 @@ registers the legacy `/v1/rb` and `/v1/rb/batch` routes. With the default
 | `RBEE_SECURITY_CA_FILE` | `security.ca_file` |
 | `RBEE_SECURITY_CREDENTIALS_FILE` | `security.credentials_file` |
 | `RBEE_DESKTOP_ID` | `desktop.id` |
+| `RBEE_DESKTOP_PROBE_INTERVAL` | `desktop.probe_interval` |
 | `RBEE_EXECUTION_QUEUE_CAPACITY` | `execution.queue_capacity` |
 | `RBEE_EXECUTION_COMMAND_TIMEOUT` | `execution.command_timeout` |
 | `RBEE_EXECUTION_MAX_COMMAND_TIMEOUT` | `execution.max_command_timeout` |
@@ -152,6 +160,7 @@ registers the legacy `/v1/rb` and `/v1/rb/batch` routes. With the default
 | `RBEE_RATE_LIMIT_PRE_AUTH_PER_SECOND` | `rate_limit.pre_auth_per_second` |
 | `RBEE_RATE_LIMIT_PRE_AUTH_BURST` | `rate_limit.pre_auth_burst` |
 | `RBEE_API_ENABLE_V1` | `api.enable_v1` |
+| `RBEE_OBSERVABILITY_ENABLE_METRICS` | `observability.enable_metrics` |
 | `RBEE_LOGGING_LEVEL` | `logging.level` |
 | `RBEE_LOGGING_FORMAT` | `logging.format` |
 
@@ -232,6 +241,47 @@ no direct native path.
   validates scroll commands again, and `/v2/capabilities` advertises the
   effective limit and `scroll_unit: "wheel_detent"`. A zero standalone SDK
   limit means only the absolute 10000 ceiling; it never disables that ceiling.
+- `desktop.probe_interval` controls the periodic idle display probe. The default
+  is `15s`; legal values are `0s` or `1s..10m`. `0s` disables periodic probing
+  only: the startup display/XTEST probe remains mandatory. The probe runs as a
+  single non-accumulating maintenance job on the serial worker only when the
+  executor is ready and idle, including a valid unexpired leased idle state, and
+  skips client work, releasing leases, cleanup, draining, faulted and invalid
+  lease states. It calls only backend `Info`, never mutates lease, focus/token,
+  input or request state, and updates geometry/age only while current. A
+  cooperative stop cancellation during shutdown/release does not fault a
+  healthy desktop; a genuine failure, timeout or non-cooperative call uses the
+  existing fault/fence machinery. A successful probe is not application input
+  proof and is not logged per tick.
+
+## Observability and metrics
+
+`observability.enable_metrics` defaults to `false`; existing configurations
+load with metrics disabled. When enabled, `GET /metrics` is registered on the
+existing management listener and exposes a fixed Prometheus text exposition
+0.0.4 schema from a per-process bounded collector with no global singleton and
+no dynamic or high-cardinality labels. It requires the active `local_token`,
+`tls_token` or `mtls` authentication profile, an explicit `metrics.read` scope
+and the configured desktop grant. It does not require a lease, never calls the
+native backend, never charges native work or creates a request outcome record,
+and remains available while the executor is faulted or draining. Query strings,
+request bodies and methods other than `GET` are rejected.
+
+The metrics route shares the raw TCP connection limit and pre-authentication
+stage. It has a separate small scrape concurrency budget of 2 handlers and
+separate fixed rate budgets (2 scrapes/s, burst 2 per principal; 5 scrapes/s,
+burst 5 global), independent of native work and control budgets. Typical fixed
+payload size is about 17 KiB; rendering refuses payloads over 256 KiB. The
+collector snapshot copies fixed gauges/counters under executor/collector locks
+and releases them before rendering or response I/O. See
+[docs/metrics.md](metrics.md) for the families, labels, histogram buckets and
+accounting points.
+
+The `metrics.read` scope is accepted in token and certificate principals for the
+selected security profile. Configure a dedicated scraping principal with
+`metrics.read` and the desktop grant; do not add the scope to interactive
+clients unless they need it. No CLI flag supplies secrets or metrics scope; use
+the strict credentials file.
 
 A v2 `moveMouse` must carry both coordinates explicitly; `0,0` is valid only
 when both fields are present. A v1 move keeps its historical schema.
@@ -279,9 +329,16 @@ desktop backend and remain available while native work is blocked.
 
 Readiness reflects the executor's cached state. A display-unavailable result or
 an ambiguous stuck native call faults the executor and makes `/readyz` return
-503; there is no automatic unfencing. There is no periodic idle display probe in
-this revision, so a display that disappears while idle is detected on the next
-command or restart, not continuously.
+503; there is no automatic unfencing. The optional periodic idle display probe
+(`desktop.probe_interval`) runs `Info` through the serial worker when the
+service is ready and idle (including a valid leased idle service), skips work,
+release, cleanup, drain, fault and starting/invalid-lease states without
+accumulating queued probes, and updates geometry/age only while current.
+Cooperative stop cancellation during shutdown or release preserves a healthy
+desktop; genuine failure, timeout or a non-cooperative call faults through the
+existing fence machinery. The probe remains an idle health check, not proof that
+an application acted on input or that an external display fault across a
+blocking CGO call can be prevented.
 
 ## Rate limiting
 
@@ -312,6 +369,13 @@ reconciliation use a separate fixed control budget (5/s per principal, burst 5;
 50/s global, burst 50) and a separate bounded handler-concurrency budget. This
 keeps recovery and reconciliation available while native work is saturated; it
 is not an unlimited bypass.
+
+Optional `/metrics` scrapes share pre-authentication admission and the raw TCP
+connection cap but use a separate small scrape budget: 2 scrapes/s with burst 2
+per principal and 5 scrapes/s with burst 5 global, plus 2 dedicated scrape
+handler-concurrency slots. A scrape never consumes the native-work or control
+budgets. Scrape denials return 429 `rate_limited`; clients should respect
+`Retry-After`/monitoring intervals rather than retrying immediately.
 
 `rate_limit.burst` must be at least the largest batch cost an operator intends
 to admit, including scroll-detent and focus-guard units; the default `32` covers
@@ -355,6 +419,9 @@ The loader rejects:
 - unsupported security, logging-level or logging-format values;
 - missing credential paths required by the selected security mode;
 - a missing `desktop.id`;
+- `desktop.probe_interval` outside `0s` or `1s..10m`, negative, malformed or
+  overflowing; explicit `null` durations and non-boolean/null observability
+  switches are rejected;
 - `execution.max_command_timeout` smaller than `execution.command_timeout`;
 - `server.write_timeout` not greater than `execution.max_command_timeout`;
 - `server.write_timeout` smaller than `server.read_timeout` plus

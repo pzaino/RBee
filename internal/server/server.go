@@ -33,6 +33,7 @@ import (
 	"github.com/pzaino/RBee/internal/authz"
 	"github.com/pzaino/RBee/internal/desktop"
 	"github.com/pzaino/RBee/internal/executor"
+	"github.com/pzaino/RBee/internal/metrics"
 	"github.com/pzaino/RBee/internal/security"
 	"github.com/pzaino/RBee/pkg/api"
 )
@@ -43,6 +44,7 @@ type Admission interface {
 	AllowPreAuth(source string) bool
 	ReserveWork(principalID string, work int) (commit func(), cancel func(), allowed bool, stage string)
 	AllowControl(principalID string) bool
+	AllowMetrics(principalID string) bool
 }
 
 // Execution is the serial native execution boundary.
@@ -63,6 +65,7 @@ type Execution interface {
 	SubmitLeaseRequest(context.Context, []api.Command, string, string, executor.RequestMeta) (executor.Outcome, error)
 	SubmitLeaseRequestWithCharge(context.Context, []api.Command, string, string, executor.RequestMeta, executor.WorkCharger) (executor.Outcome, error)
 	RequestOutcome(string, string) (executor.RequestOutcome, bool)
+	MetricsSnapshot() metrics.Snapshot
 	BeginShutdown()
 	Wait(context.Context) error
 	Cleanup(context.Context) error
@@ -79,7 +82,11 @@ type Config struct {
 	CommandTimeout        time.Duration
 	AuthScheme            string
 	EnableV1              bool
+	EnableMetrics         bool
+	TCPStats              func() metrics.TCPStats
 }
+
+const metricsConcurrencyLimit = 2
 
 // Server owns the legacy HTTP routes, the injected desktop backend, the
 // admission stages and the structured logger.
@@ -96,8 +103,11 @@ type Server struct {
 	maxScrollMagnitude int
 	commandTimeout     time.Duration
 	enableV1           bool
+	enableMetrics      bool
+	tcpStats           func() metrics.TCPStats
 	slots              chan struct{}
 	controlSlots       chan struct{}
+	metricsSlots       chan struct{}
 	mux                *http.ServeMux
 	handler            http.Handler
 }
@@ -153,8 +163,11 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 		maxScrollMagnitude: cfg.MaxScrollMagnitude,
 		commandTimeout:     cfg.CommandTimeout,
 		enableV1:           cfg.EnableV1,
+		enableMetrics:      cfg.EnableMetrics,
+		tcpStats:           cfg.TCPStats,
 		slots:              make(chan struct{}, cfg.MaxConcurrentRequests),
 		controlSlots:       make(chan struct{}, cfg.MaxConcurrentRequests),
+		metricsSlots:       make(chan struct{}, metricsConcurrencyLimit),
 	}
 	s.mux = http.NewServeMux()
 	if cfg.EnableV1 {
@@ -170,6 +183,9 @@ func New(exec Execution, admission Admission, logger *slog.Logger, auth security
 	s.mux.Handle("/v2/sessions/{lease_id}/lease", s.controlPipeline(http.HandlerFunc(s.renewSessionHandler)))
 	s.mux.Handle("/v2/capabilities", s.controlPipeline(http.HandlerFunc(s.capabilitiesHandler)))
 	s.mux.Handle("/v2/requests/{request_id}", s.controlPipeline(http.HandlerFunc(s.requestOutcomeHandler)))
+	if cfg.EnableMetrics {
+		s.mux.Handle("/metrics", s.metricsPipeline(http.HandlerFunc(s.metricsHandler)))
+	}
 	s.mux.HandleFunc("/healthz", s.healthHandler)
 	s.mux.HandleFunc("/readyz", s.readyHandler)
 	s.mux.HandleFunc("/", s.notFoundHandler)
@@ -212,6 +228,13 @@ func (s *Server) commandPipeline(next http.Handler) http.Handler {
 // command concurrency is saturated.
 func (s *Server) controlPipeline(next http.Handler) http.Handler {
 	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.controlSlots, "control", next)))
+}
+
+// metricsPipeline keeps the shared pre-auth and TCP admission stages while
+// giving optional scrapes their own small handler-concurrency budget. It does
+// not consume native command slots, a lease or a request outcome record.
+func (s *Server) metricsPipeline(next http.Handler) http.Handler {
+	return s.preAuthLimitMiddleware(s.authMiddleware(s.concurrencyLimitMiddleware(s.metricsSlots, "metrics", next)))
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -319,6 +342,19 @@ func (s *Server) admitControl(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if !s.admission.AllowControl(principal.ID) {
 		s.rejectRateLimit(w, "control", "principal", principal.ID)
+		return false
+	}
+	return true
+}
+
+func (s *Server) admitMetrics(w http.ResponseWriter, r *http.Request) bool {
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return false
+	}
+	if !s.admission.AllowMetrics(principal.ID) {
+		s.rejectRateLimit(w, "metrics", "principal", principal.ID)
 		return false
 	}
 	return true
@@ -1030,6 +1066,43 @@ func (s *Server) sessionStatusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeLease(w, http.StatusOK, lease)
+}
+
+func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		s.writeError(w, http.StatusBadRequest, api.ErrorInvalidRequest, "invalid request")
+		return
+	}
+	principal, ok := security.PrincipalFromContext(r.Context())
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, api.ErrorUnauthorized, "unauthorized")
+		return
+	}
+	if err := s.authorizer.Authorize(principal, security.ScopeMetricsRead); err != nil {
+		s.writeError(w, http.StatusForbidden, api.ErrorForbidden, "forbidden")
+		return
+	}
+	if !s.admitMetrics(w, r) {
+		return
+	}
+	snapshot := s.exec.MetricsSnapshot()
+	if s.tcpStats != nil {
+		snapshot.TCP = s.tcpStats()
+	}
+	payload, err := metrics.Render(snapshot)
+	if err != nil {
+		s.logger.Error("metrics render failed", "error_class", "render_failed")
+		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(payload); err != nil {
+		s.logger.Debug("metrics write failed", "error_class", "write_failed")
+	}
 }
 
 func (s *Server) capabilitiesHandler(w http.ResponseWriter, r *http.Request) {

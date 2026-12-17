@@ -77,6 +77,9 @@ func TestNilSetFailsClosed(t *testing.T) {
 	if set.AllowGlobal() {
 		t.Fatal("nil set allowed the global budget")
 	}
+	if set.AllowMetrics("engine-1") {
+		t.Fatal("nil set allowed a metrics scrape")
+	}
 }
 
 func TestPreAuthBudgetsArePerSource(t *testing.T) {
@@ -315,6 +318,44 @@ func TestControlBudgetIsIndependentOfWork(t *testing.T) {
 	}
 	if !set.AllowControl("engine-1") {
 		t.Fatal("control budget was blocked by native-work saturation")
+	}
+}
+
+func TestMetricsBudgetIsSmallIndependentAndBounded(t *testing.T) {
+	cfg := validConfig()
+	cfg.PerPrincipalPerSecond = rate.Limit(0.000001)
+	cfg.PerPrincipalBurst = 1
+	cfg.GlobalPerSecond = rate.Limit(0.000001)
+	cfg.GlobalBurst = 1
+	set, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if commit, _, allowed, stage := set.ReserveWork("engine-1", 1); !allowed {
+		t.Fatalf("work reservation denied: %s", stage)
+	} else {
+		commit()
+	}
+	if !set.AllowControl("engine-1") {
+		t.Fatal("control budget was blocked by native-work saturation")
+	}
+	if !set.AllowMetrics("engine-1") {
+		t.Fatal("metrics budget was blocked by native-work saturation")
+	}
+	if !set.AllowMetrics("engine-1") {
+		t.Fatal("second metrics scrape within the small burst was denied")
+	}
+	if set.AllowMetrics("engine-1") {
+		t.Fatal("third metrics scrape exceeded the per-principal burst")
+	}
+	if !set.AllowMetrics("engine-2") {
+		t.Fatal("metrics per-principal burst was not independent")
+	}
+	if !set.AllowMetrics("engine-3") || !set.AllowMetrics("engine-4") {
+		t.Fatal("metrics global burst denied an allowed scrape")
+	}
+	if set.AllowMetrics("engine-5") {
+		t.Fatal("metrics global budget did not bound distinct principals")
 	}
 }
 

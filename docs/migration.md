@@ -19,7 +19,8 @@ The current API is documented in [api.md](api.md). Configuration is documented i
 | Focus | Unavailable | `GET /v2/focus` live read without a lease; optional v2 `expected_focus` guard |
 | Scroll | Selector/value rejected | V2-only wheel-detent `scroll` with explicit signed deltas |
 | Security | Anonymous | Bearer token, TLS token or mTLS profile |
-| Rate admission | One per-request limiter | Pre-auth + per-principal/global work budgets |
+| Rate admission | One per-request limiter | Pre-auth + per-principal/global work budgets + separate control/scrape budgets |
+| Observability | Ad-hoc logs only | Structured lifecycle/fault logs, optional fixed-schema `/metrics`, periodic idle display probe |
 | Configuration | Flags only | Strict typed JSON + environment + explicit CLI overrides |
 | Credentials | None | Restricted credentials file with token digests or certificate mappings |
 | Logging | Ad-hoc | Structured bounded audit events |
@@ -59,6 +60,17 @@ Notes:
 - Credentials and TLS material are file references, never inline secrets.
 - `api.enable_v1` defaults to `false`. Set it to `true` only for a legacy
   consumer that has not moved to v2.
+- `observability.enable_metrics` defaults to `false`; existing configurations
+  load with metrics disabled and `/metrics` absent (404). Set it to `true` only
+  when a dedicated scraper principal has `metrics.read` and the desktop grant.
+  The observability block is strict: `enable_metrics` must be a JSON boolean,
+  explicit `null`/non-boolean values and a `null` observability object are
+  rejected.
+- `desktop.probe_interval` defaults to `15s`. Existing configurations without
+  the field gain the periodic idle probe on that interval. Set it to `0s` to
+  disable periodic probing only; the startup display probe is still mandatory.
+  Non-zero values must be in `1s..10m`; malformed, `null` or overflow durations
+  fail startup.
 - `rate_limit.burst` now defaults to 32 so a full default batch can be admitted.
   Set it at least as large as any batch the deployment will submit.
 - `server.max_connections` is an additive setting with default 128 (range
@@ -112,7 +124,11 @@ chmod 600 /etc/rbee/credentials.json
 
 Tokens must be at least 32 bytes. Only the digest is stored. For mTLS, add a
 `certificates` section with verified leaf fingerprints; CN and SAN are not used
-as identities.
+as identities. The accepted scopes are now `desktop.read`, `lease.manage`,
+`input.mouse`, `input.keyboard` and `metrics.read`. Add `metrics.read` only to a
+dedicated metrics scraper principal when the optional endpoint is enabled; it
+does not imply command or lease rights and requires the configured desktop
+grant.
 
 ## API migration
 
@@ -235,6 +251,33 @@ and the originating instance/lease/generation. It is scoped to the owning
 principal. V2 execution responses carry the same typed outcome; inspect it
 rather than assuming a 2xx response means successful input.
 
+### 8. Optional metrics scrape and idle probe
+
+Metrics are opt-in. To expose the fixed Prometheus 0.0.4 schema, add
+`"observability": {"enable_metrics": true}` to configuration (or set
+`RBEE_OBSERVABILITY_ENABLE_METRICS=true`) and provision a dedicated principal
+with `metrics.read` and the configured desktop grant. Scrape with the active
+security profile (bearer on `local_token`/`tls_token`, or a verified mapped
+client certificate on `mtls`):
+
+```http
+GET /metrics
+Authorization: Bearer <scraper token>
+```
+
+The route is bodyless/queryless `GET` only, does not need a lease, does not call
+the native backend, charges no native work and creates no request outcome
+record. It remains available while faulted or draining. It uses a small
+separate scrape budget (2/s burst 2 per principal; 5/s burst 5 global; 2 scrape
+handler slots) sharing pre-authentication admission and the TCP connection cap.
+Payloads use the fixed schema documented in [metrics.md](metrics.md); metrics
+are aggregates, not audit logs or delivery proof, and reset on restart.
+
+Periodic idle probing is enabled by default at `desktop.probe_interval: "15s"`
+and runs `backend.Info` only on the idle serial worker, skipping busy, release,
+cleanup, drain, fault and invalid-lease states. Set `"probe_interval": "0s"` to
+disable periodic probing only; the startup display probe remains mandatory.
+
 ## Go client migration
 
 Current client:
@@ -309,6 +352,8 @@ To return to the previous RBee revision:
 4. verify lease acquisition and a non-input readiness check before resuming
    automation.
 
-Leases, outcomes and focus tokens are process-local, so a rollback also clears
-them. Do not reuse request IDs or focus tokens across incompatible deployments
-expecting the old outcome or observation to survive.
+Leases, outcomes, focus tokens and metric counters/histograms are process-local,
+so a rollback or restart also clears them. Do not reuse request IDs or focus
+tokens across incompatible deployments expecting the old outcome or observation
+to survive. Reset or recreate any scraper state that assumes per-process metric
+counters; metrics are aggregates and reset on every restart.

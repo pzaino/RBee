@@ -46,6 +46,7 @@ const (
 	ScopeLeaseManage   = "lease.manage"
 	ScopeInputMouse    = "input.mouse"
 	ScopeInputKeyboard = "input.keyboard"
+	ScopeMetricsRead   = "metrics.read"
 )
 
 // Principal is an authenticated client identity.
@@ -332,7 +333,7 @@ func decodeHash(value, field string) ([sha256.Size]byte, error) {
 
 func validScope(scope string) bool {
 	switch scope {
-	case ScopeDesktopRead, ScopeLeaseManage, ScopeInputMouse, ScopeInputKeyboard:
+	case ScopeDesktopRead, ScopeLeaseManage, ScopeInputMouse, ScopeInputKeyboard, ScopeMetricsRead:
 		return true
 	default:
 		return false

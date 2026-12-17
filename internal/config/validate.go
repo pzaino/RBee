@@ -17,6 +17,7 @@ package config
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/pzaino/RBee/internal/executor"
 	"github.com/pzaino/RBee/internal/netpolicy"
@@ -87,6 +88,10 @@ func (c Config) Validate() error {
 
 	if strings.TrimSpace(c.Desktop.ID) == "" {
 		return fmt.Errorf("desktop.id must not be empty")
+	}
+	probeInterval := c.Desktop.ProbeInterval.Std()
+	if probeInterval < 0 || (probeInterval != 0 && (probeInterval < time.Second || probeInterval > 10*time.Minute)) {
+		return fmt.Errorf("desktop.probe_interval must be 0s or between 1s and 10m")
 	}
 
 	if c.Execution.QueueCapacity < 1 || c.Execution.QueueCapacity > maxQueueCapacity {

@@ -26,6 +26,7 @@ import (
 	"fmt"
 
 	"github.com/pzaino/RBee/internal/desktop"
+	"github.com/pzaino/RBee/internal/metrics"
 	"github.com/pzaino/RBee/pkg/api"
 )
 
@@ -110,8 +111,10 @@ func (e *Executor) runFocusJob(ctx context.Context, charge WorkCharger) (FocusSn
 			cancel()
 			return FocusSnapshot{}, err
 		}
+		e.metrics.WorkUnitsAdmitted(metrics.WorkFocus, 1)
 	}
 	e.queue = append(e.queue, j)
+	e.recordJobAdmittedLocked(j)
 	e.cond.Signal()
 	e.mu.Unlock()
 

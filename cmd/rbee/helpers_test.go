@@ -44,6 +44,7 @@ import (
 	"github.com/pzaino/RBee/internal/desktop"
 	desktopfake "github.com/pzaino/RBee/internal/desktop/fake"
 	"github.com/pzaino/RBee/internal/executor"
+	"github.com/pzaino/RBee/internal/metrics"
 	"github.com/pzaino/RBee/internal/ratelimit"
 	"github.com/pzaino/RBee/internal/security"
 	serverpkg "github.com/pzaino/RBee/internal/server"
@@ -405,6 +406,10 @@ func (a *recordingAdmission) AllowControl(principalID string) bool {
 	return a.inner.AllowControl(principalID)
 }
 
+func (a *recordingAdmission) AllowMetrics(principalID string) bool {
+	return a.inner.AllowMetrics(principalID)
+}
+
 func (a *recordingAdmission) work() []int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -482,6 +487,8 @@ func startD04Server(t *testing.T, opts d04ServerOptions) *d04RunningServer {
 		OutcomeRetention:   cfg.Execution.OutcomeRetention.Std(),
 		OutcomeCapacity:    cfg.Execution.OutcomeCapacity,
 		MaxScrollMagnitude: cfg.Execution.MaxScrollMagnitude,
+		ProbeInterval:      cfg.Desktop.ProbeInterval.Std(),
+		Logger:             logger,
 	})
 	if err != nil {
 		t.Fatalf("executor.New: %v", err)
@@ -496,6 +503,7 @@ func startD04Server(t *testing.T, opts d04ServerOptions) *d04RunningServer {
 	if profile.Mode == security.ModeMTLS {
 		authScheme = ""
 	}
+	var listener net.Listener
 	srv, err := serverpkg.New(exec, admission, logger, auth, serverpkg.Config{
 		DesktopID:             cfg.Desktop.ID,
 		MaxBodyBytes:          cfg.Server.MaxBodyBytes,
@@ -506,11 +514,18 @@ func startD04Server(t *testing.T, opts d04ServerOptions) *d04RunningServer {
 		CommandTimeout:        cfg.Execution.CommandTimeout.Std(),
 		AuthScheme:            authScheme,
 		EnableV1:              cfg.API.EnableV1,
+		EnableMetrics:         cfg.Observability.EnableMetrics,
+		TCPStats: func() metrics.TCPStats {
+			if bounded, ok := listener.(*boundedListener); ok {
+				return bounded.MetricsSnapshot()
+			}
+			return metrics.TCPStats{}
+		},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
 	}
-	listener, err := openListener(cfg, profile, tlsConfig != nil)
+	listener, err = openListener(cfg, profile, tlsConfig != nil)
 	if err != nil {
 		t.Fatalf("openListener: %v", err)
 	}

@@ -709,6 +709,41 @@ Client properties:
   is given, and loads a client certificate/key pair for mTLS when both are
   provided.
 
+## Metrics endpoint (optional)
+
+When `observability.enable_metrics=true` (default `false`), the management
+listener also registers:
+
+```http
+GET /metrics
+Authorization: Bearer <token>
+```
+
+`GET /metrics` requires the active security profile (`local_token`,
+`tls_token` or `mtls`) and an explicit `metrics.read` scope plus the configured
+desktop grant. `desktop.read` alone is not sufficient. On `mtls`, present a
+verified mapped client certificate; bearer fallback does not apply. The route
+does not require a lease and never acquires or modifies one, calls the native
+desktop, charges native work or creates a request outcome record. It remains
+available while the executor is faulted or draining.
+
+The method must be `GET`; other methods return `405 method_not_allowed` with
+`Allow: GET`. A query string, `ForceQuery` empty query or any request body
+returns `400 invalid_request`. A successful response uses
+`Content-Type: text/plain; version=0.0.4; charset=utf-8` and a fixed,
+bounded Prometheus text exposition schema (typical payload about 17 KiB;
+rendering rejects payloads over 256 KiB). Failures use the normal JSON error
+envelope. When metrics are disabled, `/metrics` returns `404 not_found`.
+
+The endpoint shares pre-authentication admission and the raw TCP connection
+cap. It has its own small scrape budget (2 scrapes/s, burst 2 per principal;
+5 scrapes/s, burst 5 global), a separate 2-slot scrape concurrency budget and
+does not consume native-work or control budgets. Scrape rate exhaustion returns
+`429 rate_limited`. The fixed families, labels, histogram buckets and accounting
+points are listed in [metrics.md](metrics.md). Metrics are process-local
+aggregates, not audit logs or proof that an application received input; they
+reset on restart.
+
 ## Health probes
 
 `GET` and `HEAD` are accepted on `/healthz` and `/readyz`. Successful probes

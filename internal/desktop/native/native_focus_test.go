@@ -47,6 +47,7 @@ func (fixtureAdmission) ReserveWork(string, int) (func(), func(), bool, string) 
 	return func() {}, func() {}, true, ""
 }
 func (fixtureAdmission) AllowControl(string) bool { return true }
+func (fixtureAdmission) AllowMetrics(string) bool { return true }
 
 type fixtureFocusWindow struct {
 	conn   *xgb.Conn

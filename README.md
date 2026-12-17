@@ -3,7 +3,8 @@
 RBee is a loopback management service for one Linux X11 desktop. It provides an
 authenticated command API for pointer, keyboard and text input, with exclusive
 desktop leases, bounded idempotent request execution, live geometry and focus
-observation, and structured operational logging.
+observation, periodic idle display probing, structured operational logging and
+optional bounded Prometheus metrics.
 
 RBee is designed for isolated VDI desktops. It is not a remote-access gateway,
 does not provide screen reading, and is not yet a production security boundary.
@@ -27,8 +28,13 @@ input are not supported.
   HTTP handler concurrency, with TLS handshake and shutdown socket discipline.
 - Bearer-token, TLS bearer-token and mTLS security profiles.
 - Three-stage admission with per-principal and global work budgets.
+- Optional periodic idle display probe on the serial worker (`desktop.probe_interval`,
+  default `15s`; `0s` disables periodic only, never the startup probe).
+- Optional `GET /metrics` Prometheus text exposition 0.0.4 with a fixed,
+  bounded schema, explicit `metrics.read` scope and a separate small scrape
+  budget. Metrics are disabled by default.
 - Strict configuration and credential parsing, including duplicate-key rejection.
-- Structured audit events for security and execution decisions.
+- Redacted structured audit and lifecycle/fault events with fixed fields.
 
 ## Build
 
@@ -80,6 +86,17 @@ chmod 600 /etc/rbee/credentials.json
 DISPLAY=:0 GOTOOLCHAIN=go1.26.11 ./bin/rbee -config /etc/rbee/config.json
 ```
 
+Periodic idle display probing defaults to `15s`; set `desktop.probe_interval`
+to a value between `1s` and `10m`, or `0s` to disable periodic probing only.
+The startup probe is always required.
+
+The optional metrics endpoint is disabled unless
+`observability.enable_metrics=true`. When enabled, `GET /metrics` requires the
+active security profile, an explicit `metrics.read` scope and the configured
+desktop grant. It never requires a lease, charges native work or creates a
+request outcome record. See [docs/metrics.md](docs/metrics.md) and the
+[supervisor runbook](docs/supervisor-runbook.md).
+
 The command route is API v2 by default. Acquire a lease, bind a client to it and
 submit work:
 
@@ -120,6 +137,8 @@ Raw HTTP examples and the complete error contract are in
 - [Native desktop behaviour](docs/desktop.md)
 - [Architecture](docs/architecture.md)
 - [Operations and deployment](docs/operations.md)
+- [Metrics schema and scrape contract](docs/metrics.md)
+- [Supervisor state/action runbook](docs/supervisor-runbook.md)
 - [Migration from legacy RBee and v1](docs/migration.md)
 - [Release notes](docs/release-notes.md)
 - [Release validation](docs/release-validation.md)
@@ -147,9 +166,9 @@ xvfb-run -a -s '-screen 0 800x600x24 -noreset -nolisten tcp' \
 
 RBee refuses remote listeners in this revision. It is intended to run on
 loopback behind a trusted VDI supervisor. Bounded accepted connections, TLS
-minimum-version enforcement, credential descriptor validation and
-unauthenticated empty health probes are covered in
+minimum-version enforcement, credential descriptor validation, optional
+authenticated metrics and unauthenticated empty health probes are covered in
 [docs/security.md](docs/security.md), with known limitations and deferred
-remote-activation requirements. Leases, request outcomes and focus tokens are
-process-local; a restart clears them. Do not expose the management port to an
-untrusted network.
+remote-activation requirements. Leases, request outcomes, focus tokens and
+metric counters are process-local; a restart clears them. Do not expose the
+management port to an untrusted network.

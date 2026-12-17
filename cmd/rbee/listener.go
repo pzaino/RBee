@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 
 	"github.com/pzaino/RBee/internal/config"
+	"github.com/pzaino/RBee/internal/metrics"
 	"github.com/pzaino/RBee/internal/security"
 )
 
@@ -122,6 +123,17 @@ func (l *boundedListener) AcceptedConnections() uint64 {
 
 func (l *boundedListener) Capacity() int {
 	return l.capacity
+}
+
+// MetricsSnapshot returns a point-in-time copy of bounded listener counters for
+// optional metrics exposition. It reads atomics only and never holds a lock.
+func (l *boundedListener) MetricsSnapshot() metrics.TCPStats {
+	return metrics.TCPStats{
+		Active:   l.active.Load(),
+		Capacity: l.capacity,
+		Accepted: l.accepted.Load(),
+		Rejected: l.rejected.Load(),
+	}
 }
 
 func (c *boundedConn) Close() error {

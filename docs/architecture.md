@@ -58,7 +58,8 @@ the executor's serial worker.
 |---|---|
 | `cmd/rbee` | Process composition, configuration, credentials, TLS, signals and lifecycle |
 | `internal/server` | HTTP routes, admission, authentication, authorization, response mapping and audit events |
-| `internal/executor` | Queue, leases, request deduplication, deadlines, focus state/tokens, fault state and outcome publication |
+| `internal/executor` | Queue, leases, request deduplication, deadlines, focus state/tokens, periodic idle probe scheduling, fault state, outcome publication and per-instance metric accounting |
+| `internal/metrics` | Fixed-schema per-instance collector and bounded Prometheus text exposition 0.0.4 renderer (no global singleton state) |
 | `internal/desktop` | Narrow native backend interface, optional focus observer and shared desktop types |
 | `internal/desktop/native` | Linux X11/XTEST adapter and bounded XGB focus observer |
 | `internal/desktop/fake` | Deterministic backend for tests |
@@ -96,7 +97,17 @@ For a management route, the HTTP server applies:
 10. Response mapping.
 
 Health probes bypass authentication, rate admission and command concurrency.
-They never call the native desktop.
+They never call the native desktop. When `observability.enable_metrics=true`,
+`GET /metrics` is registered as an optional pipeline over the same listener:
+it shares pre-authentication admission and the raw TCP connection cap, then
+applies the active security profile and a separate 2-slot scrape concurrency
+budget before checking method/query/body, `metrics.read` scope, desktop grant
+and the independent small scrape rate budget. It does not require a lease,
+does not use native/control handler slots, charges no native work and creates
+no request record. It remains available while the executor is faulted or
+draining. A scrape copies fixed gauges/counters under bounded locks and renders
+the response only after releasing them, so no executor lock is held during
+response I/O. When the setting is false the route is absent (404).
 
 The order is deliberate: malformed, unauthenticated, unauthorized or rejected
 work does not consume an authenticated rate budget, and no native call occurs
@@ -145,6 +156,28 @@ cannot overwrite a timeout or fault outcome.
 The worker cannot be pre-empted by Go during a CGO/X11 call. If a native call
 remains active past the deadline, the executor faults and refuses replacement
 work; cleanup cannot be confirmed until the call returns.
+
+The executor also owns the optional periodic idle display probe loop. Ticks are
+non-blocking scheduling offers: under the executor mutex a tick admits at most
+one non-accumulating maintenance job only when state is `ready`, the queue is
+empty, no job is active, no release/cleanup is reserved and there is either no
+lease or a valid unexpired `leased` record. Starting, busy, releasing, cleanup,
+draining, faulted and invalid-lease ticks are skipped without a backend call or
+log. The maintenance job uses the same serial worker and performs only
+`backend.Info`, with a whole-job deadline; it never mutates lease, focus/token,
+input or outcome/request state, and updates cached geometry and probe age only
+while the observation is still current. Cooperative stop cancellation during
+shutdown or lease release returns cancelled without faulting the healthy
+desktop; genuine failure, timeout or a non-cooperative active call uses the
+existing fault/fence transition and cleanup rules.
+
+The executor's per-instance metrics collector records accepted jobs and
+atomically charged work units at admission, terminal job status/effect/duration
+once at `commitJobLocked`, lease transitions at lock-protected state changes,
+cleanup results at authoritative commit, maintenance probe results/skips
+separately and actual fault transitions once. Queued cancellation, drained
+queues and late fenced worker returns cannot double-count; started duration is
+observed only for jobs the worker actually began.
 
 ## Leases
 
@@ -224,9 +257,13 @@ global charges are made together; if global admission fails, the principal
 charge is rolled back. Lease acquisition, renewal, release, status,
 capabilities and outcome reconciliation use a separate bounded control budget
 and a separate control handler-concurrency budget so recovery remains available
-during native-work saturation. Pre-authentication admission
-has a per-source budget plus a fixed global cap. Keyed tables are bounded and
-fail closed when full of active keys rather than evicting an active bucket.
+during native-work saturation. Optional metrics scrapes use their own small
+fixed rate budget (2/s per principal, burst 2; 5/s global, burst 5) and 2
+handler slots, sharing only pre-authentication admission and the TCP connection
+cap; they never consume native or control work budgets. Pre-authentication
+admission has a per-source budget plus a fixed global cap. Keyed tables are
+bounded and fail closed when full of active keys rather than evicting an active
+bucket.
 
 ## Readiness, faults and shutdown
 
@@ -240,9 +277,14 @@ starting --probe success--> ready --shutdown--> draining
 
 `/healthz` reports process liveness. `/readyz` reflects the executor state.
 Startup fails closed unless the X11 probe succeeds. A display-unavailable
-result from input, geometry or focus observation, an uncertain native result, or
-an ambiguous stuck native call faults the executor, clears focus state and
-rejects new work. There is no automatic unfencing.
+result from input, geometry, focus observation or an idle maintenance probe, an
+uncertain native result, a genuine idle-probe failure/timeout or an ambiguous
+stuck native call faults the executor, clears focus state and rejects new work.
+Cooperative cancellation of an in-flight idle probe during shutdown/release is
+classified as cancelled and does not fault a healthy desktop or update
+geometry/age. There is no automatic unfencing. Actual lifecycle transitions emit
+one bounded redacted structured log with fixed `from`, `to` and `reason` fields;
+fault transitions log once and successful idle probe ticks do not log per tick.
 
 On `SIGINT` or `SIGTERM`, readiness is cleared, admission stops, queued jobs are
 cancelled, new/idle/handshaking sockets and the listener are closed while
@@ -261,6 +303,8 @@ RBee keeps all state in memory:
 - rate-limit buckets;
 - cached geometry;
 - the single current focus observation tuple, revision and HMAC token state;
+- optional lifecycle maintenance-probe scheduling state, geometry age and
+  per-instance fixed metrics counters/histograms;
 - fault state.
 
 There is no database, message broker or external queue. A restart clears all of
@@ -271,7 +315,9 @@ restart-based.
 
 | Boundary | Control |
 |---|---|
-| Management client to HTTP | Bounded accepted TCP connections, TLS minimum-version policy, authentication profile, desktop/action authorization, lease ownership, request IDs, rate/work admission |
+| Management client to HTTP | Bounded accepted TCP connections, TLS minimum-version policy, authentication profile, desktop/action/material scope authorization, lease ownership, request IDs, rate/work/control/scrape admission; optional `/metrics` requires explicit `metrics.read` and exposes only fixed aggregate schema |
+| Metrics scrape principal to `/metrics` | Active security profile, explicit `metrics.read` scope plus desktop grant, dedicated small scrape rate/concurrency budget, no lease/native/work/request side effects, fixed labels with no secrets/IDs/paths/raw errors |
+| Executor and metrics to logs/exposition | Fixed fields and enumerated labels; lifecycle/fault events only on transitions; metric render after releasing executor locks; redacted error classes only |
 | Browser page to management port | Loopback-only listener, no CORS enablement, credentials never placed in page context; SDK supplied HTTPClient/transport is a trusted boundary |
 | RBee to X11 | One isolated display per service, XTEST input, supervisor fencing |
 | VDI supervisor to RBee | Readiness, fault state, exit status, graceful shutdown |

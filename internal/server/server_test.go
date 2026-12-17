@@ -69,16 +69,19 @@ type fakeAdmission struct {
 	principalAllowed bool
 	globalAllowed    bool
 	controlAllowed   bool
+	metricsAllowed   bool
 	preAuthKeys      []string
 	principalKeys    []string
 	preAuthCalls     int
 	principalCalls   int
 	globalCalls      int
 	workCalls        []int
+	metricsCalls     int
+	metricsKeys      []string
 }
 
 func permissiveAdmission() *fakeAdmission {
-	return &fakeAdmission{preAuthAllowed: true, principalAllowed: true, globalAllowed: true, controlAllowed: true}
+	return &fakeAdmission{preAuthAllowed: true, principalAllowed: true, globalAllowed: true, controlAllowed: true, metricsAllowed: true}
 }
 
 func (f *fakeAdmission) AllowPreAuth(source string) bool {
@@ -109,6 +112,14 @@ func (f *fakeAdmission) AllowControl(string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.controlAllowed
+}
+
+func (f *fakeAdmission) AllowMetrics(principalID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.metricsCalls++
+	f.metricsKeys = append(f.metricsKeys, principalID)
+	return f.metricsAllowed
 }
 
 func (f *fakeAdmission) counts() (preAuth, principal, global int) {

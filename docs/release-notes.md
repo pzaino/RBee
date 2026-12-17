@@ -89,6 +89,53 @@ published artifact associated with this workspace.
 - TLS and mTLS transports are supported.
 - The default timeout is 20 seconds.
 
+### Observability and supervised recovery
+
+- Optional `GET /metrics` is registered on the existing management listener
+  only when `observability.enable_metrics=true` (default `false`; old configs
+  load disabled). Scrapes require the active security profile, an explicit
+  `metrics.read` scope and the configured desktop grant; `desktop.read` alone is
+  insufficient. The route rejects queries/bodies/other methods, requires no
+  lease, never calls the native backend, charges no native work and creates no
+  request outcome record, and remains accessible while faulted or draining.
+- The metrics collector is per-process (no global singleton), fixed-schema and
+  bounded, with no unbounded maps or dynamic/high-cardinality labels. It renders
+  Prometheus text exposition 0.0.4 after releasing executor/collector locks;
+  typical payloads are about 17 KiB and rendering refuses payloads over 256 KiB.
+  Families cover executor state/queue/readiness, admitted/terminal jobs, work
+  units, fixed-bucket job durations, lease transitions, cleanup results,
+  maintenance probe results/skips, fixed fault reasons, request replays/conflicts
+  and bounded TCP listener counters. See [metrics.md](metrics.md).
+- Metrics scrapes share pre-authentication admission and the TCP connection cap
+  but use a separate small scrape budget (2/s, burst 2 per principal; 5/s, burst
+  5 global) and 2 scrape handler slots, independent of native work and control
+  budgets.
+- `desktop.probe_interval` (default `15s`, env
+  `RBEE_DESKTOP_PROBE_INTERVAL`) adds a periodic idle display probe on the
+  single serial worker. Legal values are `0s` (disable periodic only; startup
+  probe remains mandatory) or `1s..10m`. Ticks admit at most one non-accumulating
+  maintenance job only when ready and idle, including a valid unexpired leased
+  idle state; they skip client work, release/cleanup, drain, fault, starting and
+  invalid-lease states. The probe calls only `backend.Info`, does not mutate
+  lease/focus/token/input/user-record state, and updates geometry/probe age only
+  while current. Cooperative stop cancellation during shutdown/release is
+  cancelled without faulting a healthy desktop; genuine failure, timeout or
+  non-cooperative calls use the existing fault/fence machinery.
+- Fixed D05-A geometry admission accounting: a pre-cancelled or lock-cancelled
+  geometry context is rejected before charging or enqueueing, with locked
+  child-context checks matching focus admission; accepted jobs remain charged
+  and consume one work unit.
+- Structured lifecycle/fault events use bounded fixed fields (`executor state
+  transition`, `from`, `to`, `reason`) in both JSON and text formats, log once
+  per actual transition, never include raw backend errors/secrets, and emit no
+  per-tick log for successful idle probes. See
+  [supervisor-runbook.md](supervisor-runbook.md).
+- Added deterministic, race and loopback/TLS/mTLS tests for fixed metrics
+  schema and counts, scrape auth/scope/admission/redaction, D05-A zero-charge
+  regression, idle probe skip/single-flight/current-update/fault/cooperative
+  cancellation/logging, config strictness and repeated-scrape descriptor/
+  goroutine stability.
+
 ## Breaking changes
 
 - API v1 is disabled by default. Set `api.enable_v1=true` to register
@@ -146,7 +193,27 @@ published artifact associated with this workspace.
   through their opened descriptors.
 - Duplicate Authorization, lease or request-ID headers are rejected.
 - Lease control/reconciliation has a separate bounded budget from native work.
-- Leases and request outcomes do not survive restart.
+- Leases, request outcomes, focus tokens and metric counters do not survive
+  restart.
+- `desktop.probe_interval` defaults to `15s`, so existing configurations gain
+  the periodic idle display probe unless they set `0s`. The startup probe remains
+  mandatory. The probe only calls `Info` while idle/eligible and never mutates
+  lease/focus/token/input/request state; a genuine failure/timeout fences the
+  executor.
+- Metrics remain disabled by default; `/metrics` returns 404 unless
+  `observability.enable_metrics=true`. Enabling it requires a principal with the
+  new `metrics.read` scope and desktop grant. Existing principals without that
+  scope receive 403 and continue to work normally on existing routes.
+- `observability.enable_metrics` must be a JSON boolean; explicit `null`/
+  non-boolean values and a `null` observability object are rejected. Probe
+  interval `null`/malformed/overflow/out-of-range values fail startup.
+- Executor lifecycle/fault transitions now emit bounded structured
+  `executor state transition` records; fault transitions are error-level and
+  emitted once, with fixed reasons and no per-tick probe logs. Log consumers may
+  observe these additional fixed-field events.
+- Optional metrics enablement adds `metrics.read` to the accepted credential
+  scopes for token and certificate principals; a missing scope returns 403 on
+  `/metrics`, not on existing routes.
 
 Existing deployments must read [migration.md](migration.md) before upgrading.
 
@@ -259,6 +326,22 @@ capacity is backpressure, not permission to disable deduplication.
 - Client renewal is explicit; callers must renew before expiry or handle
   `409 lease_expired`.
 - The outcome registry is globally bounded rather than per-principal.
+- Metrics are optional, fixed-schema, process-local aggregates and reset on
+  restart. There is no push exporter, separate metrics listener, dynamic
+  request/principal/desktop labels or metrics endpoint for state/outcome details.
+  Metrics are not audit logs and are not proof that an application received
+  input. Scrape budgets are deliberately small; respect 429 and monitoring
+  intervals. `/metrics` requires `metrics.read` plus the desktop grant.
+- Periodic idle probing is only enabled by configuration, defaults to 15s and
+  only runs `Info` when the service is ready and idle/eligible. It is not a
+  continuous probe while commands/release are active, does not guarantee
+  detection of a display failure that occurs during a blocking CGO call, and
+  does not eliminate X11 focus/display time-of-check/time-of-use limitations.
+  Cooperative cancellation of an in-flight probe during shutdown/release is not
+  a fault; genuine failure/timeout/non-cooperative calls fence the executor.
+- Lifecycle/fault log events use fixed fields and fixed reasons; raw backend
+  errors are not logged. There is no tamper-evident or remote audit sink and no
+  per-tick log for successful idle probes.
 - A successful wheel dispatch does not prove that the focused application
   handled the scroll. Cancellation is observed between detents, not inside a
   RobotGo wheel call; a partial scroll is not counted as a completed logical
@@ -294,5 +377,7 @@ capacity is backpressure, not permission to disable deduplication.
 - [Desktop](desktop.md)
 - [Architecture](architecture.md)
 - [Operations](operations.md)
+- [Metrics schema](metrics.md)
+- [Supervisor state/action runbook](supervisor-runbook.md)
 - [Migration](migration.md)
 - [Release validation](release-validation.md)
