@@ -38,7 +38,13 @@ The example Supervisor configuration runs one `[program:rbee]` with
 `autostart=false`, `autorestart=false`, `startretries=0`, `startsecs=2`,
 `stopsignal=TERM`, `stopwaitsecs=45`, `stopasgroup=false`, `killasgroup=false`,
 `user=rbee`, bounded rotated logs, a restricted local Unix control socket
-(`chmod=0700`) and no `inet_http_server`. The 45s stop budget covers the default
+(`chmod=0700`) and no `inet_http_server`. The D06-R opt-in lab test exercises
+real Supervisor 4.2.5 parsing/start/stop in a disposable owned environment and
+distinguishes `RUNNING` from readiness, verifies fresh identity/lease/native
+smoke, no auto-start/restart/retry, bounded stop escalation and reset before
+restart; see [../deploy/README.md](../deploy/README.md) and
+[release-validation.md](release-validation.md). It does not modify host
+Supervisor or user accounts and is not production VDI policy approval. The 45s stop budget covers the default
 30s shutdown + 5s cleanup = 35s plus supervisor/exit overhead; increase it if
 configured drain/cleanup budgets are larger. Do not wrap RBee in a `while true`
 loop or auto-restart policy, and do not signal the X server/browser/host process
@@ -59,8 +65,10 @@ diagnostics, not authoritative delivery proof.
 
 Example readiness gate with bounded attempts and per-request deadlines (the
 `rbee-deploy wait-ready` helper in [../deploy/README.md](../deploy/README.md)
-implements this with finite monotonic deadlines, PID liveness, TLS/mTLS
-verification and distinct exit codes, and is preferred):
+implements this with one absolute shared parent deadline, bounded per-request
+children including body reads, advisory PID liveness, explicit literal loopback
+only, exact same-origin `/metrics`, verified TLS/mTLS, descriptor-safe bounded
+owner-only token-file reads and distinct exit codes, and is preferred):
 
 ```sh
 rbee-deploy wait-ready \
@@ -75,8 +83,12 @@ A bounded `curl` loop is still acceptable for a simple lab check, but never use
 require no bearer; mTLS still requires a verified client certificate. A 200
 readiness response only opens the gate for authenticated capability/identity
 and fresh-lease checks; a connection refusal while the process is alive during
-pre-bind startup is distinct from a reachable faulted process. A single failed
-metrics scrape is never proof of a desktop fault and must not drive restart.
+pre-bind startup is distinct from a reachable faulted process. Readiness is not
+ownership or display-reset proof, and a single failed metrics scrape or an
+ambiguous/oversized query response is never proof of a desktop fault and must
+not drive restart. Only exactly one unambiguous active known
+`rbee_executor_state` sample from the validated same-origin endpoint can
+classify faulted/draining.
 
 Example optional metrics scrape (token supplied on stdin, bounded timeouts, no
 token in process arguments):
@@ -174,8 +186,10 @@ update geometry or probe age, and does not prevent clean cleanup and handover.
 2. Start the isolated X server/VDI first with an owner-only authenticated
    Xauthority/socket and ensure its display remains available for the RBee
    process lifetime. Never use a host display/socket, `xhost +`, `-ac` or TCP
-   X11. Confirm the protected owner-only lock directory exists and that no old
-   process or unresolved reset requirement owns this display.
+   X11. Confirm the protected owner-only lock directory exists, is shared only
+   with trusted orchestration, and no old process or unresolved reset
+   requirement owns this display. A different lock directory or direct `rbee`
+   invocation bypasses launch-guard cooperation.
 3. Start RBee through the trusted launcher/supervisor with explicit
    `-config`, `DISPLAY` and `XAUTHORITY`; `rbee-deploy launch` acquires the
    per-display lock and execs RBee. Supervisor `RUNNING` is not readiness.

@@ -287,6 +287,7 @@ func TestMetricsPreAuthAndRateAdmission(t *testing.T) {
 }
 
 func TestMetricsBudgetIsIndependentOfNativeWork(t *testing.T) {
+	fixedNow := time.Now()
 	limits, err := ratelimit.New(ratelimit.Config{
 		PreAuthPerSecond:      rate.Limit(1_000_000),
 		PreAuthBurst:          1000,
@@ -294,6 +295,7 @@ func TestMetricsBudgetIsIndependentOfNativeWork(t *testing.T) {
 		PerPrincipalBurst:     1,
 		GlobalPerSecond:       rate.Limit(1_000_000),
 		GlobalBurst:           1000,
+		Now:                   func() time.Time { return fixedNow },
 	})
 	if err != nil {
 		t.Fatalf("ratelimit.New: %v", err)

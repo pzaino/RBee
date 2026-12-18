@@ -157,10 +157,12 @@ published artifact associated with this workspace.
   linux/amd64 container recipe (`Dockerfile`, `build-container.sh`, exact APK
   package lock), strict loopback config examples for `local_token`, `tls_token`
   and `mtls`, lab-only ephemeral provisioning (`provision-lab.sh`), and a
-  Supervisor example (`supervisord-rbee.conf.example`). The container uses
-  pinned Alpine 3.20 musl digests, the checksum-verified official Go 1.26.11
-  archive, unprivileged UID 10001, no EXPOSE/port publication and no runtime
-  download/build toolchain.
+  Supervisor example (`supervisord-rbee.conf.example`). The initial D06 lab
+  container recorded pinned Alpine 3.20 musl digests as historical evidence;
+  D06-R supersedes that unsupported deployment base with normally supported
+  Alpine 3.24.4, the checksum-verified official Go 1.26.11 archive, unprivileged
+  UID 10001, no EXPOSE/port publication and no runtime download/build
+  toolchain.
 - Added `cmd/rbee-deploy` and `internal/deployment`: a small bounded readiness/
   lifecycle helper (`wait-ready`) with finite monotonic deadlines, per-request
   timeouts, PID liveness, verified TLS/mTLS and distinct exit statuses for
@@ -190,11 +192,49 @@ published artifact associated with this workspace.
   untrusted-UID credential denial and cross-namespace loopback isolation.
 - Historical D05/D05-R evidence tables remain unchanged; restored original D05
   T01–T32 and D05-R R01–R15 reconciliation is appended in
-  `release-validation.md`. D06 is local evidence only: successor CI and
-  publication are pending; real Supervisor parse/start/stop in the authoring
-  environment, real arm64 CGO, real browser/VDI qualification and external
-  CodeQL remain blocked/external gates, and Go 1.26.11 advisories remain
-  deferred.
+  `release-validation.md`. D06 lab evidence is historical local evidence only;
+  its successor D06-R closure below records exact snapshot/context provenance,
+  absolute readiness deadlines and descriptor-safe token reads, same-origin
+  loopback validation, supported Alpine 3.24.4 qualification, real isolated
+  Supervisor 4.2.5 execution, repeated in-process lifecycle and lease-denial
+  closure evidence, and remaining external gates (successor CI/publication,
+  arm64 CGO, browser/VDI, CodeQL, approved image/OS scanners and container-
+  native Xvfb smoke) as pending/blocked.
+
+### D06-R deployment safety closure
+
+- Host and container builds now consume only an exact verified Git snapshot
+  materialised by `deploy/snapshot.sh`; optional candidate patches apply once
+  to the clean snapshot, while caller worktree/ignored files such as `go.work`,
+  untracked files and ancestor workspaces cannot alter compilation. Controlled
+  Go environment (`GOTOOLCHAIN=local`, `GOWORK=off`, `GOENV=off`, empty
+  `GOFLAGS`, `GOPROXY` policy, `CGO_ENABLED=1`, verified Go 1.26.11) and
+  source/context/image manifests are recorded; symlink, special, sensitive-
+  looking and binary patch inputs fail closed.
+- The container recipe moves to normally supported Alpine Linux 3.24.4
+  (`v3.24`, supported through 2028-06-01) with immutable verified amd64 digest
+  `alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b`
+  and exact build/runtime package locks; initial D06 Alpine 3.20 remains
+  historical lab evidence only. Approved OS/image-secret scanners and
+  container-native Xvfb event qualification were unavailable/separate D07
+  gates and are recorded BLOCKED, not clean.
+- `rbee-deploy wait-ready` now enforces one absolute shared deadline across
+  health/ready/metrics and bounded body reads, explicit literal loopback
+  same-origin `/metrics`, strict one-active-state metrics parsing, mixed-
+  profile rejection and descriptor-safe bounded owner-only token-file loads;
+  readiness is observation only and not ownership/reset proof.
+- Real isolated Supervisor 4.2.5 qualification is opt-in
+  (`RBEE_SUPERVISOR_LAB_TEST=1`) and verifies parsed directives, no autostart,
+  readiness independent of `RUNNING`, explicit start after display gate,
+  competing same-display refusal, distinct display allowance, actual graceful
+  exit 0 before replacement, new identity and invalid old lease/outcome/focus
+  tokens, post-kill no auto-restart, startup failure no retry, bounded log
+  rotation/redaction and owned-process SIGKILL escalation only after timeout.
+- Original D05 T26 and D05-R R04 follow-up tests cover repeated in-process
+  start/probe/lease/shutdown join cycles with bounded logger/fd/goroutine
+  observations and HTTP expired/not-found/foreign/stale lease denials counted
+  exactly once without native input while preserving request replay/outcome
+  semantics and documented validated request-ID audit behavior.
 
 ## Breaking changes
 
@@ -413,10 +453,12 @@ capacity is backpressure, not permission to disable deduplication.
   coordinated CROWler migration. The scanner result is exit 3 with only
   `GO-2026-7052`/`GO-2026-7051`/`GO-2026-7049`, not a clean-scan claim.
 - GitHub CI, arm64 CGO-native input, a real VDI/browser native fixture,
-  external CodeQL, actual Supervisor execution where Supervisor is not
-  installed, and production image layer/secret scanning were not executed or
-  were environment-dependent in the final validation environment and are
-  recorded as blocked/external gates, not inferred passes.
+  external CodeQL, approved OS/image-secret scanners and container-native Xvfb
+  event qualification were not executed or were environment-dependent in the
+  final validation environment and are recorded as blocked/external gates, not
+  inferred passes. The D06-R opt-in Supervisor 4.2.5 test was executed locally
+  in a disposable environment; target VDI Supervisor/user policy remains
+  external.
 - The D06 deployment/credential-isolation increment are local examples/tests
   and evidence, not deployment approval. The per-display lock launcher does not
   prevent direct invocation of `rbee` outside trusted orchestration; display

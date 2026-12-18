@@ -1604,3 +1604,208 @@ path is named.
   reset on restart and are not audit or delivery proof; outcomes/leases/focus
   tokens are process-local. No production remote activation, CROWler edits or
   D07/D08 implementation were performed.
+
+## D06-R deployment safety and qualification closure
+
+This appended closure applies to the exact published baseline
+`47282da31ee0fc0667cdb485821ed182f7d3c33d` (`develop`,
+`feat(deploy): add isolated VDI deployment recipes, credential provisioning,
+launch guard, and sequential rotation`). GitHub Actions run
+`50106356350` completed `success` on that exact SHA (`build` job
+`154491250990`, `native-x11` job `154491247837`). All historical D06, D05 and
+D05-R sections above are preserved unchanged: the old D06 patch SHA-256
+`83923d096e3d2bf8000b82d0ad8235d8b548a82a8918de884c3977c3a7b16fba` and its
+Alpine 3.20 lab image remain historical lab evidence, D05 T26 and D05-R R04
+remain historical PARTIAL entries closed below, and no D07 browser/VDI or D08
+CROWler work was started. Remote activation remains refused by the shipped CLI.
+
+| Item | Value |
+|---|---|
+| Baseline | `47282da31ee0fc0667cdb485821ed182f7d3c33d` (`develop`, exact baseline CI `50106356350` success) |
+| Toolchain and pins | Go 1.26.11, `GOTOOLCHAIN=local`; linux/amd64 native CGO; RobotGo v0.110.8, XGB v0.10.0, x/image v0.38.0 unchanged; `go mod verify` passed and `go mod tidy` left `go.mod`/`go.sum` unchanged (`0cedb890…`/`706a4148…`) |
+| Supported container base | Alpine Linux 3.24.4 (`v3.24` normally supported stable branch, end 2028-06-01), linux/amd64 immutable digest `alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b`; exact package lock `deploy/container-package-lock.txt` (70 build / 24 runtime packages) |
+| Candidate workspace | `/media/data/opencode/rbee/d06r-47282da-20261217` (isolated clone; original checkout untouched) |
+| Applied workspace | `/media/data/opencode/rbee/d06r-47282da-applied-20261217` (fresh baseline clone with final patch applied once) |
+| Candidate evidence | `/media/data/opencode/rbee/evidence/d06r/candidate-validation/` |
+| Applied evidence | `/media/data/opencode/rbee/evidence/d06r/applied-validation/` |
+| Preflight evidence | `/media/data/opencode/rbee/evidence/d06r/preflight/` (baseline CI JSON/text, Alpine release table/API/image/package inventories, PyPI Supervisor metadata, tool availability) |
+| Local status | **LOCAL PASS / PUBLICATION PENDING**; successor GitHub CI is pending until the maintainer publishes the candidate; no commit, push, merge, tag, PR or release performed |
+
+### Findings F1–F7 corrections
+
+| Finding | Correction | Regression evidence |
+|---|---|---|
+| F1 | `WaitReady` now uses one absolute shared parent deadline (`context.WithDeadline`) with health/ready/metrics child contexts capped by the remaining parent deadline and per-request timeout, including bounded body reads. No request starts after exhaustion and late ready/fault/drain results are rejected; a partial attempt cannot mix stale health/ready fields. | `TestD06RWaitReadySharedAbsoluteDeadlineNoLateReady` (slow health/ready/body, no post-deadline request), existing `TestWaitReady*` classifications; candidate validation first exposed a partial-observation/load timing issue in the unready classification and was fixed before rerun. |
+| F2 | Added shared descriptor-safe bounded reader in `internal/security/profile.go` (`ValidateBoundedRegularFile`, `ReadBoundedRegularFile`), reused by readiness token loading and launcher Xauthority/config preflight. The same nonblocking `O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOCTTY` descriptor is fstat-validated for regular/nonempty/private/size, read with `LimitReader(limit+1)` and growth checked; FIFO/device/symlink-to-special/invalid token/control/whitespace/mode failures reject without logging secrets. Trusted restricted regular symlinks remain accepted. | `TestD06RProtectedMetricsTokenFIFOAndSymlinkToFIFO`, `TestD06RProtectedMetricsTokenMaterial`, `TestD06RReadBoundedRegularFileReplacementAndGrowth`, existing D04 security/profile tests. |
+| F3 | Standalone readiness helper accepts only literal loopback bases (`127.0.0.1`/`::1`; rejects `localhost`, DNS, userinfo, non-root path, query/fragment) and requires optional metrics URL to match canonical scheme/host/effective port with exact `/metrics` before token/cert load; rejects plaintext+TLS material and mTLS+bearer mixtures; nonloopback HTTPS rejected. Metrics state uses strict fixed-schema parsing requiring exactly one active known state; malformed/conflicting/duplicate/unknown/oversized bodies are unknown and failed scrapes never imply fault. | `TestD06RWaitReadySameOriginLoopbackAndProfileValidation`, `TestD06RParseMetricsStateAndAmbiguity`, `TestWaitReadyInvalidMaterialAndTLSMTLSVerification`, redirect test. |
+| F4 | `deploy/snapshot.sh` materialises the exact expected commit via `git archive` into a private temp directory, validates Git tree modes (rejects symlink/gitlink/special entries), required paths, relative paths and sensitive-looking names, applies an optional candidate patch once to the clean snapshot (never the caller worktree), and writes mode/SHA-256/path manifests. `deploy/build.sh` and `deploy/build-container.sh` consume only this snapshot, enforce controlled Go env, refuse unsafe outputs, and build-container assembles an allowlisted context and validates before Docker metadata/cache/build access; failure cleanup removes only uniquely owned tags and writes `FAILED` without a receipt. | `TestD06RSnapshotExactIsolationAndRejections`, `TestD06RSnapshotContextAllowlistAndMarkerIsolation`, `TestD06RBuildScriptSnapshotIsolationAndNegatives`, `TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt`; synthetic safe markers prove ignored/untracked secret-like files never enter snapshot/context/build failure receipt. |
+| F5 | Container recipe updated to Alpine 3.24.4 immutable amd64 digest with explicit v3.24 main/community signed repositories and exact observed package lock; Go archive URL/SHA-256 and module pins unchanged; runtime route is linux/amd64 UID 10001 with no EXPOSE/ports and fail-closed startup. Old Alpine 3.20 image is historical lab-only evidence. | `TestDeployDockerfileAndScriptSecurityPolicy`, actual container build/smoke/inspection under `/media/data/opencode/rbee/evidence/d06r/applied-validation/container/image/`; scanner tools/databases absent → explicit scanner gate BLOCKED. |
+| F6 | Added opt-in `TestD06RSupervisorLabLifecycleAndPolicy` (`RBEE_SUPERVISOR_LAB_TEST=1`) using actual disposable Supervisor 4.2.5 parser and `supervisord`/`supervisorctl`, generated config based on `deploy/supervisord-rbee.conf.example`, owned authenticated Xvfb displays, protected lock dir and dedicated credentials; exercises parsed directives, no autostart, readiness independent of `RUNNING`, explicit start, competing/distinct displays, graceful exit 0/old process gone, restart identity/old lease/outcome/focus invalidation, post-kill no auto-restart, explicit reset/restart, startup-failure no retry, bounded rotation/redaction and timeout-only SIGKILL escalation. | Real local execution evidence `/media/data/opencode/rbee/evidence/d06r/applied-validation/supervisor/`; target VDI Supervisor/user policy remains external and is not claimed as production approval. |
+| F7 | Added repeated in-process executor lifecycle/join tests and HTTP-level expired/foreign/stale lease denial accounting tests, preserving documented validated request-ID audit semantics. | `TestD06RRepeatedExecutorProbeLeaseShutdownCycles` (12 healthy periodic-cycle, 3 fault, 2 blocked-logger cycles; all worker/maintenance/lifecycle channels joined; resource observation `fds 6→6, goroutines 2→2, types unchanged`), `TestD06RRepeatedHTTPHandlerSlotCycles`, `TestD06RHTTPExpiredStaleForeignLeaseDenialAccounting` (clock-expired typed `lease_expired`; expiry-cleanup `lease_not_found`; foreign/stale commands and foreign status each exactly one denial, no input; accepted replay/outcome stable), `TestD06RStaleReleaseObserverDoesNotFaultOrCountLaterLease`. |
+
+### Original gate mapping (corrected rows)
+
+| Gate | Historical record | D06-R result and correction |
+|---|---|---|
+| D06-T03 | PASS using candidate reverse-apply against live worktree | Corrected: exact verified snapshot only; caller dirty/ignored/ancestor workspaces cannot affect build; negative snapshot/patch/symlink/output tests pass; actual candidate host snapshot build recorded under `/media/data/opencode/rbee/evidence/d06r/candidate-validation/` and `/media/data/opencode/rbee/evidence/d06r/applied-validation/`; source manifest is exact snapshot content, not a Git commit or byte-identical reproducibility proof. |
+| D06-T04 | PASS with Alpine 3.20 container recipe | Corrected: supported Alpine 3.24.4 amd64 digest and exact package lock; snapshot allowlist context and image inspect/config/history/rootfs recorded; actual smoke passes; OS/image-secret scanners unavailable → BLOCKED; container-native Xvfb event smoke remains D07/blocked; initial D06 image is historical only. |
+| D06-T13 | BLOCKED (Supervisor tool absent) | Local D06-R real isolated Supervisor 4.2.5 test passes; target VDI Supervisor/account policy remains external; no host service modified. |
+| D06-T15 | PASS with finite deadline/loopback readiness | Corrected shared absolute deadline/no late results, literal loopback same-origin metrics, strict state parser, descriptor-safe bounded token reader and mixed-profile rejection; existing exit status contract 0..6 retained; readiness is not ownership/reset proof. |
+| D05 T26 | PARTIAL (separate in-process repetition gap) | Closed in-process coverage by `TestD06RRepeatedExecutorProbeLeaseShutdownCycles` and `TestD06RRepeatedHTTPHandlerSlotCycles`; original D05 T26 evidence remains historical and mapped. |
+| D05-R R04 | PARTIAL (expired/stale observer denial accounting gap) | Closed HTTP denial accounting by `TestD06RHTTPExpiredStaleForeignLeaseDenialAccounting` and observer metric invariance by `TestD06RStaleReleaseObserverDoesNotFaultOrCountLaterLease`; existing `TestStaleReleaseObserverDoesNotFaultNewLease` retained. Expired lease observed through deterministic clock seam returns typed `lease_expired`; real expiry cleanup yields `lease_not_found`/`lease_required` and is documented/tested separately. Validated request-ID command audit logging deviation (original T27) preserved. |
+
+### Required closure matrix C01–C18
+
+| ID | Result | Evidence / named verification |
+|---|---|---|
+| C01 | PASS | Exact baseline `47282da…`, CI `50106356350` success (`baseline-ci-runs-50106356350*.json`), toolchain/pins verified, original checkout clean before/after. |
+| C02 | PASS | `TestD06RWaitReadySharedAbsoluteDeadlineNoLateReady` shared deadline/no late ready; elapsed bounded. |
+| C03 | PASS | Slow health/ready/body/metrics and expired-parent no-later-request tests; coherent paired observation; earlier concrete error retained for genuinely failed attempts. |
+| C04 | PASS | Existing `TestWaitReadyClassifiesHealthReadyAndMetricsStates`, `TestWaitReadyDistinguishesUnreachableSaturationAndProcessExit`, `TestWaitReadyInvalidMaterialAndTLSMTLSVerification`, new parser/same-origin tests; no native work/lease/restart from probe. |
+| C05 | PASS | `TestD06RWaitReadySameOriginLoopbackAndProfileValidation` rejects cross-port/nonloopback/scheme/query/path before credentials, accepts valid TLS/token/mTLS, no redirect following/proxy. |
+| C06 | PASS | `TestD06RParseMetricsStateAndAmbiguity`: strict one-active-known state; ambiguous/malformed/oversized unknown; no raw response/token leak. |
+| C07 | PASS | Token FIFO/symlink-to-FIFO/device/growth/mode/empty/control tests and D04 credential/profile regressions; descriptor-safe reader shared; no secret output. |
+| C08 | PASS | Snapshot exact isolation/rejection tests and host build negatives: dirty/staged/untracked caller changes, ignored `go.work`, ancestor workspace, wrong SHA/toolchain, missing path, symlink/gitlink/sensitive/disallowed/binary patch, output symlink/inside/nonempty reject; candidate snapshot builds new files only. |
+| C09 | PASS | `TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt`, context marker isolation tests; actual container manifest records source/context hashes, patch SHA, image ID/platform/user/config/history/rootfs; failed build leaves `FAILED`, no receipt, removes only owned tags. |
+| C10 | PASS (linux/amd64 local) | Supported Alpine 3.24.4 digest verified via official release metadata/Docker Hub and local inspect; actual image build/smoke passes with exact lock and unchanged Go/module pins; arm64 remains external. |
+| C11 | BLOCKED/PARTIAL (external scanners/container-native); image inspection PASS | `image-inspect.json`, `image-history.json`, `rootfs-inventory.txt`, package/repository inventories recorded; approved OS/package vulnerability and image-secret scanners absent (recorded BLOCKED, no clean-scan claim); container-native Xvfb event smoke separately BLOCKED/D07. |
+| C12 | PASS (local isolated Supervisor 4.2.5) / external target VDI | `TestD06RSupervisorLabLifecycleAndPolicy` real parse/start/stop/kill/startup-failure/escalation evidence under `/media/data/opencode/rbee/evidence/d06r/applied-validation/supervisor/`; target VDI Supervisor/account policy remains external; static policy test remains. |
+| C13 | PASS | `TestD06RRepeatedExecutorProbeLeaseShutdownCycles` and `TestD06RRepeatedHTTPHandlerSlotCycles`; channels joined, queues/timers cleared, resource observations stable, race-clean; D05 T26 mapped. |
+| C14 | PASS | `TestD06RHTTPExpiredStaleForeignLeaseDenialAccounting`, `TestD06RStaleReleaseObserverDoesNotFaultOrCountLaterLease`, existing stale observer/lease tests; exactly-once denial and no input; replay/outcome preserved; R04 mapped. |
+| C15 | PASS | Shipped CLI refusal matrix 18/18 (`cli/cli-checks.log`), strict config/profiles/scopes, token/mTLS sequential rotation/rollback, independent owned displays, crash/reset, live SDK/native smoke and metrics redaction tests; no unsafe deployment option. |
+| C16 | PASS (host/native/lab/private-net/Supervisor) / container-native external | Native fixture/coverage/repetitions, D06 lab and D04 private-netns rerun evidence under `candidate-validation/native/` and `applied-validation/native/` and `private-network/`; no real browser or arm64 claim. |
+| C17 | PASS (known Go advisories deferred) | Full candidate/applied ordinary/race/CGO0/vet/build/module/static/race20 matrix and focused tests recorded; historical evidence preserved; D06-T03/T04/T13/T15 and T26/R04 mapped; no secrets/logs/binaries/evidence in patch; govulncheck exit 3 known three deferred Go 1.26.12 findings only. |
+| C18 | PASS (local delivery) / PUBLICATION PENDING | Final incremental patch `rbee-d06r-47282da.patch` (SHA-256, bytes, lines and file inventory recorded in the external `D06-R-REPORT.md`) generated from actual files; `git apply --check` and fresh baseline application pass; changed-file hashes/modes match; applied-tree validation evidence `/media/data/opencode/rbee/evidence/d06r/applied-validation/`; successor CI pending publication; original checkout unchanged; STOP before D07/D08. |
+
+### Validation executed
+
+All commands ran in the isolated candidate or fresh applied tree with Go
+1.26.11 and `GOTOOLCHAIN=local` under `/media/data/opencode/`. Evidence for the
+candidate is under `/media/data/opencode/rbee/evidence/d06r/candidate-validation/`;
+evidence for the applied tree is under `/media/data/opencode/rbee/evidence/d06r/applied-validation/`;
+preflight evidence is under `/media/data/opencode/rbee/evidence/d06r/preflight/`.
+
+| Check | Candidate result | Applied-tree result |
+|---|---|---|
+| `git diff --check`; `gofmt -l cmd internal pkg integration` | exit 0; no format output (`diff-check.log`, `gofmt.log`) | exit 0; no format output (`diff-check.log`, `gofmt.log`) |
+| `go mod verify`; `go mod tidy`; module hash diff | exit 0; `all modules verified`; module files unchanged (`go.mod`/`go.sum.before` vs after) | exit 0; `all modules verified`; module files unchanged (`go.mod`/`go.sum.before` vs after) |
+| `go test -count=1 -v -timeout 15m ./...` | exit 0; **590 top-level pass, 1 conditional skip (private-netns-gated), 0 fail; 645 subtests pass** (`test-full-v.log`) | exit 0; **590 top-level pass, 1 conditional skip (private-netns-gated), 0 fail; 645 subtests pass** (`test-full-v.log`) |
+| Ordinary coverage (`go test -count=1 -coverprofile=... ./...` + `go tool cover -func`) | exit 0; **78.6% total statements** (`coverage-summary.txt`, `coverage-func.txt`) | exit 0; **78.6% total statements** (`coverage-summary.txt`, `coverage-func.txt`) |
+| `go test -race -count=1 -timeout 20m ./...` | exit 0 on rerun; first full run hit one timing-sensitive existing `TestMetricsBudgetIsIndependentOfNativeWork` assertion under concurrent package load; standalone race 10/10 passed and full race rerun passed (`test-race.log`, `test-race-server-rerun.log`) | exit 0; full race suite pass (`test-race.log`, `test-race-status.txt`) |
+| `CGO_ENABLED=0 go test -count=1 -timeout 15m ./...` | exit 0 (`test-cgo0.log`) | exit 0 (`test-cgo0.log`) |
+| `go vet ./...`; `CGO_ENABLED=0 go vet ./...`; `go build ./...`; `./autobuild.sh all` | all exit 0 (`vet.log`, `vet-cgo0.log`, `build.log`, `autobuild.log`) | all exit 0 (`vet.log`, `vet-cgo0.log`, `build.log`, `autobuild.log`) |
+| `staticcheck ./...` (2026.2.2/0.8.2); `shellcheck -x` (0.10.0 on tracked scripts + `deploy/snapshot.sh`) | both exit 0 with no findings (`staticcheck.log`, `shellcheck.log`) | both exit 0 with no findings (`staticcheck.log`, `shellcheck.log`) |
+| `govulncheck ./...` | exit 3: only known reachable Go 1.26.11 standard-library findings `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049` (fixed in Go 1.26.12; deferred); no new reachable finding (`govulncheck.log`, `govulncheck-status.txt`) | exit 3: only known reachable `GO-2026-7052`/`7051`/`7049` (deferred; fixed in Go 1.26.12); no new reachable finding (`govulncheck.log`) |
+| Focused repeated `go test -race -count=20 -timeout 20m ./cmd/rbee ./cmd/rbee-deploy ./internal/deployment ./internal/config ./internal/executor ./internal/metrics ./internal/ratelimit ./internal/security ./internal/server ./integration ./pkg/client` | exit 0 across all listed packages (`cmd/rbee`, `internal/deployment`, `internal/executor`, `internal/server`, etc.; repeated 20 iterations each under race) (`test-race20.log`, `test-race20-status.txt`) | exit 0 across all listed packages; repeated 20 iterations under race pass (`test-race20.log`, `test-race20-status.txt`) |
+| Native fixture under owned authenticated Xvfb (`owned-xvfb-run.sh ... go test -count=1 -tags nativex11 -run '^TestNativeX11(Focus)?Fixture$' -v ./internal/desktop/native`) | exit 0; 2 top-level tests/2 subtests pass; FD observations recorded (`native/exact-go-test.log`) | exit 0; 2 top-level tests/2 subtests pass (`native/exact-go-test.log`) |
+| Native 20 fresh / 20 same-server repetitions and native tagged coverage | native tagged coverage 60.5%; 20/20 fresh and 20/20 same-server repetitions pass (`native/fresh-summary.log`, `native/same-summary.log`) | native tagged coverage 60.5%; 20/20 fresh and 20/20 same-server repetitions pass (`native/fresh-summary.log`, `native/same-summary.log`) |
+| `RBEE_DEPLOY_LAB_TEST=1 go test -count=1 -tags nativex11 -run '^TestD06Lab' -v ./internal/desktop/native` | exit 0; `TestD06Lab*` own-display suite passes with repeated cycles and stable observations (`lab/lab-tests.log`) | exit 0; `TestD06Lab*` own-display suite passes with repeated cycles and stable observations (`lab/lab-tests.log`) |
+| Private-netns `run-private-network.sh` (`unshare -Urn` with dummy private IPv4/IPv6) | exit 0; 1 top-level/4 subtests pass, 0 skip under `unshare -Urn` with dummy RFC1918 `10.200.0.1` and IPv6 `fd06:1234::1` (`private-network/private-network.log`) | exit 0; 1 top-level/4 subtests pass, 0 skip (`private-network/private-network.log`) |
+| Real isolated Supervisor (`RBEE_SUPERVISOR_LAB_TEST=1 go test -count=1 -tags nativex11 -run '^TestD06RSupervisorLabLifecycleAndPolicy$' -v ./internal/desktop/native`) | exit 0; real isolated Supervisor 4.2.5 parse/start/stop/kill/startup/escalation test passes (`supervisor/supervisor-lab.log` + persistent artifacts) | exit 0; real isolated Supervisor 4.2.5 test passes (`supervisor/supervisor-lab.log` + persistent artifacts) |
+| Shipped binary CLI remote-refusal matrix (`scripts/cli-refusal.sh`) | exit 0; 18/18 refusal cases exit nonzero with port 39999 closed (`cli/cli-checks.log`) | exit 0; 18/18 refusal cases exit nonzero with port 39999 closed (`cli/cli-checks.log`) |
+| Actual candidate host snapshot build (`deploy/build.sh --expected-rev 47282da... --candidate-patch ...`) and snapshot negative tests | exit 0; candidate snapshot host build succeeds; snapshot/negative matrix passes (`host-build-rbee/`, `host-build.log`, `host-build-status.txt`) | exit 0; applied candidate snapshot host build succeeds (`host-build-rbee/`, `host-build.log`, `host-build-status.txt`) |
+| Actual container build/smoke/inspection (`deploy/build-container.sh --expected-rev 47282da... --candidate-patch ...`) under Alpine 3.24.4 | exit 0; Alpine 3.24.4 image build/smoke/inspection passes; exact source/context/image manifests under `container/image/`; scanner/container-native gates BLOCKED as documented | exit 0; Alpine 3.24.4 image build/smoke/inspection passes; exact manifests/history/rootfs under `container/image/` |
+| Fresh applied-tree patch check/application/changed-file hash comparison | `git apply --check` and fresh application pass; changed-file hashes/modes match candidate tree; applied validation run recorded | — |
+
+### Supervisor, container, scanner and external gate status
+
+- **Real Supervisor:** Local opt-in test passed (`supervisor/supervisor-lab.log`, persistent `parsed-main-config.json`, `main-supervisord.log`, child logs and `observations.txt`): Supervisor reported `STARTING` while independent readiness returned ready (~0.6s), then `RUNNING`; graceful stop logged `stopped: rbee (exit status 0)` (~0.55s) with old PID gone before replacement; post-kill logs showed no auto-restart (spawn count stable 2→2) until explicit reset/restart; startup failure logged exit status 1 and `gave up ... FATAL` with spawn count 1 and no retry; stubborn owned process ignored TERM and Supervisor escalated to SIGKILL only after `stopwaitsecs=1` (~1.56s). The disposable Supervisor 4.2.5
+  environment is in `/media/data/opencode/rbee/d06r-supervisor-4.2.5-venv`
+  (verified PyPI metadata cached under preflight; no host packages/accounts or
+  host supervisord changed). Parsed configuration evidence verifies one Unix
+  control socket `chmod=0700`, no inet HTTP server, `autostart=false`,
+  `autorestart=false`, `startretries=0`, `startsecs=2`, `stopwaitsecs=45`,
+  `stopsignal=TERM`, `stopasgroup=false`, `killasgroup=false`, configured
+  owned `user`, bounded rotated logs and non-secret `DISPLAY`/`XAUTHORITY`
+  paths. Target VDI Supervisor/user policy remains an external operator gate.
+- **Container:** Final applied snapshot was built with `docker build --pull=false --platform linux/amd64` from the verified allowlisted context and Alpine 3.24.4 digest; exact package lock, image inspect/config/history, rootfs inventory and smoke logs are recorded under `applied-validation/container/image/`. Runtime user is `10001:10001`, no ports are exposed, `ldd` reports no missing libraries and startup without mounted config/display fails closed. Old Alpine 3.20 image remains historical
+  lab evidence only and is not recommended for new deployment. The runtime
+  smoke verifies UID 10001, no exposed ports, ldd closure, helper help and
+  fail-closed startup without mounted config/display. A small authenticated
+  Xvfb native event smoke inside the updated image is BLOCKED for this run
+  because it requires an owned display/container-native fixture without host
+  socket/mount/network-policy weakening; this is a separate D07/container-native
+  gate. Actual browser, real VDI, native arm64 CGO and external CodeQL remain
+  external/blocked.
+- **Scanners:** no approved `trivy`, `grype`, `syft`, `docker scout`,
+  `osv-scanner`, image secret scanner binary/database is installed in the
+  authoring environment (availability recorded under `candidate-validation/container/scanner-availability.log` and `applied-validation/container/scanner-availability.log`).
+  OS/package vulnerability and image-secret scanning are therefore explicitly
+  **BLOCKED**, not reported clean. Source manifest/allowlist checks and grep
+  inspection are not scanner substitutes. Only Go stdlib reachable advisories
+  are the already documented deferred `GO-2026-7052`/`7051`/`7049`; no new
+  reachable finding was reported; `govulncheck` exit 3 is preserved.
+- **Publication:** **LOCAL PASS / PUBLICATION PENDING** — successor GitHub Actions CI must pass after the maintainer publishes this offered patch; baseline CI `50106356350` applies to `47282da` only. No commit, push, merge, tag, PR, release or production deployment was performed.
+
+### Recorded first failures and fixes
+
+- First deterministic/new readiness test iteration exposed a test handler
+  cancellation synchronization gap (`readyDone` channel added) and full-suite
+  load exposed a real partial-observation bug: a deadline-expired later health
+  or ready request cleared a previously completed coherent unready pair and
+  produced `timeout_timeout`/`unreachable` instead of `unready`. `WaitReady`
+  was corrected to keep only complete same-attempt health/ready pairs and never
+  publish a partial pair; tests were rerun repeatedly clean.
+- First full ordinary run on the candidate failed those two readiness tests
+  (590 pass/2 fail/1 skip); after the correction the rerun passed **590 top
+  level pass/1 conditional skip/0 fail, 645 subtests pass**.
+- First full race run hit one timing-sensitive existing
+  `TestMetricsBudgetIsIndependentOfNativeWork` assertion under concurrent
+  package load (third scrape got refilled token); standalone race
+  `-count=10` and full race rerun passed. A later applied-tree repeated race
+  run hit the same wall-clock-dependent assertion, so the root test
+  nondeterminism was removed with an optional nil-default `Now` clock seam in
+  `internal/ratelimit.Config` and a fixed test clock; all rate-limiter
+  semantics remain unchanged under production `time.Now`, and repeated race
+  validation was rerun on the final applied patch. This was recorded rather
+  than hidden and did not require weakening any assertion.
+- Applied repeated race validation also exposed an existing
+  `TestFocusLogsRedactTokenAndWindowID` false positive when the nanosecond JSON
+  log timestamp happened to contain `7777`; the test now strips only the
+  uncontrolled `time` field from decoded log records before asserting that
+  neither the focus token nor the window ID appears, preserving the redaction
+  assertion (race 50/50 rerun clean).
+- A load-constrained candidate focused rerun exposed the Supervisor lab test
+  reusing one fixed 20-second context across its multi-stage lifecycle (more
+  than 50 seconds wall time under shared host load); the test context now uses
+  a two-minute upper bound while each `supervisorctl` operation and
+  `stopwaitsecs` remains individually bounded. Focused validation was rerun
+  clean after this test-only fix.
+- First Supervisor lab attempt exposed AF_UNIX path length >108 bytes when
+  using long `t.TempDir` names, then a parsed-`nodaemon` CLI/effective option
+  mismatch and a native focus observation before receiver window creation;
+  test config/temp paths and receiver ordering/parser assertions were corrected.
+  A later log-rotation load step hit the bounded 429 rate limit, which is
+  accepted alongside 401 while still asserting redaction/rotation. The final
+  real Supervisor test passed with actual graceful exit status 0, no auto-
+  restart/retry, and timeout-only escalation logs.
+- Static check fixes: ShellCheck SC2015/SC2034/SC2317 in new snapshot/build
+  scripts were corrected (explicit `if` checks, SC2034 annotations for sourced
+  snapshot outputs, cleanup return rather than unreachable echo) and rerun
+  clean; no production security check was weakened.
+- The first applied-tree container build reached the post-smoke inspection but
+  failed because the runtime BusyBox `find` does not implement GNU `-printf`;
+  the script had already preserved the failed attempt evidence (`FAILED`, logs,
+  package/image inspection) and removed only its owned tags. Rootfs inventory
+  was changed to BusyBox-supported `find ... -exec stat -c "%A %a %u:%g %n"`,
+  the patch reapplied to a fresh clone and container/static validation rerun.
+
+### Remaining limitations and deferred gates
+
+- Go 1.26.11 advisories `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`
+  remain OPEN/DEFERRED pending coordinated Go 1.26.12/CROWler migration;
+  `govulncheck` exit 3 is not a clean-scan claim.
+- No approved OS/package vulnerability or image-secret scanner/DB was available;
+  those gates are BLOCKED. No byte-identical container reproducibility claim is
+  made without repeated identical-input evidence; image manifests/history/
+  rootfs inventories are provenance records, not signatures.
+- Real native arm64 CGO execution, real browsers/VDIs, container-native Xvfb
+  event smoke, external CodeQL and production target VDI Supervisor/user policy
+  are not qualified here (D07/external). X11 same-display clients remain a
+  shared trust domain; the per-display launcher only enforces cooperation of
+  processes sharing the trusted lock namespace. Readiness is not ownership or
+  reset proof; RobotGo mid-CGO display loss requires supervisor reset; no
+  automatic restart/retry or unsafe overlapping rotation is provided.
+- Successor CI on the published candidate is pending maintainer publication;
+  baseline CI `50106356350` is not candidate CI. No remote activation,
+  CROWler edits or D07/D08 work was performed.

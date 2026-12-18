@@ -192,28 +192,62 @@ func readSecretFile(path, label string, private bool) ([]byte, error) {
 	return readSecretFileLimited(path, label, private, maxSecretFileBytes)
 }
 
-func readSecretFileLimited(path, label string, private bool, maxBytes int64) ([]byte, error) {
+// openValidatedSecretFile opens path with the platform-safe descriptor path
+// and validates the same opened descriptor before any caller reads from it.
+func openValidatedSecretFile(path, label string, private bool, maxBytes int64) (*os.File, os.FileInfo, error) {
+	if maxBytes <= 0 {
+		return nil, nil, fmt.Errorf("%s max size must be positive", label)
+	}
 	file, err := openSecretFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("%s file %q: %w", label, path, err)
+		return nil, nil, fmt.Errorf("%s file %q: %w", label, path, err)
 	}
-	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("%s file %q: %w", label, path, err)
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("%s file %q: %w", label, path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s file %q is not a regular file", label, path)
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("%s file %q is not a regular file", label, path)
 	}
 	if info.Size() == 0 {
-		return nil, fmt.Errorf("%s file %q is empty", label, path)
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("%s file %q is empty", label, path)
 	}
 	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxBytes)
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxBytes)
 	}
 	if private && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("%s file %q must not be accessible by group or other users", label, path)
+		_ = file.Close()
+		return nil, nil, fmt.Errorf("%s file %q must not be accessible by group or other users", label, path)
 	}
+	return file, info, nil
+}
+
+// ValidateBoundedRegularFile validates a bounded regular file through the
+// platform-safe descriptor path without relying on a separate stat/open pair.
+// It returns the validated mode. It is intended for internal deployment
+// preflight checks; it does not pin the path against a later reopen by RBee.
+func ValidateBoundedRegularFile(path, label string, private bool, maxBytes int64) (os.FileMode, error) {
+	file, info, err := openValidatedSecretFile(path, label, private, maxBytes)
+	if err != nil {
+		return 0, err
+	}
+	_ = file.Close()
+	return info.Mode(), nil
+}
+
+// ReadBoundedRegularFile reads a bounded regular file from one validated
+// platform-safe descriptor. private enforces owner-only permissions on
+// non-Windows platforms. Growth after fstat is rejected by the bounded read.
+func ReadBoundedRegularFile(path, label string, private bool, maxBytes int64) ([]byte, error) {
+	file, _, err := openValidatedSecretFile(path, label, private, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
 	if secretAfterStatHook != nil {
 		secretAfterStatHook()
 	}
@@ -225,6 +259,10 @@ func readSecretFileLimited(path, label string, private bool, maxBytes int64) ([]
 		return nil, fmt.Errorf("%s file %q exceeds %d bytes", label, path, maxBytes)
 	}
 	return data, nil
+}
+
+func readSecretFileLimited(path, label string, private bool, maxBytes int64) ([]byte, error) {
+	return ReadBoundedRegularFile(path, label, private, maxBytes)
 }
 
 // LoadTLSCertificate reads and validates the certificate and private key from

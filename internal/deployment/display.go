@@ -25,6 +25,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/pzaino/RBee/internal/security"
+)
+
+const (
+	maxLaunchAuxiliaryFileBytes = 4 << 20
+	maxLaunchConfigFileBytes    = 1 << 20
 )
 
 var canonicalDisplayPattern = regexp.MustCompile(`^:(0|[1-9][0-9]*)$`)
@@ -141,21 +148,12 @@ func PrepareLaunch(opts LaunchOptions) (PreparedLaunch, error) {
 	if strings.TrimSpace(opts.XAuthority) == "" {
 		return PreparedLaunch{}, fmt.Errorf("XAUTHORITY environment variable is required")
 	}
-	authInfo, err := os.Stat(opts.XAuthority)
-	if err != nil {
-		return PreparedLaunch{}, fmt.Errorf("XAUTHORITY file is not readable: %w", err)
+	// Preflight only: this validates one nonblocking opened descriptor. It
+	// does not pin the path against a later reopen by RobotGo/RBee, which must
+	// rely on trusted local secret mounts and ownership.
+	if _, err := security.ValidateBoundedRegularFile(opts.XAuthority, "XAUTHORITY", true, maxLaunchAuxiliaryFileBytes); err != nil {
+		return PreparedLaunch{}, fmt.Errorf("XAUTHORITY must be a readable non-empty owner-only regular file")
 	}
-	if !authInfo.Mode().IsRegular() || authInfo.Size() == 0 {
-		return PreparedLaunch{}, fmt.Errorf("XAUTHORITY must be a non-empty regular file")
-	}
-	if authInfo.Mode().Perm()&0o077 != 0 {
-		return PreparedLaunch{}, fmt.Errorf("XAUTHORITY must not be accessible by group or other users")
-	}
-	authFile, err := os.Open(opts.XAuthority)
-	if err != nil {
-		return PreparedLaunch{}, fmt.Errorf("XAUTHORITY is not readable")
-	}
-	_ = authFile.Close()
 
 	if strings.TrimSpace(opts.Binary) == "" || strings.TrimSpace(opts.Config) == "" {
 		return PreparedLaunch{}, fmt.Errorf("binary and config paths are required")
@@ -175,21 +173,13 @@ func PrepareLaunch(opts LaunchOptions) (PreparedLaunch, error) {
 	if err != nil {
 		return PreparedLaunch{}, fmt.Errorf("resolve config path: %w", err)
 	}
-	configInfo, err := os.Stat(config)
+	configMode, err := security.ValidateBoundedRegularFile(config, "config", false, maxLaunchConfigFileBytes)
 	if err != nil {
-		return PreparedLaunch{}, fmt.Errorf("config file is not usable: %w", err)
+		return PreparedLaunch{}, fmt.Errorf("config must be a readable bounded regular file")
 	}
-	if !configInfo.Mode().IsRegular() || configInfo.Size() == 0 {
-		return PreparedLaunch{}, fmt.Errorf("config must be a non-empty regular file")
-	}
-	if configInfo.Mode().Perm()&0o022 != 0 {
+	if configMode.Perm()&0o022 != 0 {
 		return PreparedLaunch{}, fmt.Errorf("config must not be group/other writable")
 	}
-	configFile, err := os.Open(config)
-	if err != nil {
-		return PreparedLaunch{}, fmt.Errorf("config file is not readable")
-	}
-	_ = configFile.Close()
 
 	if strings.TrimSpace(opts.LockDir) == "" {
 		return PreparedLaunch{}, fmt.Errorf("lock directory is required")

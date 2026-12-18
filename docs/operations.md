@@ -28,25 +28,47 @@ contains the matching libraries:
 ldd /opt/rbee/bin/rbee
 ```
 
-For a pinned host build with source/module verification and build
-manifest/checksum output, use `deploy/build.sh`:
+For a pinned host build with exact-snapshot/module verification and
+build manifest/checksum output, use `deploy/build.sh`:
 
 ```sh
 export GOTOOLCHAIN=local
 deploy/build.sh --expected-rev <exact-base-sha> --output /path/outside/repo/rbee-build
 ```
 
-Candidate test builds use `--candidate-patch` and are explicitly recorded as
-candidate-applied-patch with base revision and patch SHA-256. Release mode
-requires a clean tree at the expected revision. The script records source and
-toolchain metadata, runs `go mod verify`/`-mod=readonly` and does not change
-module files. A pinned linux/amd64 container recipe and package lock are in
-`deploy/Dockerfile` and `deploy/container-package-lock.txt`; build it with
-`deploy/build-container.sh` after placing the immutable Alpine 3.20 digest
-locally. The container runs as unprivileged UID 10001 with no published ports,
-no build toolchain in the runtime stage and no host X socket/display access.
-See [../deploy/README.md](../deploy/README.md) for complete build, container,
-unprivileged execution, image-inspection and safety preconditions.
+`deploy/snapshot.sh` materialises the exact expected commit into a private
+temporary snapshot instead of building the live workspace. Release mode
+requires `HEAD` to equal `--expected-rev` and a clean tracked/untracked/staged
+tree (ignored caller workspace files such as `go.work` are never read).
+Candidate builds use `--candidate-patch` applied exactly once to that clean
+snapshot and are recorded as candidate snapshots with base revision and patch
+SHA-256; caller worktree/untracked/ignored/ancestor-workspace changes and
+sensitive/symlink/special-file inputs are isolated or refused. The build
+forces controlled Go settings (`GOTOOLCHAIN=local`, `GOWORK=off`, `GOENV=off`,
+empty `GOFLAGS`, `GOPROXY=off`, `GOSUMDB=sum.golang.org`, empty private proxy
+settings, `CGO_ENABLED=1`, `GOOS=linux`, `GOARCH=amd64`, `CC=gcc`) plus
+`go mod verify`/`-mod=readonly -buildvcs=false`, and never changes module
+files. A source manifest identifies exact snapshot files/hashes; it is not a
+commit signature and byte-identical output is not claimed without repeated
+evidence.
+
+The pinned linux/amd64 container recipe and package lock are in
+`deploy/Dockerfile` and `deploy/container-package-lock.txt` using normally
+supported Alpine Linux 3.24.4 (`v3.24`, supported through 2028-06-01) with
+immutable amd64 digest
+`alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b`;
+build it with `deploy/build-container.sh` after placing that exact digest
+locally. The script materialises the same exact snapshot and an allowlisted
+context, rejects sensitive/symlink inputs before Docker access, verifies the
+Go archive SHA-256 and explicit Go module proxy/sumdb checks in the build
+stage, and records source/context/image manifests. The container runs as
+unprivileged UID 10001 with no published ports, no build toolchain in the
+runtime stage and no host X socket/display access; approved OS/package
+vulnerability and image-secret scanner databases were unavailable in the
+authoring environment and are recorded as BLOCKED, not clean. See
+[../deploy/README.md](../deploy/README.md) for complete build, container,
+unprivileged execution, image-inspection/scanning status and safety
+preconditions.
 
 For reproducible image builds, install exactly Go 1.26.11, set
 `GOTOOLCHAIN=local` and verify the toolchain:
@@ -211,13 +233,22 @@ DISPLAY=:99 XAUTHORITY=/run/rbee/xauthority \
 ```
 
 For TLS/mTLS add `-ca`, `-cert` and `-key` file paths; never pass a bearer
-token in argv. The helper enforces a finite monotonic deadline, bounded
-per-request timeouts, optional PID liveness, verified TLS/mTLS and status
-classification (ready=0, setup/error=1, unreachable=2, faulted=3, draining=4,
-process_exit=5, unready=6). Lock availability after crash is not evidence of a
-healthy display; do not auto-restart. See
+token in argv. The standalone helper accepts only literal loopback origins
+(`127.0.0.1` or `::1`, no `localhost`/DNS alias), requires an optional metrics
+URL to match the base scheme/host/effective port and exact `/metrics` path,
+rejects mixed mTLS+bearer profiles and reads any token once through the shared
+descriptor-safe bounded owner-only reader. It enforces one absolute shared
+parent deadline across health/ready/metrics and response-body reads with
+bounded per-request child timeouts, optional advisory PID liveness, verified
+TLS/mTLS and status classification (ready=0, setup/error=1, unreachable=2,
+faulted=3, draining=4, process_exit=5, unready=6). States are parsed strictly
+from exactly one active known metric sample; a failed scrape, malformed body
+or timeout is not fault evidence and cannot reset/restart anything.
+`RUNNING`/lock availability/readiness are not ownership, health or display-
+reset proof; do not auto-restart. See
 [../deploy/README.md](../deploy/README.md) for the guard/lock contract,
-readiness behavior and Supervisor example.
+readiness behavior, Supervisor example and real opt-in
+`RBEE_SUPERVISOR_LAB_TEST=1` qualification (verified Supervisor 4.2.5).
 
 The process validates configuration, remote-refusal policy, credentials,
 authentication mode and TLS material before creating the serial executor or
@@ -513,9 +544,14 @@ stopping the old process:
    per retention policy. The operational controller is responsible for client
    revocation coordination and avoiding concurrent deployment races.
 
-The D06 lab tests exercise both token and mTLS sequential rotation/rollback on
-owned Xvfb displays, including refusal of overlapping starts, fail-closed bad
-replacements and non-revoked rollback. See
+The D06 and D06-R lab tests exercise both token and mTLS sequential
+rotation/rollback on owned Xvfb displays, including refusal of overlapping
+starts, fail-closed bad replacements, non-revoked rollback and the D06-R real
+Supervisor 4.2.5 explicit stop/reset/restart/no-auto-restart behavior. These
+tests are lab evidence, not production automation; readiness/admission/lock
+helpers do not enforce cooperation of arbitrary direct `rbee` invocations or
+uncooperative X clients, and browser-to-management isolation remains a separate
+VDI/network-policy boundary (no CORS/CSP/proxy/tunnel substitute). See
 [../deploy/README.md](../deploy/README.md) for commands, secret lifecycle,
 threat boundaries and Supervisor preconditions.
 
@@ -543,16 +579,24 @@ threat boundaries and Supervisor preconditions.
   `stopsignal=TERM`, `stopwaitsecs` covering drain+cleanup+overhead,
   `stopasgroup=false`/`killasgroup=false`, bounded rotated logs, restricted
   local control socket and no inet supervisor endpoint. `RUNNING` is not
-  readiness; verify `/readyz` then authenticated capabilities/identity/lease.
+  readiness; readiness is not ownership/reset proof and only a clean confirmed
+  exit permits planned reuse. Escalate only the owned process after timeout;
+  verify `/readyz` then authenticated capabilities/identity/fresh lease.
 - Use the per-display `rbee-deploy launch` lock guard or proven equivalent
   supervisor ownership invariant. One canonical display, one protected lock
-  namespace, no stale-PID killing, no automatic restart after fault/SIGKILL;
-  reset/recreate display/Xauthority before starting a replacement.
-- Build the container with `deploy/build-container.sh` from immutable inputs and
-  review image history/layers separately; runtime must be unprivileged, no
-  published ports, no privileged mode/Docker socket, no host display, bounded
-  core dumps/capabilities and forward `SIGTERM`/exit status via the exec
-  entrypoint. Inspect `/opt/rbee/bin` with `ldd` on matching ABI packages.
+  namespace shared only with trusted orchestration, no stale-PID killing, no
+  automatic restart after fault/SIGKILL; direct RBee invocation bypasses the
+  guard and X11 same-display clients remain trusted; reset/recreate
+  display/Xauthority before starting a replacement.
+- Build the container with `deploy/build-container.sh` from the exact verified
+  snapshot and its Alpine 3.24.4 immutable amd64 digest/package lock; review
+  recorded context/source/image manifests, history and rootfs separately.
+  Approved vulnerability/image-secret scanners and container-native Xvfb event
+  smoke were unavailable/separate D07 gates where applicable (record BLOCKED,
+  never claim clean from grep); runtime must be unprivileged, no published
+  ports, no privileged mode/Docker socket, no host display, bounded core
+  dumps/capabilities and forward `SIGTERM`/exit status via the exec entrypoint.
+  Inspect `/opt/rbee/bin` with `ldd` on matching ABI packages.
 - Scrape `/metrics` only with a dedicated `metrics.read` principal at a modest
   interval with bounded backoff; metrics are optional aggregates, not audit or
   delivery proof. Retain logs/outcomes for reconciliation.

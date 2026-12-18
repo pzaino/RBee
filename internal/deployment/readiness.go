@@ -23,9 +23,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pzaino/RBee/internal/security"
 )
@@ -47,6 +48,7 @@ const (
 )
 
 var errRedirectNotAllowed = errors.New("redirects are not allowed")
+var errProbeResponseTooLarge = errors.New("probe response exceeds bounded limit")
 
 // ReadinessOptions configures bounded health/readiness probing. It never
 // includes a bearer token in arguments; an optional metrics token is read
@@ -90,8 +92,11 @@ type probePlan struct {
 	options      ReadinessOptions
 }
 
-func validateBaseURL(raw string) (*url.URL, error) {
-	if strings.TrimSpace(raw) == "" {
+// validateLoopbackURL accepts only an explicit numeric loopback management
+// origin. It rejects remote hosts, localhost/DNS aliases, userinfo, queries,
+// fragments and ambiguous paths. Callers apply endpoint path constraints.
+func validateLoopbackURL(raw string) (*url.URL, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
 		return nil, fmt.Errorf("URL is required")
 	}
 	parsed, err := url.Parse(raw)
@@ -101,54 +106,97 @@ func validateBaseURL(raw string) (*url.URL, error) {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return nil, fmt.Errorf("URL scheme must be http or https")
 	}
-	if parsed.Host == "" || parsed.Hostname() == "" {
+	if parsed.Opaque != "" || parsed.Host == "" || parsed.Hostname() == "" {
 		return nil, fmt.Errorf("URL host is required")
 	}
 	if parsed.User != nil {
 		return nil, fmt.Errorf("URL must not contain user credentials")
 	}
-	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" {
 		return nil, fmt.Errorf("URL must not contain query or fragment")
 	}
-	if parsed.Scheme == "http" && !isLoopbackHostname(parsed.Hostname()) {
-		return nil, fmt.Errorf("plaintext HTTP is allowed only for loopback hosts")
+	host := parsed.Hostname()
+	if host != "127.0.0.1" && host != "::1" {
+		return nil, fmt.Errorf("URL host must be an explicit loopback literal (127.0.0.1 or ::1)")
+	}
+	port := parsed.Port()
+	expectedHost := host
+	if host == "::1" {
+		expectedHost = "[" + host + "]"
+	}
+	if port != "" {
+		number, convErr := strconv.Atoi(port)
+		if convErr != nil || number < 1 || number > 65535 || strconv.Itoa(number) != port {
+			return nil, fmt.Errorf("URL port is invalid")
+		}
+		expectedHost += ":" + port
+	} else if strings.Contains(parsed.Host, ":") && host != "::1" {
+		return nil, fmt.Errorf("URL host is invalid")
+	}
+	if parsed.Host != expectedHost {
+		return nil, fmt.Errorf("URL host/port must use canonical loopback form")
+	}
+	if parsed.RawPath != "" {
+		return nil, fmt.Errorf("URL path must be canonical")
 	}
 	return parsed, nil
 }
 
-func isLoopbackHostname(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
+func validateManagementBaseURL(raw string) (*url.URL, error) {
+	parsed, err := validateLoopbackURL(raw)
+	if err != nil {
+		return nil, fmt.Errorf("base URL: %w", err)
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if parsed.Path != "" && parsed.Path != "/" {
+		return nil, fmt.Errorf("base URL must target the management origin root")
+	}
+	return parsed, nil
+}
+
+func validateMetricsURL(raw string, base *url.URL) (*url.URL, error) {
+	parsed, err := validateLoopbackURL(raw)
+	if err != nil {
+		return nil, fmt.Errorf("metrics URL: %w", err)
+	}
+	if parsed.Path != "/metrics" {
+		return nil, fmt.Errorf("metrics URL must use the exact /metrics path")
+	}
+	if parsed.Scheme != base.Scheme || parsed.Hostname() != base.Hostname() || effectivePort(parsed) != effectivePort(base) {
+		return nil, fmt.Errorf("metrics URL must match the management base scheme, loopback host and port")
+	}
+	return parsed, nil
+}
+
+func effectivePort(parsed *url.URL) string {
+	if port := parsed.Port(); port != "" {
+		return port
+	}
+	if parsed.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func endpointURL(base *url.URL, endpoint string) string {
 	copyURL := *base
-	copyURL.Path = strings.TrimRight(copyURL.Path, "/") + endpoint
+	copyURL.Path = endpoint
 	copyURL.RawPath = ""
 	return copyURL.String()
 }
 
 func readProtectedTokenFile(path string) (string, error) {
-	info, err := os.Stat(path)
+	data, err := security.ReadBoundedRegularFile(path, "metrics token file", true, maxTokenFileSize)
 	if err != nil {
-		return "", fmt.Errorf("metrics token file is not readable")
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxTokenFileSize {
-		return "", fmt.Errorf("metrics token file must be a bounded non-empty regular file")
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("metrics token file must be owner-only")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("metrics token file is not readable")
+		return "", fmt.Errorf("metrics token file is not a readable bounded owner-only regular file")
 	}
 	token := strings.TrimRight(string(data), "\r\n")
-	if token == "" || strings.IndexFunc(token, func(r rune) bool { return r < 0x20 || r == 0x7f || r == ' ' }) >= 0 {
+	if token == "" {
 		return "", fmt.Errorf("metrics token file contains an invalid token")
+	}
+	for _, r := range token {
+		if r < 0x21 || r > 0x7e || unicode.IsSpace(r) {
+			return "", fmt.Errorf("metrics token file contains an invalid token")
+		}
 	}
 	return token, nil
 }
@@ -179,9 +227,9 @@ func buildProbeTLSConfig(opts ReadinessOptions) (*tls.Config, error) {
 }
 
 func prepareProbe(options ReadinessOptions) (probePlan, error) {
-	baseURL, err := validateBaseURL(options.BaseURL)
+	baseURL, err := validateManagementBaseURL(options.BaseURL)
 	if err != nil {
-		return probePlan{}, fmt.Errorf("base URL: %w", err)
+		return probePlan{}, err
 	}
 	if options.Timeout <= 0 {
 		return probePlan{}, fmt.Errorf("timeout must be positive")
@@ -195,14 +243,23 @@ func prepareProbe(options ReadinessOptions) (probePlan, error) {
 	if options.PID < 0 {
 		return probePlan{}, fmt.Errorf("PID must not be negative")
 	}
+	if (options.CertFile == "") != (options.KeyFile == "") {
+		return probePlan{}, fmt.Errorf("probe TLS client certificate and key must be provided together")
+	}
+	if baseURL.Scheme == "http" && (options.CAFile != "" || options.CertFile != "" || options.KeyFile != "") {
+		return probePlan{}, fmt.Errorf("TLS material is not valid for a plaintext loopback base URL")
+	}
+	if options.CertFile != "" && options.MetricsTokenFile != "" {
+		return probePlan{}, fmt.Errorf("mTLS client certificate and metrics bearer token must not be combined")
+	}
 	if options.MetricsTokenFile != "" && options.MetricsURL == "" {
 		return probePlan{}, fmt.Errorf("metrics URL is required when a metrics token file is configured")
 	}
 	var metricsURL *url.URL
 	if options.MetricsURL != "" {
-		metricsURL, err = validateBaseURL(options.MetricsURL)
+		metricsURL, err = validateMetricsURL(options.MetricsURL, baseURL)
 		if err != nil {
-			return probePlan{}, fmt.Errorf("metrics URL: %w", err)
+			return probePlan{}, err
 		}
 	}
 	var metricsToken string
@@ -244,6 +301,9 @@ func classifyProbeError(err error) (string, bool) {
 	if errors.Is(err, errRedirectNotAllowed) {
 		return "redirect_rejected", true
 	}
+	if errors.Is(err, errProbeResponseTooLarge) {
+		return "invalid_response", false
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timeout", false
 	}
@@ -270,222 +330,305 @@ func classifyProbeError(err error) (string, bool) {
 	return "connection_error", false
 }
 
+// parseMetricsState accepts only an unambiguous bounded fixed-schema state
+// sample. Duplicate/conflicting/malformed lines and responses without exactly
+// one active known state are rejected as unknown.
 func parseMetricsState(body []byte) string {
+	if len(body) == 0 || len(body) > maxMetricsBody {
+		return ""
+	}
+	const prefix = `rbee_executor_state{state="`
+	states := map[string]bool{}
+	active := ""
 	for _, line := range strings.Split(string(body), "\n") {
-		for _, state := range []string{"starting", "ready", "draining", "faulted"} {
-			if line == `rbee_executor_state{state="`+state+`"} 1` {
-				return state
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if !strings.HasPrefix(line, "rbee_executor_state") {
+			if strings.Contains(line, "rbee_executor_state") {
+				return ""
 			}
+			continue
+		}
+		if !strings.HasPrefix(line, prefix) || !strings.HasSuffix(line, `"} 0`) && !strings.HasSuffix(line, `"} 1`) {
+			return ""
+		}
+		quote := strings.LastIndex(line, `"} `)
+		if quote < len(prefix) {
+			return ""
+		}
+		state := line[len(prefix):quote]
+		value := line[quote+3:]
+		if value != "0" && value != "1" {
+			return ""
+		}
+		switch state {
+		case "starting", "ready", "draining", "faulted":
+		default:
+			return ""
+		}
+		if states[state] {
+			return ""
+		}
+		states[state] = true
+		if value == "1" {
+			if active != "" {
+				return ""
+			}
+			active = state
 		}
 	}
-	return ""
+	if active == "" {
+		return ""
+	}
+	return active
 }
 
-// WaitReady polls /healthz and /readyz with bounded per-request deadlines until
-// ready, a terminal process exit, an authenticated metrics-confirmed faulted or
-// draining state, or the total timeout. It never treats one failed scrape as a
-// desktop fault and never retries native work.
+type readinessObservation struct {
+	health  int
+	ready   int
+	metrics string
+}
+
+func waitInterval(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func doProbeRequest(ctx context.Context, plan probePlan, method, rawURL, bearer string, maxBody int64) (int, []byte, error) {
+	if ctx.Err() != nil {
+		return 0, nil, ctx.Err()
+	}
+	request, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	if err != nil {
+		return 0, nil, fmt.Errorf("invalid_request")
+	}
+	if bearer != "" {
+		request.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	response, err := plan.client.Do(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	if response == nil {
+		return 0, nil, fmt.Errorf("invalid_response")
+	}
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBody+1))
+	_ = response.Body.Close()
+	if readErr != nil {
+		return 0, nil, readErr
+	}
+	if int64(len(body)) > maxBody {
+		return 0, nil, errProbeResponseTooLarge
+	}
+	return response.StatusCode, body, nil
+}
+
+// WaitReady polls /healthz and /readyz with one monotonic absolute deadline
+// and bounded per-request child deadlines until ready, a terminal process exit,
+// an authenticated metrics-confirmed faulted or draining state, or the total
+// timeout. It never treats one failed scrape as a desktop fault and never
+// retries native work. No request starts or succeeds after the parent deadline.
 func WaitReady(options ReadinessOptions) ReadinessResult {
 	start := time.Now()
 	result := ReadinessResult{Status: "error", ExitCode: ExitError}
+	deadline := start.Add(options.Timeout)
 	plan, err := prepareProbe(options)
 	if err != nil {
 		result.Detail = err.Error()
+		result.Elapsed = time.Since(start)
 		return result
 	}
-	deadline := start.Add(options.Timeout)
+	defer plan.client.CloseIdleConnections()
+	if options.PID > 0 && !processAlive(options.PID) {
+		result.Status = "process_exit"
+		result.ExitCode = ExitProcessExit
+		result.Detail = "process_not_alive"
+		result.Elapsed = time.Since(start)
+		return result
+	}
+	if !time.Now().Before(deadline) {
+		result.Status = "unreachable"
+		result.ExitCode = ExitUnreachable
+		result.TimedOut = true
+		result.Detail = "timeout_material"
+		result.Elapsed = time.Since(start)
+		return result
+	}
+	pollCtx, cancelPoll := context.WithDeadline(context.Background(), deadline)
+	defer cancelPoll()
+
+	lastObs := readinessObservation{}
 	lastUnreachableDetail := "connection_error"
 	lastUnreadyDetail := "not_ready"
-	var lastHealth, lastReady int
-	var lastMetricsState string
-poll:
+
+	deadlinePassed := func() bool {
+		return !time.Now().Before(deadline) || pollCtx.Err() != nil
+	}
+	recordUnreachable := func(detail string, boundary bool) bool {
+		if boundary && detail == "timeout" {
+			if lastUnreachableDetail == "connection_error" {
+				lastUnreachableDetail = detail
+			}
+			return true
+		}
+		lastUnreachableDetail = detail
+		return false
+	}
+	setFinalResult := func() ReadinessResult {
+		result.TimedOut = true
+		result.HealthCode = lastObs.health
+		result.ReadyCode = lastObs.ready
+		result.MetricsState = lastObs.metrics
+		result.Elapsed = time.Since(start)
+		if lastObs.health == http.StatusOK && lastObs.ready == http.StatusServiceUnavailable {
+			result.Status = "unready"
+			result.ExitCode = ExitUnready
+			result.Detail = lastUnreadyDetail
+			return result
+		}
+		result.Status = "unreachable"
+		result.ExitCode = ExitUnreachable
+		if lastUnreachableDetail == "connection_error" && lastObs.health != 0 {
+			result.Detail = lastUnreadyDetail
+		} else {
+			result.Detail = "timeout_" + lastUnreachableDetail
+		}
+		return result
+	}
+
 	for {
 		if options.PID > 0 && !processAlive(options.PID) {
 			result.Status = "process_exit"
 			result.ExitCode = ExitProcessExit
 			result.Detail = "process_not_alive"
-			result.HealthCode = lastHealth
-			result.ReadyCode = lastReady
-			result.MetricsState = lastMetricsState
+			result.HealthCode = lastObs.health
+			result.ReadyCode = lastObs.ready
+			result.MetricsState = lastObs.metrics
 			result.Elapsed = time.Since(start)
 			return result
 		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if deadlinePassed() {
 			break
 		}
-		requestDeadline := options.RequestTimeout
-		if remaining < requestDeadline {
-			requestDeadline = remaining
-		}
-		requestCtx, cancel := context.WithTimeout(context.Background(), requestDeadline)
-		healthURL := endpointURL(plan.baseURL, "/healthz")
-		readyURL := endpointURL(plan.baseURL, "/readyz")
 
-		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, healthURL, nil)
-		if err != nil {
-			cancel()
-			result.Detail = "invalid_request"
-			return result
-		}
-		response, err := plan.client.Do(request)
-		if err != nil {
-			cancel()
-			detail, terminal := classifyProbeError(err)
+		// A new attempt cannot inherit an older paired observation as current
+		// evidence unless this attempt completes its health/ready observation.
+		healthCtx, healthCancel := context.WithTimeout(pollCtx, options.RequestTimeout)
+		healthCode, _, healthErr := doProbeRequest(healthCtx, plan, http.MethodGet, endpointURL(plan.baseURL, "/healthz"), "", maxProbeBody)
+		healthCancel()
+		if healthErr != nil {
+			detail, terminal := classifyProbeError(healthErr)
 			if terminal {
-				// A terminal TLS/redirect/DNS error is a deterministic
-				// classification and should not be masked by the polling budget.
 				result.Status = "error"
 				result.ExitCode = ExitError
 				result.Detail = detail
 				result.Elapsed = time.Since(start)
 				return result
 			}
-			if detail == "timeout" && time.Now().After(deadline) {
-				// The overall polling deadline expired during the final
-				// request. Preserve the previous concrete classification
-				// (for example connection_refused before binding) when one was
-				// observed instead of overwriting it with a boundary timeout.
-				if lastUnreachableDetail == "connection_error" {
-					lastUnreachableDetail = detail
-				}
-				break poll
+			boundary := deadlinePassed()
+			if recordUnreachable(detail, boundary) || boundary {
+				break
 			}
-			lastUnreachableDetail = detail
-			lastHealth, lastReady, lastMetricsState = 0, 0, ""
+		} else if deadlinePassed() {
+			// The health response arrived after the shared deadline; keep
+			// only a previously completed coherent pair, never a partial one.
+			if lastUnreachableDetail == "connection_error" {
+				lastUnreachableDetail = "timeout"
+			}
+			break
+		} else if healthCode != http.StatusOK {
+			lastObs = readinessObservation{health: healthCode}
+			lastUnreadyDetail = fmt.Sprintf("http_health_%d", healthCode)
 		} else {
-			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxProbeBody))
-			_ = response.Body.Close()
-			healthCode := response.StatusCode
-			cancel()
-			if healthCode == http.StatusOK {
-				readyCtx, readyCancel := context.WithTimeout(context.Background(), minDuration(requestDeadline, options.RequestTimeout))
-				readyReq, reqErr := http.NewRequestWithContext(readyCtx, http.MethodGet, readyURL, nil)
-				if reqErr == nil {
-					readyResp, readyErr := plan.client.Do(readyReq)
-					if readyErr != nil {
-						readyCancel()
-						detail, terminal := classifyProbeError(readyErr)
-						if terminal {
-							result.Status = "error"
-							result.ExitCode = ExitError
-							result.Detail = detail
-							result.Elapsed = time.Since(start)
-							return result
-						}
-						if detail == "timeout" && time.Now().After(deadline) {
-							if lastUnreachableDetail == "connection_error" {
-								lastUnreachableDetail = detail
-							}
-							break poll
-						}
-						lastUnreachableDetail = detail
-					} else {
-						_, _ = io.Copy(io.Discard, io.LimitReader(readyResp.Body, maxProbeBody))
-						_ = readyResp.Body.Close()
-						readyCode := readyResp.StatusCode
-						readyCancel()
-						lastHealth, lastReady = healthCode, readyCode
-						if readyCode == http.StatusOK {
-							result.Status = "ready"
-							result.ExitCode = ExitReady
-							result.Detail = "ready"
-							result.HealthCode = healthCode
-							result.ReadyCode = readyCode
-							result.Elapsed = time.Since(start)
-							return result
-						}
-						lastUnreadyDetail = fmt.Sprintf("http_ready_%d", readyCode)
-						if plan.metricsURL != nil {
-							metricsCtx, metricsCancel := context.WithTimeout(context.Background(), minDuration(requestDeadline, options.RequestTimeout))
-							metricsReq, metricsReqErr := http.NewRequestWithContext(metricsCtx, http.MethodGet, plan.metricsURL.String(), nil)
-							if metricsReqErr == nil {
-								if plan.metricsToken != "" {
-									metricsReq.Header.Set("Authorization", "Bearer "+plan.metricsToken)
-								}
-								if metricsResp, metricsErr := plan.client.Do(metricsReq); metricsErr == nil {
-									metricsBody, readErr := io.ReadAll(io.LimitReader(metricsResp.Body, maxMetricsBody+1))
-									_ = metricsResp.Body.Close()
-									metricsCancel()
-									if readErr == nil && int64(len(metricsBody)) <= maxMetricsBody && metricsResp.StatusCode == http.StatusOK {
-										state := parseMetricsState(metricsBody)
-										if state != "" {
-											lastMetricsState = state
-											switch state {
-											case "faulted":
-												result.Status = "faulted"
-												result.ExitCode = ExitFaulted
-												result.Detail = "metrics_state_faulted"
-												result.HealthCode = healthCode
-												result.ReadyCode = readyCode
-												result.MetricsState = state
-												result.Elapsed = time.Since(start)
-												return result
-											case "draining":
-												result.Status = "draining"
-												result.ExitCode = ExitDraining
-												result.Detail = "metrics_state_draining"
-												result.HealthCode = healthCode
-												result.ReadyCode = readyCode
-												result.MetricsState = state
-												result.Elapsed = time.Since(start)
-												return result
-											}
-										}
-									}
-								} else {
-									metricsCancel()
-								}
-							} else {
-								metricsCancel()
-							}
-						}
-					}
-				} else {
-					readyCancel()
+			readyCtx, readyCancel := context.WithTimeout(pollCtx, options.RequestTimeout)
+			readyCode, _, readyErr := doProbeRequest(readyCtx, plan, http.MethodGet, endpointURL(plan.baseURL, "/readyz"), "", maxProbeBody)
+			readyCancel()
+			if readyErr != nil {
+				detail, terminal := classifyProbeError(readyErr)
+				if terminal {
+					result.Status = "error"
+					result.ExitCode = ExitError
+					result.Detail = detail
+					result.Elapsed = time.Since(start)
+					return result
 				}
+				boundary := deadlinePassed()
+				if recordUnreachable(detail, boundary) || boundary {
+					break
+				}
+			} else if deadlinePassed() {
+				// Drop an incomplete/stale attempt; only a coherent pair
+				// completed before the shared deadline can classify state.
+				if lastUnreachableDetail == "connection_error" {
+					lastUnreachableDetail = "timeout"
+				}
+				break
 			} else {
-				lastHealth, lastReady = healthCode, 0
-				lastUnreadyDetail = fmt.Sprintf("http_health_%d", healthCode)
+				lastObs = readinessObservation{health: healthCode, ready: readyCode}
+				if readyCode == http.StatusOK {
+					result.Status = "ready"
+					result.ExitCode = ExitReady
+					result.Detail = "ready"
+					result.HealthCode = healthCode
+					result.ReadyCode = readyCode
+					result.Elapsed = time.Since(start)
+					return result
+				}
+				lastUnreadyDetail = fmt.Sprintf("http_ready_%d", readyCode)
+				if readyCode == http.StatusServiceUnavailable && plan.metricsURL != nil {
+					if deadlinePassed() {
+						break
+					}
+					metricsCtx, metricsCancel := context.WithTimeout(pollCtx, options.RequestTimeout)
+					metricsCode, metricsBody, metricsErr := doProbeRequest(metricsCtx, plan, http.MethodGet, plan.metricsURL.String(), plan.metricsToken, maxMetricsBody)
+					metricsCancel()
+					if metricsErr == nil && metricsCode == http.StatusOK && !deadlinePassed() {
+						if state := parseMetricsState(metricsBody); state != "" {
+							lastObs.metrics = state
+							if state == "faulted" || state == "draining" {
+								if state == "faulted" {
+									result.Status = "faulted"
+									result.ExitCode = ExitFaulted
+									result.Detail = "metrics_state_faulted"
+								} else {
+									result.Status = "draining"
+									result.ExitCode = ExitDraining
+									result.Detail = "metrics_state_draining"
+								}
+								result.HealthCode = healthCode
+								result.ReadyCode = readyCode
+								result.MetricsState = state
+								result.Elapsed = time.Since(start)
+								return result
+							}
+						}
+					} else if deadlinePassed() {
+						lastObs.metrics = ""
+						break
+					}
+				}
 			}
 		}
 
-		remaining = time.Until(deadline)
-		if remaining <= 0 {
+		remaining := time.Until(deadline)
+		if remaining <= 0 || pollCtx.Err() != nil {
 			break
 		}
 		sleep := options.Interval
 		if remaining < sleep {
 			sleep = remaining
 		}
-		timer := time.NewTimer(sleep)
-		<-timer.C
+		if !waitInterval(pollCtx, sleep) {
+			break
+		}
 	}
 
-	result.TimedOut = true
-	result.HealthCode = lastHealth
-	result.ReadyCode = lastReady
-	result.MetricsState = lastMetricsState
-	result.Elapsed = time.Since(start)
-	if lastHealth == http.StatusOK && lastReady == http.StatusServiceUnavailable {
-		result.Status = "unready"
-		result.ExitCode = ExitUnready
-		result.Detail = lastUnreadyDetail
-		return result
-	}
-	result.Status = "unreachable"
-	result.ExitCode = ExitUnreachable
-	if lastUnreachableDetail == "connection_error" && lastHealth != 0 {
-		result.Detail = lastUnreadyDetail
-	} else {
-		result.Detail = "timeout_" + lastUnreachableDetail
-	}
-	return result
-}
-
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
+	return setFinalResult()
 }

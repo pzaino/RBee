@@ -54,6 +54,9 @@ type Config struct {
 	PerPrincipalBurst     int
 	GlobalPerSecond       rate.Limit
 	GlobalBurst           int
+	// Now optionally supplies the limiter clock for deterministic tests.
+	// Nil preserves the production time.Now clock.
+	Now func() time.Time
 }
 
 // Set implements the three admission stages. It is safe for concurrent use.
@@ -66,6 +69,7 @@ type Set struct {
 	controlGlobal     *rate.Limiter
 	metricsPrincipals *keyedLimiter
 	metricsGlobal     *rate.Limiter
+	now               func() time.Time
 }
 
 // WorkReservation is a committed or cancellable admission reservation.
@@ -106,7 +110,11 @@ func New(cfg Config) (*Set, error) {
 		return nil, fmt.Errorf("global rate and burst must be positive")
 	}
 
-	return &Set{
+	now := time.Now
+	if cfg.Now != nil {
+		now = cfg.Now
+	}
+	set := &Set{
 		preAuth:           newKeyedLimiter(cfg.PreAuthPerSecond, cfg.PreAuthBurst, keyIdleTimeout, maxTrackedKeys),
 		preAuthGlobal:     rate.NewLimiter(preAuthGlobalPerSecond, preAuthGlobalBurst),
 		principals:        newKeyedLimiter(cfg.PerPrincipalPerSecond, cfg.PerPrincipalBurst, keyIdleTimeout, maxTrackedKeys),
@@ -115,15 +123,18 @@ func New(cfg Config) (*Set, error) {
 		controlGlobal:     rate.NewLimiter(controlGlobalPerSecond, controlGlobalBurst),
 		metricsPrincipals: newKeyedLimiter(metricsPerPrincipal, metricsPrincipalBurst, keyIdleTimeout, maxTrackedKeys),
 		metricsGlobal:     rate.NewLimiter(metricsGlobalPerSecond, metricsGlobalBurst),
-	}, nil
-}
-
-// AllowPreAuth reports whether a source may proceed before authentication.
+		now:               now,
+	}
+	for _, limiter := range []*keyedLimiter{set.preAuth, set.principals, set.controlPrincipals, set.metricsPrincipals} {
+		limiter.now = now
+	}
+	return set, nil
+} // AllowPreAuth reports whether a source may proceed before authentication.
 func (s *Set) AllowPreAuth(source string) bool {
 	if s == nil || s.preAuth == nil || s.preAuthGlobal == nil {
 		return false
 	}
-	now := time.Now()
+	now := s.now()
 	sourceReservation := s.preAuth.reserveN(source, 1, now)
 	if sourceReservation == nil || !sourceReservation.OK() || sourceReservation.Delay() > 0 {
 		if sourceReservation != nil && sourceReservation.OK() {
@@ -155,7 +166,7 @@ func (s *Set) AllowGlobal() bool {
 	if s == nil || s.global == nil {
 		return false
 	}
-	return s.global.Allow()
+	return s.global.AllowN(s.now(), 1)
 }
 
 // ReserveWork admits one authenticated request weighted by the number of
@@ -169,7 +180,7 @@ func (s *Set) ReserveWork(principalID string, work int) (func(), func(), bool, s
 	if work < 1 {
 		work = 1
 	}
-	now := time.Now()
+	now := s.now()
 	principalReservation := s.principals.reserveN(principalID, work, now)
 	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
 		if principalReservation != nil && principalReservation.OK() {
@@ -206,7 +217,7 @@ func (s *Set) AllowControl(principalID string) bool {
 	if s == nil || s.controlPrincipals == nil || s.controlGlobal == nil {
 		return false
 	}
-	now := time.Now()
+	now := s.now()
 	principalReservation := s.controlPrincipals.reserveN(principalID, 1, now)
 	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
 		if principalReservation != nil && principalReservation.OK() {
@@ -232,7 +243,7 @@ func (s *Set) AllowMetrics(principalID string) bool {
 	if s == nil || s.metricsPrincipals == nil || s.metricsGlobal == nil {
 		return false
 	}
-	now := time.Now()
+	now := s.now()
 	principalReservation := s.metricsPrincipals.reserveN(principalID, 1, now)
 	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
 		if principalReservation != nil && principalReservation.OK() {
@@ -286,7 +297,7 @@ func (k *keyedLimiter) allow(key string) bool {
 	if !ok {
 		return false
 	}
-	return limiter.Allow()
+	return limiter.AllowN(k.now(), 1)
 }
 
 func (k *keyedLimiter) reserveN(key string, n int, now time.Time) *rate.Reservation {

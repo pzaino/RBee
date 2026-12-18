@@ -409,9 +409,17 @@ same-display replacement:
    per retention policy (deletion is not a cryptographic erasure guarantee).
 
 The operational controller owns client revocation coordination and avoiding
-concurrent deployment races. Lab tests exercise sequential token and mTLS
-rotation/rollback; production automation is not provided. Full steps, threat
-model and examples are in [../deploy/README.md](../deploy/README.md).
+concurrent deployment races. A protected per-display lock namespace shared only
+with trusted orchestration is an external prerequisite; direct `rbee`
+invocation bypasses the launcher, and X11 same-display clients remain a shared
+trust domain. Browser-to-management network isolation must be enforced
+separately (all loopback aliases/IPv6, no proxy/tunnel/public port); neither
+CORS/CSP nor readiness checks enforce it. Lab tests exercise sequential token
+and mTLS rotation/rollback and the real isolated Supervisor 4.2.5 stop/reset/
+restart/no-auto-restart flow; production automation is not provided. Readiness
+is an observation gate, not ownership or display-reset proof. Full steps,
+threat model and examples are in
+[../deploy/README.md](../deploy/README.md).
 
 ## Deployment isolation and trust boundaries
 
@@ -433,24 +441,37 @@ enforced by VDI/network policy or namespace separation covering all loopback
 aliases (including IPv6), not by CORS/CSP or browser sandboxing. No proxy/tunnel
 or published port may bridge the browser plane to management. If the platform
 cannot enforce route/namespace separation, treat the example as lab-only and
-not production eligible. See [../deploy/README.md](../deploy/README.md) for the
-complete trust model and topology checklist.
+not production eligible. Host/container recipes consume exact verified source
+snapshots and allowlisted contexts with controlled Go environments; the
+container uses the pinned supported Alpine 3.24.4 amd64 digest and exact package
+lock. Build manifests are provenance records, not commit signatures or
+byte-identical-reproducibility proof; approved OS/image-secret scanners were
+unavailable in the authoring environment and are not replaced by grep/path
+checks. See [../deploy/README.md](../deploy/README.md) for the complete trust
+model, build provenance/scan status and topology checklist.
 
 Because RBee's in-process lease is not a cross-process display mutex, the
 standalone launcher `rbee-deploy launch` enforces one canonical display owner
 with a protected per-display Linux `flock` inherited across `syscall.Exec`,
 after validating owner-only Xauthority/socket/lock directory/binary/config and
-canonical `DISPLAY=:N` (no aliases/leading zeros/mismatched flag). A lock being
-available after a crash or SIGKILL is not health evidence: no stale-PID killing
-or auto-restart is provided; trusted orchestration must quarantine and reset the
-display/Xauthority before replacement. Directly starting `rbee` outside the
-trusted launcher/supervisor bypasses this guard. Supervisor control must stay
-a restricted local Unix socket with no inet endpoint, automatic start/restart
-disabled, signals scoped to the owned RBee process and stop budget covering
-configured drain+cleanup+overhead. Use bounded rotated logs, core-dump
-protection and least capabilities; logs/metrics are not authoritative delivery
-evidence. Credentials/provisioning, lifecycle/revocation/retention and
-least-privilege guidance are in [../deploy/README.md](../deploy/README.md).
+canonical `DISPLAY=:N` (no aliases/leading zeros/mismatched flag). The lock
+namespace must be trusted and shared only with cooperating orchestration; a
+different lock directory or direct `rbee` invocation bypasses cooperation. A
+lock being available after a crash or SIGKILL is not health evidence: no
+stale-PID killing or auto-restart is provided; trusted orchestration must
+quarantine and reset the display/Xauthority before replacement and must
+confirm actual child exit status, not signal-zero PID liveness alone. The
+standalone `wait-ready` helper accepts only explicit literal loopback origins
+and exact same-origin `/metrics`, enforces one absolute shared deadline with
+bounded response reads, and reads a protected metrics token through the shared
+descriptor-safe bounded file path; readiness is not ownership or reset proof.
+Supervisor control must stay a restricted local Unix socket with no inet
+endpoint, automatic start/restart disabled, signals scoped to the owned RBee
+process and stop budget covering configured drain+cleanup+overhead. Use bounded
+rotated logs, core-dump protection and least capabilities; logs/metrics are
+not authoritative delivery evidence. Credentials/provisioning, lifecycle/
+revocation/retention and least-privilege guidance are in
+[../deploy/README.md](../deploy/README.md).
 
 ## Desktop lease safety
 
@@ -650,13 +671,15 @@ cancellation retains its typed outcome.
 - The service remains loopback-only and is not a production security boundary
   or network-accessible desktop controller until a separately reviewed remote
   activation and later deployment gates (including D07 qualification) are
-  complete. The D06 deployment examples/launch guard/supervisor recipe are
-  local evidence, not deployment approval; real arm64 CGO execution, real
-  browser/VDI qualification, external CodeQL, actual Supervisor execution
-  where unavailable, and image layer/secret scanning must be recorded as
-  BLOCKED or separately verified rather than inferred. Known Go 1.26.11
-  standard-library advisories `GO-2026-7052`, `GO-2026-7051` and `GO-2026-7049`
-  remain deferred until coordinated Go 1.26.12/CROWler migration; the scanner
-  is not a clean-scan claim. RobotGo mid-CGO display loss can still terminate
-  the process and requires supervisor reset; no in-process recovery or native
-  retry exists.
+  complete. The D06/D06-R deployment examples/launch guard/supervisor recipe
+  are local evidence, not deployment approval; real arm64 CGO execution, real
+  browser/VDI qualification, external CodeQL, container-native Xvfb event
+  qualification and approved OS/image-secret scanner databases were not
+  completed in this environment and must be recorded as BLOCKED/external rather
+  than inferred. Real isolated Supervisor 4.2.5 parse/start/stop/no-auto-restart
+  flow was executed locally via the opt-in test; target VDI Supervisor/user
+  policy remains external. Known Go 1.26.11 standard-library advisories
+  `GO-2026-7052`, `GO-2026-7051` and `GO-2026-7049` remain deferred until
+  coordinated Go 1.26.12/CROWler migration; the scanner is not a clean-scan
+  claim. RobotGo mid-CGO display loss can still terminate the process and
+  requires supervisor reset; no in-process recovery or native retry exists.

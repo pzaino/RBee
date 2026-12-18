@@ -174,18 +174,29 @@ func TestDeployDockerfileAndScriptSecurityPolicy(t *testing.T) {
 		t.Fatalf("Dockerfile has %d immutable alpine digest references, want at least 2", len(digests))
 	}
 	for _, required := range []string{
-		"ARG BASE_IMAGE=alpine@sha256:",
-		"ARG RUNTIME_IMAGE=alpine@sha256:",
+		"ARG BASE_IMAGE=alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b",
+		"ARG RUNTIME_IMAGE=alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b",
 		"FROM ${BASE_IMAGE} AS build",
 		"FROM ${RUNTIME_IMAGE} AS runtime",
 		"GO_TARBALL_URL=https://go.dev/dl/go1.26.11.linux-amd64.tar.gz",
 		"GO_TARBALL_SHA256=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
 		`test "$(go env GOVERSION)" = "go1.26.11"`,
-		"gcc=13.2.1_git20240309-r1",
-		"libx11-dev=1.8.9-r1",
-		"libxtst-dev=1.2.4-r6",
-		"libx11=1.8.9-r1",
-		"libxtst=1.2.4-r6",
+		"GOTOOLCHAIN=local",
+		"GOWORK=off",
+		"GOENV=off",
+		"GOPROXY=https://proxy.golang.org",
+		"GOSUMDB=sum.golang.org",
+		"CGO_ENABLED=1",
+		"gcc=15.2.0-r5",
+		"musl-dev=1.2.6-r3",
+		"libx11-dev=1.8.14-r0",
+		"libxtst-dev=1.2.6-r0",
+		"ca-certificates=20261020-r0",
+		"musl=1.2.6-r3",
+		"libx11=1.8.14-r0",
+		"libxtst=1.2.6-r0",
+		"libxext=1.3.7-r0",
+		"libxcb=1.17.0-r2",
 		"USER 10001:10001",
 		"STOPSIGNAL SIGTERM",
 		"ENTRYPOINT [\"/opt/rbee/bin/rbee-deploy\"]",
@@ -194,7 +205,7 @@ func TestDeployDockerfileAndScriptSecurityPolicy(t *testing.T) {
 			t.Fatalf("Dockerfile missing required policy element %q", required)
 		}
 	}
-	for _, forbidden := range []string{"\nEXPOSE ", " --privileged", "COPY . ", "COPY ./ ", "curl -k", "--insecure", "Xauthority", "credentials.json"} {
+	for _, forbidden := range []string{"\nEXPOSE ", " --privileged", "COPY . ", "COPY ./ ", "curl -k", "--insecure", "Xauthority", "credentials.json", "d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc", "gcc=13.2.1_git20240309-r1", "libx11=1.8.9-r1"} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("Dockerfile contains forbidden pattern %q", forbidden)
 		}
@@ -204,7 +215,7 @@ func TestDeployDockerfileAndScriptSecurityPolicy(t *testing.T) {
 		t.Fatal("runtime stage contains build toolchain or network download tooling")
 	}
 
-	for _, script := range []string{"build.sh", "build-container.sh", "provision-lab.sh"} {
+	for _, script := range []string{"build.sh", "build-container.sh", "provision-lab.sh", "snapshot.sh"} {
 		path := filepath.Join(root, "deploy", script)
 		info, err := os.Stat(path)
 		if err != nil {
@@ -225,12 +236,28 @@ func TestDeployDockerfileAndScriptSecurityPolicy(t *testing.T) {
 		if len(header) > 512 {
 			header = header[:512]
 		}
-		if !strings.Contains(header, "\nset -euo pipefail\n") {
+		if script != "snapshot.sh" && !strings.Contains(header, "\nset -euo pipefail\n") {
 			t.Fatalf("%s does not enable strict bash mode", script)
 		}
 		for _, forbidden := range []string{"curl -k", "--insecure", "xhost +", "setenforce 0"} {
 			if strings.Contains(content, forbidden) {
 				t.Fatalf("%s contains forbidden pattern %q", script, forbidden)
+			}
+		}
+	}
+
+	for script, required := range map[string][]string{
+		"build.sh":           {"source \"${script_dir}/snapshot.sh\"", "snapshot_prepare", "GOWORK=off", "GOENV=off", "GOPROXY=off", "GOTOOLCHAIN=local", "CGO_ENABLED=1"},
+		"build-container.sh": {"source \"${script_dir}/snapshot.sh\"", "snapshot_prepare", "snapshot_copy_context", "0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b", "--pull=false", "linux/amd64"},
+		"snapshot.sh":        {"git -C \"$repo_root\" ls-tree -r -z", "git -C \"$repo_root\" archive --format=tar", "git -C \"$repo_root\" apply --numstat -z", "snapshot_validate_tree", "snapshot_write_manifest"},
+	} {
+		data, err := os.ReadFile(filepath.Join(root, "deploy", script))
+		if err != nil {
+			t.Fatalf("read %s: %v", script, err)
+		}
+		for _, needle := range required {
+			if !strings.Contains(string(data), needle) {
+				t.Fatalf("%s missing required provenance guard %q", script, needle)
 			}
 		}
 	}
@@ -245,7 +272,14 @@ func TestDeployDockerfileAndScriptSecurityPolicy(t *testing.T) {
 			t.Fatalf("package lock missing marker %q", marker)
 		}
 	}
-	if !strings.Contains(lockText, "libx11-1.8.9-r1\n") || !strings.Contains(lockText, "libxtst-1.2.4-r6\n") || !strings.Contains(lockText, "musl-1.2.5-r4\n") {
-		t.Fatal("package lock does not pin expected native runtime packages")
+	for _, required := range []string{"gcc-15.2.0-r5\n", "musl-dev-1.2.6-r3\n", "libx11-dev-1.8.14-r0\n", "libx11-1.8.14-r0\n", "libxtst-1.2.6-r0\n", "libxext-1.3.7-r0\n", "musl-1.2.6-r3\n"} {
+		if !strings.Contains(lockText, required) {
+			t.Fatalf("package lock does not pin %q", strings.TrimSpace(required))
+		}
+	}
+	for _, stale := range []string{"gcc-13.2.1", "libx11-1.8.9", "libxtst-1.2.4", "musl-1.2.5"} {
+		if strings.Contains(lockText, stale) {
+			t.Fatalf("package lock contains stale Alpine 3.20 package %q", stale)
+		}
 	}
 }

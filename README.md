@@ -35,13 +35,16 @@ input are not supported.
   budget. Metrics are disabled by default.
 - Strict configuration and credential parsing, including duplicate-key rejection.
 - Redacted structured audit and lifecycle/fault events with fixed fields.
-- Standalone deployment examples in `deploy/`: verified native/container
-  builds, strict loopback config examples for all security profiles, lab-only
+- The deployment blueprint adds verified snapshot-based host/container build
+  recipes, strict loopback config examples for all security profiles, lab-only
   protected credential provisioning, a Supervisor example, a bounded
   `rbee-deploy launch`/`wait-ready` helper, per-display cross-process launch
   guard, capacity/threat-model guidance and safe sequential rotation/rollback.
-  These are local deployment examples, not a production PKI or deployment
-  approval.
+  The D06-R closure uses exact Git snapshots (isolated from caller/ignored/
+  ancestor workspaces), controlled Go build environments, an allowlisted
+  container context and supported Alpine 3.24.4 immutable amd64 inputs with
+  exact package locks; it is local deployment evidence, not a production PKI
+  or deployment approval.
 
 ## Build
 

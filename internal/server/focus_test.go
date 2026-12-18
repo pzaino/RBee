@@ -452,8 +452,30 @@ func TestFocusLogsRedactTokenAndWindowID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	logWithoutTime := func() string {
+		t.Helper()
+		var normalized bytes.Buffer
+		for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+			if line == "" {
+				continue
+			}
+			var record map[string]any
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatalf("decode focus log record: %v", err)
+			}
+			// The wall-clock timestamp is not a log attribute controlled by
+			// RBee and can coincidentally contain a numeric window ID marker.
+			delete(record, "time")
+			encoded, err := json.Marshal(record)
+			if err != nil {
+				t.Fatalf("encode focus log record: %v", err)
+			}
+			normalized.Write(encoded)
+		}
+		return normalized.String()
+	}
 	token := focusToken(t, s)
-	if strings.Contains(logBuf.String(), token) || strings.Contains(logBuf.String(), "7777") {
+	if strings.Contains(logWithoutTime(), token) || strings.Contains(logWithoutTime(), "7777") {
 		t.Fatalf("logs contain token or window id: %s", logBuf.String())
 	}
 	command := api.Command{Action: api.ActionType, Value: "a"}
@@ -464,7 +486,7 @@ func TestFocusLogsRedactTokenAndWindowID(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("guarded command status = %d, body = %s", rr.Code, rr.Body.String())
 	}
-	if strings.Contains(logBuf.String(), token) || strings.Contains(logBuf.String(), "7777") {
+	if strings.Contains(logWithoutTime(), token) || strings.Contains(logWithoutTime(), "7777") {
 		t.Fatalf("logs contain token or window id: %s", logBuf.String())
 	}
 }

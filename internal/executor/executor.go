@@ -116,6 +116,9 @@ type Config struct {
 	MaxScrollMagnitude int
 	ProbeInterval      time.Duration
 	Logger             *slog.Logger
+	// Now optionally supplies the executor clock for deterministic tests.
+	// Nil preserves the production time.Now clock.
+	Now func() time.Time
 }
 
 // Snapshot is a point-in-time executor state for tests and diagnostics.
@@ -267,6 +270,10 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate focus token key: %w", err)
 	}
+	now := time.Now
+	if cfg.Now != nil {
+		now = cfg.Now
+	}
 	focusObserver, _ := backend.(desktop.FocusObserver)
 
 	e := &Executor{
@@ -286,7 +293,7 @@ func New(backend desktop.Backend, cfg Config) (*Executor, error) {
 		outcomeRetention:   cfg.OutcomeRetention,
 		outcomeCapacity:    cfg.OutcomeCapacity,
 		requests:           make(map[requestKey]*requestRecord),
-		now:                time.Now,
+		now:                now,
 		metrics:            metrics.NewCollector(),
 		logger:             cfg.Logger,
 		probeInterval:      cfg.ProbeInterval,
