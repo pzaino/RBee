@@ -17,9 +17,9 @@
 package security
 
 import (
-	"fmt"
 	"os"
-	"syscall"
+
+	"github.com/pzaino/RBee/internal/regularfile"
 )
 
 // openSecretFilePlatform opens with O_NONBLOCK so a FIFO, socket or device
@@ -27,14 +27,5 @@ import (
 // the descriptor contained. The caller validates the same opened descriptor
 // with fstat before reading.
 func openSecretFilePlatform(path string) (*os.File, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	file := os.NewFile(uintptr(fd), path)
-	if file == nil {
-		_ = syscall.Close(fd)
-		return nil, fmt.Errorf("open %q: invalid file descriptor", path)
-	}
-	return file, nil
+	return regularfile.Open(path)
 }

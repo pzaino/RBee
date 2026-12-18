@@ -24,6 +24,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/pzaino/RBee/internal/regularfile"
 	"github.com/pzaino/RBee/internal/strictjson"
 )
 
@@ -272,14 +273,42 @@ func Load(opts LoadOptions) (Config, error) {
 	return cfg, nil
 }
 
+// configOpenFile and configAfterStatHook are unexported test seams. Production
+// uses the shared descriptor-safe opener; the hook is nil by default and lets
+// tests exercise a file that grows after fstat.
+var (
+	configOpenFile      = regularfile.Open
+	configAfterStatHook func()
+)
+
 func decodeFile(path string, cfg *Config) error {
-	f, err := os.Open(path)
+	file, err := configOpenFile(path)
 	if err != nil {
 		return fmt.Errorf("open config %q: %w", path, err)
 	}
-	defer f.Close()
+	defer file.Close()
 
-	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat config %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("config %q is not a regular file", path)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("config %q is empty", path)
+	}
+	if info.Size() > maxConfigFileBytes {
+		return fmt.Errorf("config %q exceeds %d bytes", path, maxConfigFileBytes)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("config %q must not be group/other writable", path)
+	}
+	if configAfterStatHook != nil {
+		configAfterStatHook()
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigFileBytes+1))
 	if err != nil {
 		return fmt.Errorf("read config %q: %w", path, err)
 	}

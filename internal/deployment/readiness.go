@@ -390,6 +390,11 @@ type readinessObservation struct {
 	metrics string
 }
 
+// readinessMetricsParseHook is nil in production. Tests may inject a delay
+// between the pre-parse deadline check and metrics parsing to verify that a
+// deadline crossing during parsing cannot classify fault/drain.
+var readinessMetricsParseHook func()
+
 func waitInterval(ctx context.Context, duration time.Duration) bool {
 	timer := time.NewTimer(duration)
 	defer timer.Stop()
@@ -590,7 +595,14 @@ func WaitReady(options ReadinessOptions) ReadinessResult {
 					metricsCode, metricsBody, metricsErr := doProbeRequest(metricsCtx, plan, http.MethodGet, plan.metricsURL.String(), plan.metricsToken, maxMetricsBody)
 					metricsCancel()
 					if metricsErr == nil && metricsCode == http.StatusOK && !deadlinePassed() {
+						if readinessMetricsParseHook != nil {
+							readinessMetricsParseHook()
+						}
 						if state := parseMetricsState(metricsBody); state != "" {
+							if deadlinePassed() {
+								lastObs.metrics = ""
+								break
+							}
 							lastObs.metrics = state
 							if state == "faulted" || state == "draining" {
 								if state == "faulted" {

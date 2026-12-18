@@ -3,11 +3,14 @@
 RBee selects one explicit security profile from `security.mode`. The service
 fails startup if the selected profile's required files are missing, empty, not
 regular files, or, for credential files, accessible by group or other users.
-Secret and key material is opened through a non-blocking Linux descriptor
-(`O_NONBLOCK|O_CLOEXEC|O_NOCTTY`) and the same opened descriptor is validated
-with `fstat` before reading, preventing a regular-file path swap to a FIFO from
-blocking startup. Other platforms fail closed for security-sensitive secret
-reads rather than claiming equivalent guarantees.
+Secret, key and configuration material is opened through the shared
+non-blocking Linux descriptor (`O_NONBLOCK|O_CLOEXEC|O_NOCTTY`) and the same
+opened descriptor is validated with `fstat` before bounded reading, preventing
+a regular-file path swap to a FIFO from blocking startup. Configuration files
+must also be non-empty regular files of at most 1 MiB and not group/other
+writable on Linux. Other platforms retain a fail-closed fallback for
+security-sensitive secret reads and do not claim equivalent FIFO
+non-blocking guarantees.
 
 ## Profiles
 
@@ -441,14 +444,19 @@ enforced by VDI/network policy or namespace separation covering all loopback
 aliases (including IPv6), not by CORS/CSP or browser sandboxing. No proxy/tunnel
 or published port may bridge the browser plane to management. If the platform
 cannot enforce route/namespace separation, treat the example as lab-only and
-not production eligible. Host/container recipes consume exact verified source
-snapshots and allowlisted contexts with controlled Go environments; the
-container uses the pinned supported Alpine 3.24.4 amd64 digest and exact package
-lock. Build manifests are provenance records, not commit signatures or
-byte-identical-reproducibility proof; approved OS/image-secret scanners were
-unavailable in the authoring environment and are not replaced by grep/path
-checks. See [../deploy/README.md](../deploy/README.md) for the complete trust
-model, build provenance/scan status and topology checklist.
+not production eligible. Host/container recipes consume exact verified Git
+snapshots materialised from canonical Git objects with controlled build
+environments and allowlisted contexts; the container uses the pinned supported
+Alpine 3.24.4 amd64 digest and exact package lock, serialises build/tag
+ownership with `flock`, classifies negative smokes strictly and verifies the
+image ID after smoke. Build manifests (schema 3 host, schema 4 container) are
+provenance records, not commit signatures or byte-identical-reproducibility
+proof; approved OS/image-secret scanners were unavailable in the authoring
+environment and are not replaced by grep/path checks. Local D07 opt-in
+container-native and browser fixtures run on owned displays/namespaces without
+weakening network or host-mount policy, but are lab evidence rather than target
+VDI qualification. See [../deploy/README.md](../deploy/README.md) for the
+complete trust model, build provenance/scan status and topology checklist.
 
 Because RBee's in-process lease is not a cross-process display mutex, the
 standalone launcher `rbee-deploy launch` enforces one canonical display owner
@@ -670,16 +678,22 @@ cancellation retains its typed outcome.
   `409 lease_expired`.
 - The service remains loopback-only and is not a production security boundary
   or network-accessible desktop controller until a separately reviewed remote
-  activation and later deployment gates (including D07 qualification) are
-  complete. The D06/D06-R deployment examples/launch guard/supervisor recipe
-  are local evidence, not deployment approval; real arm64 CGO execution, real
-  browser/VDI qualification, external CodeQL, container-native Xvfb event
-  qualification and approved OS/image-secret scanner databases were not
-  completed in this environment and must be recorded as BLOCKED/external rather
-  than inferred. Real isolated Supervisor 4.2.5 parse/start/stop/no-auto-restart
-  flow was executed locally via the opt-in test; target VDI Supervisor/user
-  policy remains external. Known Go 1.26.11 standard-library advisories
-  `GO-2026-7052`, `GO-2026-7051` and `GO-2026-7049` remain deferred until
-  coordinated Go 1.26.12/CROWler migration; the scanner is not a clean-scan
-  claim. RobotGo mid-CGO display loss can still terminate the process and
-  requires supervisor reset; no in-process recovery or native retry exists.
+  activation and later deployment gates are complete. The D06/D06-R
+  deployment examples/launch guard/supervisor recipe are local evidence, not
+  deployment approval; D07 added exact canonical snapshot/build provenance,
+  descriptor-safe config loading, audit/redaction tests, an opt-in
+  container-native Xvfb event smoke and controlled local Chromium/Firefox
+  fixtures, all run locally on owned displays/namespaces. Real native arm64
+  CGO execution, target VDI/browser qualification (including production page
+  zoom semantics), external CodeQL and approved OS/image-secret scanner
+  databases remain BLOCKED/external and are not inferred. Real isolated
+  Supervisor 4.2.5 parse/start/stop/no-auto-restart flow was executed locally
+  via the opt-in test; target VDI Supervisor/user policy remains external.
+  Validated opaque request IDs are intentionally retained in command audit log
+  records as an explicit open policy decision relative to D05 T27 wording; no
+  credential, payload, lease ID, focus token or raw backend error is logged.
+  Known Go 1.26.11 standard-library advisories `GO-2026-7052`, `GO-2026-7051`
+  and `GO-2026-7049` remain deferred until coordinated Go 1.26.12/CROWler
+  migration; the scanner is not a clean-scan claim. RobotGo mid-CGO display
+  loss can still terminate the process and requires supervisor reset; no
+  in-process recovery or native retry exists.

@@ -16,8 +16,8 @@ metrics contracts are in [../docs/api.md](../docs/api.md) and
 | File | Purpose |
 |---|---|
 | `build.sh` | Release/candidate native build of the complete source tree from an exact verified Git snapshot, with pinned Go/module verification and build manifest/checksum output. |
-| `build-container.sh` | Builds and smokes the linux/amd64 container recipe from that exact verified snapshot, with an allowlisted context, immutable base digests and a checked package lock. |
-| `snapshot.sh` | Shared snapshot helper: archives the exact expected commit into a private directory, verifies tree entries/paths, applies an optional candidate patch once and records file modes/hashes. |
+| `build-container.sh` | Builds and smokes the linux/amd64 container recipe from that exact verified snapshot, with an allowlisted context, immutable base digests, exclusive per-tag locking, classified negative smokes, image-ID verification and a checked package lock. |
+| `snapshot.sh` | Shared snapshot helper: materialises the exact expected commit directly from canonical Git objects into a private directory with an isolated Git environment (replace refs, attributes and filters disabled), validates tree entries/paths/modes, validates and applies an optional candidate patch once against an exact temporary tree, and records file modes/hashes. |
 | `Dockerfile`, `Dockerfile.dockerignore` | Multi-stage linux/amd64 build and minimal unprivileged runtime stage. |
 | `container-package-lock.txt` | Exact APK package versions for the build and runtime stages. |
 | `provision-lab.sh` | Lab-only ephemeral generator for protected tokens or short-lived TLS/mTLS material and runnable loopback configuration. |
@@ -50,8 +50,9 @@ a new management service or API.
 - `CGO_ENABLED=0` cross-builds are portability checks only. They are not native
   arm64 qualification and cannot exercise the X11 backend. A native arm64 build
   recipe must use an arm64 CGO toolchain and matching X11/XTest libraries and
-  must be executed on arm64 before any arm64 claim; that execution was not part
-  of D06.
+  must be executed on arm64 before any arm64 claim; real native arm64
+  execution remains BLOCKED/unqualified in D07 (only a separate CGO-free
+  cross-build may be recorded).
 - Toolchain pin: Go 1.26.11 with `GOTOOLCHAIN=local`, `CGO_ENABLED=1`,
   `-mod=readonly` and `-trimpath`. Keep the existing RobotGo v0.110.8, XGB
   v0.10.0 and x/image v0.38.0 pins unchanged.
@@ -90,36 +91,50 @@ deploy/build.sh \
   --output /path/outside/repo/rbee-candidate-build
 ```
 
-Both modes materialise the exact expected commit with
-`deploy/snapshot.sh` (`git archive` into a private temporary directory), verify
-tracked tree entry modes and sensitive/unsafe paths, and build only that
-snapshot rather than the mutable caller checkout. Release mode requires `HEAD`
-to equal the full `--expected-rev`, and a clean tracked/untracked/staged
-worktree. Candidate mode requires a regular readable non-binary patch, applies
-it exactly once to the clean expected-revision snapshot (never to the caller
-worktree), and records the patch SHA-256 and resulting source manifest. Caller
-worktree edits, untracked files, ignored files such as `go.work`, symlinks,
-special files, missing required paths, or ancestor workspaces are not build
-inputs. Unsupported or sensitive-looking paths in the tracked tree or patch
-are refused before output is produced.
+Both modes materialise the exact expected commit with `deploy/snapshot.sh`
+directly from the canonical Git object database (`ls-tree -z` and
+`cat-file blob` under a scrubbed Git environment with replacement refs,
+attributes, filters and hooks disabled), into a private temporary directory.
+The helper verifies every tracked tree entry mode/path and sensitive-looking
+name, compares the materialised files against the canonical tree modes and
+SHA-256 hashes, and builds only that snapshot rather than the mutable caller
+checkout. `git archive`, export-ignore attributes and caller Git configuration
+are not used for materialisation. Release mode requires `HEAD` to equal the
+full `--expected-rev` and a clean tracked/untracked/staged worktree. Candidate
+mode requires a regular readable non-binary patch, validates its full-index
+pre/post object IDs, paths, renames/copies and modes, applies it exactly once
+against an exact temporary tree to check the resulting changed paths (never to
+the caller worktree), and records the patch SHA-256 and resulting source
+manifest. Caller worktree edits, untracked files, ignored files such as
+`go.work`, Git environment/index overrides, symlinks, special files, missing
+required paths, or ancestor workspaces are not build inputs. Unsupported or
+sensitive-looking paths in the tracked tree or patch are refused before output
+is produced.
 
-Both modes run with a controlled Go environment: `GOTOOLCHAIN=local`,
-`GOWORK=off`, `GOENV=off` (environment file disabled), empty `GOFLAGS`,
-`GO111MODULE=on`, `GOPROXY=off`, `GOSUMDB=sum.golang.org`, empty private proxy
-overrides, `CGO_ENABLED=1`, `GOOS=linux`, `GOARCH=amd64`, `CC=gcc`, and the
-verified Go 1.26.11 toolchain. They verify `go.mod`/`go.sum` and the RobotGo/
-XGB/x/image pins, run `go mod verify`, build the whole tree with
+Both modes run with a controlled Go environment that explicitly clears
+inherited CGO/compiler, pkg-config, `CXX`, `GOEXPERIMENT`, `GOROOT`/tool-dir
+and cache-program overrides, then sets `GOTOOLCHAIN=local`, `GOWORK=off`,
+`GOENV=off` (environment file disabled), empty `GOFLAGS`, `GO111MODULE=on`,
+`GOPROXY=off`, `GOSUMDB=sum.golang.org`, empty private proxy overrides,
+`CGO_ENABLED=1`, `GOOS=linux`, `GOARCH=amd64`, `GOAMD64=v1`, `CC=gcc`, a
+private `GOTMPDIR` inside the build work directory and the verified Go 1.26.11
+toolchain. They verify effective `go env` values, tool identity/hashes and
+module pins, run `go mod verify`, build the whole tree with
 `-mod=readonly -buildvcs=false`, optionally `-trimpath`, and refuse an output
 directory inside the source tree, a symlink output path or a non-empty output
-directory. They write:
+directory. They verify each ELF artifact with `file`, `readelf` and `ldd`
+(rejecting unresolved dynamic libraries while distinguishing static or dynamic
+closure), and check `go version -m` build info for the expected module/tool and
+`GOAMD64=v1` flags. They write:
 
 - `rbee` and `rbee-deploy` native executables;
 - `source-manifest.txt` (`rbee-tree-manifest-v1`: mode, SHA-256 and path for
   every file in the exact snapshot);
-- `build-manifest.txt` (`schema_version=2`: base revision, release/candidate
+- `build-manifest.txt` (`schema_version=3`: base revision, release/candidate
   snapshot mode, patch SHA-256 or `none`, tree manifest SHA-256, Go/toolchain/
-  OS/arch/CGO/compiler/environment policy, module file hashes, pinned module
-  versions, artifact SHA-256/bytes, `file` output and `ldd` closure);
+  OS/arch/GOAMD64/CGO/compiler/environment policy, cleared inherited compiler
+  variables, module file hashes, pinned module versions, ELF/ldd/build-info
+  verification and artifact SHA-256/bytes);
 - `build-info.txt` (`go version -m` for both executables);
 - `SHA256SUMS`.
 
@@ -150,6 +165,10 @@ Requirements:
   already present locally (the script runs with `--pull=false`, verifies the
   exact amd64 platform and local `RepoDigests`, and refuses a missing digest,
   floating tag or `--pull` fallback). The same digest is used for both stages.
+- Host `flock`, `readelf`, `ldd`, `file` and `tar` utilities. Each invocation
+  holds an exclusive non-blocking `flock` for its chosen image tag under an
+  owner-only lock directory (`${TMPDIR:-/tmp}/rbee-container-tag-locks`), and
+  refuses existing owned or build-stage tags before touching Docker metadata.
 - Outbound HTTPS during the build stage to the official Go 1.26.11 archive URL
   `https://go.dev/dl/go1.26.11.linux-amd64.tar.gz` (SHA-256 verified before
   extraction) and to the explicit Go module proxy
@@ -174,13 +193,22 @@ The script builds `build` and `runtime` targets, verifies the exact APK package
 lists and v3.24 main/community repositories against
 `container-package-lock.txt`, checks no image port is exposed, runs an
 unprivileged runtime smoke (`id -u == 10001`, `ldd` no `not found`,
-`rbee-deploy --help`), and verifies that starting without mounted
-config/display fails closed. It records package inventories, repository
-contents, full image inspect/config/history, rootfs file inventory, logs and a
-`container-manifest.txt` (schema 3) in the output directory. On package-lock or
+`rbee-deploy --help`), and verifies fail-closed startup through three separately
+classified negative checks: helper launch without `DISPLAY` must exit 1 with the
+exact bounded `launch failed: DISPLAY environment variable is required`
+diagnostic, shipped RBee with a missing config must exit 1 with the bounded
+config-open diagnostic, and an invalid mTLS profile must exit 1 with the
+bounded missing-material diagnostic. Docker engine statuses such as 125/126/127,
+signals, exit 0 or unrelated diagnostics are never accepted as expected refusal.
+The script re-inspects the image ID after the smokes and requires it unchanged.
+It records package inventories, repository contents, full image
+inspect/config/history, a disposable-container `docker export` rootfs tar
+inventory (including `/root`, explicitly labelled
+`merged_image_filesystem_tar_inventory_not_security_scan`), logs and a
+`container-manifest.txt` (schema 4) in the output directory. On package-lock or
 smoke failure it writes a `FAILED` marker without a validated
-`container-manifest.txt`, removes only uniquely owned tags it created, and
-does not delete unrelated images. Runtime contract:
+`container-manifest.txt`, removes only uniquely owned tags it created, and does
+not delete unrelated images. Runtime contract:
 
 - runs as UID/GID `10001:10001`, with no build toolchain, source tree or Go
   compiler in the runtime stage;
@@ -203,10 +231,24 @@ does not delete unrelated images. Runtime contract:
   OS/package vulnerability and image-secret scanner binaries/databases are not
   installed in the authoring environment, so those scans are explicitly
   BLOCKED rather than reported clean; built-in allowlist/path checks are not a
-  secret scanner. A small authenticated Xvfb native event smoke inside the
-  image without host socket/mount or network-policy weakening is a separate
-  D07/container-native gate when not feasible; the runtime smoke here verifies
-  UID, ABI closure, help and fail-closed startup only.
+  secret scanner. The opt-in D07 container-native Xvfb event smoke
+  (`RBEE_CONTAINER_NATIVE_X11_TEST=1` with
+  `RBEE_D07_CONTAINER_RUNTIME_IMAGE=<owned runtime image>` and optional
+  `RBEE_CONTAINER_LAB_EVIDENCE_DIR`) derives a temporary lab image from the
+  exact runtime image and runs the shipped binaries with an owned Xvfb under
+  `--network none`, read-only rootfs, unprivileged user, dropped capabilities
+  and bounded tmpfs, verifying authenticated SDK input,
+  replay/refusal/outcome semantics, sandbox policy and redacted logs. It is
+  local container-lab evidence, not a production deployment or approved
+  scanner result. Opt-in Chromium and Firefox local fixture qualification
+  (`RBEE_BROWSER_LAB_TEST=1`, optional `RBEE_BROWSER_LAB_EVIDENCE_DIR`) uses
+  owned Xvfb and private bubblewrap namespaces with local fixture pages and
+  browser automation protocols to exercise click/text/key/scroll, window
+  move/resize, focus/stale guards, replay/outcomes, release denial and process
+  restart; display scaling and window geometry are measured, while browser UI
+  page-zoom shortcuts are explicitly not exercised because RBee keyTap
+  excludes modifier chords. These are controlled local fixtures, not
+  qualification of a production VDI or target browser profile.
 
 ## Configuration examples
 
@@ -235,7 +277,8 @@ The shared bind policy contains future private-address validation used only by
 isolated internal D04 tests; it is not an activation switch. Future remote
 activation requires explicit maintainer approval, a separately reviewed exact
 bind/route policy and deployment isolation, security-patch risk review and
-D07 qualification. The D04 private-network test harness uses a fake backend and
+qualification beyond the local D07 lab evidence. The D04 private-network test
+harness uses a fake backend and
 ephemeral credentials in owned namespaces; loopback inside a namespace is not
 the Engine host's loopback and is never a standalone remote binary example.
 
@@ -715,12 +758,15 @@ deployment capacity from the actual configured values, not only rate limits.
 Before any VDI deployment is approved:
 
 - [ ] verified source revision/patch SHA-256 and snapshot source/context
-      manifests; Go 1.26.11, `GOTOOLCHAIN=local`, controlled `GOWORK=off`/
-      `GOENV=off`/empty `GOFLAGS` and unchanged module/tool pins; native build
-      and `ldd` closure verified on matching runtime (or Alpine 3.24.4
-      container recipe built and smoked with immutable inputs and recorded
-      image manifest/history/rootfs; container-native Xvfb event smoke is
-      separately qualified in D07 when not feasible);
+      manifests; Go 1.26.11, `GOTOOLCHAIN=local`, `GOAMD64=v1`, controlled
+      cleared inherited compiler/CGO environment, `GOWORK=off`/`GOENV=off`/
+      empty `GOFLAGS` and unchanged module/tool pins; native build ELF/ldd/
+      build-info closure verified on matching runtime (or Alpine 3.24.4
+      container recipe built and smoked with immutable inputs, exclusive tag
+      ownership, classified negative smokes, unchanged image ID and recorded
+      image manifest/history/rootfs inventory); container-native Xvfb event
+      smoke is available as opt-in local container-lab evidence and is not a
+      production VDI qualification;
 - [ ] isolated per-VDI generation/config/secrets with owner-only modes and
       ownership, no raw secrets in repo/artifacts/argv/env/logs/image layers;
       CA signing key/client material excluded from runtime mount;
@@ -746,22 +792,24 @@ Before any VDI deployment is approved:
 - [ ] known risk review: Go 1.26.11 deferred advisories GO-2026-7052/7051/7049
       (fixed in Go 1.26.12; report govulncheck exit 3, not a clean scan),
       RobotGo mid-CGO display loss can terminate the process and requires
-      supervisor reset, X11 shared-display trust limitation, no arm64 native
-      qualification, no real browser/VDI qualification. Real isolated
-      Supervisor 4.2.5 parse/start/stop policy tests are available opt-in and
-      recorded in release-validation; target VDI Supervisor/account policy
-      remains an operator/external gate. Approved vulnerability/image-secret
-      scanners and container-native Xvfb event smoke remain explicitly BLOCKED
-      or D07 gates where tooling/architecture is unavailable; built-in path/
-      allowlist checks are not a scanner guarantee;
+      supervisor reset, X11 shared-display trust limitation, no native arm64
+      qualification, and controlled local browser fixtures are not a production
+      target VDI/browser qualification. Real isolated Supervisor 4.2.5
+      parse/start/stop policy tests and container-native/browser fixtures are
+      available opt-in and recorded in release-validation; target VDI
+      Supervisor/account/browser policy remains an operator/external gate.
+      Approved vulnerability/image-secret scanners and external CodeQL remain
+      explicitly BLOCKED where tooling/databases are unavailable; built-in
+      path/allowlist checks are not a scanner guarantee;
 - [ ] maintainer review of the published increment and successor CI on the
-      published SHA before D07; baseline CI is not candidate CI; no commit/
+      published SHA before D08; baseline CI is not candidate CI; no commit/
       push/merge/tag or production deployment is performed by this repository
       task.
 
-Current D06-R delivery status is **local evidence only; publication pending
-and external gates open**. Real arm64 CGO execution, real browser/VDI
-qualification, container-native Xvfb event smoke and external CodeQL are
-D07/external gates (not executed here), downstream CROWler changes are D08
-(not made here), and production remote activation remains disabled and
-requires explicit future approval.
+Current D07 delivery status is **local qualification evidence only; publication
+and target/security gates pending**. Controlled local Chromium/Firefox fixtures
+and the container-native Xvfb smoke passed on local owned displays/namespaces;
+real target VDI/browser qualification, real native arm64 CGO execution, approved
+OS/image-secret scanners and external CodeQL remain BLOCKED/external;
+downstream CROWler changes are D08 (not made here), and production remote
+activation remains disabled and requires explicit future approval.

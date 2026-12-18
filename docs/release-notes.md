@@ -236,6 +236,55 @@ published artifact associated with this workspace.
   exactly once without native input while preserving request replay/outcome
   semantics and documented validated request-ID audit behavior.
 
+### D07 deployment, provenance and qualification closure
+
+- `deploy/snapshot.sh` now materialises the exact expected commit directly
+  from canonical Git objects under a scrubbed Git environment with replacement
+  refs, attributes, filters and hooks disabled; no `git archive`/export-ignore
+  path is used. It compares materialised files against canonical tree modes
+  and SHA-256 hashes, validates candidate patch full-index/tree metadata and
+  applies patches only to an exact temporary candidate tree, never the caller
+  worktree.
+- `deploy/build.sh` clears inherited compiler/CGO/pkg-config/tool/cache
+  overrides, pins `GOAMD64=v1`, verifies effective `go env` and tool identity,
+  checks ELF type/ABI/build-info with `readelf`, `ldd` and `go version -m`, and
+  records `build-manifest.txt` schema 3.
+- `deploy/build-container.sh` serialises per-tag ownership with an owner-only
+  `flock`, classifies negative startup/config/profile smokes by exact exit 1
+  and bounded expected diagnostics (rejecting Docker engine statuses and
+  signals as false positives), verifies the image ID is unchanged after smoke,
+  records a disposable `docker export` rootfs tar inventory labelled as
+  metadata rather than a security scan, and writes `container-manifest.txt`
+  schema 4.
+- Configuration loading shares the non-blocking Linux descriptor opener with
+  protected secret readers (`internal/regularfile`), validates the opened
+  descriptor via `fstat` for regularity/non-empty/bounded size/private write
+  mode before bounded reading, and fails closed on FIFO/device/path replacement
+  without blocking.
+- Readiness checks an absolute shared deadline again after metrics parsing so
+  a deadline crossing during parsing cannot publish a fault/drain
+  classification; observability tests cover concurrent metrics traffic,
+  render/snapshot allocation and retained-heap stability, and JSON/text
+  redaction. Validated opaque request IDs remain intentionally present in
+  command audit logs as an explicit open policy decision relative to the
+  original D05 T27 wording; no credential, payload, lease ID, focus token or raw
+  backend error is included.
+- Local D07 qualification executed on owned native/lab resources: restored
+  baseline readiness tests and full ordinary/race/CGO-free/vet/staticcheck
+  gates; exact native Xvfb fixtures and 20/20 fresh + 20/20 same-server
+  repetitions; D06 lab and real isolated Supervisor 4.2.5 lifecycle; private
+  network-namespace IPv4/IPv6 token/mTLS transport; 18/18 shipped CLI remote
+  refusal cases; final host/container builds; opt-in container-native Xvfb
+  event smoke (23 checks); and opt-in Chromium/Firefox local fixtures covering
+  click/text/key/scroll, window move/resize, DPR scaling, focus/stale guards,
+  replay/outcomes, release denial and restart. Browser UI page-zoom shortcuts
+  are explicitly not exercised because keyTap excludes modifier chords.
+  `govulncheck` retains exit 3 with only the deferred Go 1.26.11 advisories
+  `GO-2026-7052`/`7051`/`7049` fixed in Go 1.26.12. Approved
+  scanner/database tooling, external CodeQL, target VDI qualification and real
+  native arm64 CGO execution remain BLOCKED/external; local fixtures and
+  container smoke are not production deployment approval.
+
 ## Breaking changes
 
 - API v1 is disabled by default. Set `api.enable_v1=true` to register
@@ -452,19 +501,20 @@ capacity is backpressure, not permission to disable deduplication.
   standard-library findings fixed only in Go 1.26.12, deferred until
   coordinated CROWler migration. The scanner result is exit 3 with only
   `GO-2026-7052`/`GO-2026-7051`/`GO-2026-7049`, not a clean-scan claim.
-- GitHub CI, arm64 CGO-native input, a real VDI/browser native fixture,
-  external CodeQL, approved OS/image-secret scanners and container-native Xvfb
-  event qualification were not executed or were environment-dependent in the
-  final validation environment and are recorded as blocked/external gates, not
-  inferred passes. The D06-R opt-in Supervisor 4.2.5 test was executed locally
-  in a disposable environment; target VDI Supervisor/user policy remains
-  external.
-- The D06 deployment/credential-isolation increment are local examples/tests
-  and evidence, not deployment approval. The per-display lock launcher does not
-  prevent direct invocation of `rbee` outside trusted orchestration; display
-  reset after fault/SIGKILL remains a trusted supervisor/operator gate. Real
-  remote activation stays disabled and requires explicit future approval and
-  D07 qualification.
+- GitHub CI as a published-tree check, real native arm64 CGO input, target
+  VDI/browser qualification, external CodeQL and approved OS/image-secret
+  scanner databases remain BLOCKED/external and are not inferred from local
+  checks. Local D07 opt-in fixtures were executed for container-native Xvfb
+  events and Chromium/Firefox under controlled namespaces; they are lab
+  evidence only. The D06-R opt-in Supervisor 4.2.5 test was executed locally in
+  a disposable environment; target VDI Supervisor/user policy remains external.
+- The D06/D06-R/D07 deployment, credential-isolation and qualification
+  increments are local examples/tests and evidence, not deployment approval.
+  The per-display lock launcher does not prevent direct invocation of `rbee`
+  outside trusted orchestration; display reset after fault/SIGKILL remains a
+  trusted supervisor/operator gate. Real remote activation stays disabled and
+  requires explicit future approval and qualification beyond the local D07
+  evidence.
 
 ## Upgrade checklist
 

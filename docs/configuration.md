@@ -59,6 +59,13 @@ The configuration file is a single JSON object.
 - A second JSON document or trailing data is rejected.
 - Empty files are rejected.
 - Files larger than 1 MiB are rejected.
+- The file is opened through the shared non-blocking Linux descriptor
+  (`O_NONBLOCK|O_CLOEXEC|O_NOCTTY`), validated on that same descriptor with
+  `fstat` as a regular non-empty file within the size bound, and read
+  boundedly; a FIFO, directory, device, symlink to a non-regular file, path
+  replacement before open, or group/other-writable mode is rejected. Trusted
+  secret-manager symlinks to restricted regular files remain supported under
+  the documented provisioning-path assumption.
 - Durations are strings understood by Go's `time.ParseDuration`, for example
   `"5s"`, `"30s"`, `"5m"` or `"1h30m"`. Numeric or `null` durations are
   rejected, as are malformed or overflowed duration values.

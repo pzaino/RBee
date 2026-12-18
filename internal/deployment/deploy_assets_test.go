@@ -247,9 +247,9 @@ func TestDeployDockerfileAndScriptSecurityPolicy(t *testing.T) {
 	}
 
 	for script, required := range map[string][]string{
-		"build.sh":           {"source \"${script_dir}/snapshot.sh\"", "snapshot_prepare", "GOWORK=off", "GOENV=off", "GOPROXY=off", "GOTOOLCHAIN=local", "CGO_ENABLED=1"},
+		"build.sh":           {"source \"${script_dir}/snapshot.sh\"", "snapshot_prepare", "GOWORK=off", "GOENV=off", "GOPROXY=off", "GOTOOLCHAIN=local", "CGO_ENABLED=1", "GOAMD64=v1", "unset CGO_CFLAGS CGO_CPPFLAGS", "GOTMPDIR", "verify_native_artifact", "readelf", "cc_sha256"},
 		"build-container.sh": {"source \"${script_dir}/snapshot.sh\"", "snapshot_prepare", "snapshot_copy_context", "0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b", "--pull=false", "linux/amd64"},
-		"snapshot.sh":        {"git -C \"$repo_root\" ls-tree -r -z", "git -C \"$repo_root\" archive --format=tar", "git -C \"$repo_root\" apply --numstat -z", "snapshot_validate_tree", "snapshot_write_manifest"},
+		"snapshot.sh":        {"snapshot_git_object", "ls-tree -r -z", "cat-file blob", "apply --cached --whitespace=nowarn", "--no-replace-objects", "core.attributesFile=/dev/null", "snapshot_materialize_tree", "snapshot_validate_tree", "snapshot_write_manifest"},
 	} {
 		data, err := os.ReadFile(filepath.Join(root, "deploy", script))
 		if err != nil {
@@ -259,6 +259,9 @@ func TestDeployDockerfileAndScriptSecurityPolicy(t *testing.T) {
 			if !strings.Contains(string(data), needle) {
 				t.Fatalf("%s missing required provenance guard %q", script, needle)
 			}
+		}
+		if script == "snapshot.sh" && strings.Contains(string(data), "archive --format=tar") {
+			t.Fatal("snapshot.sh must not materialise sources through export-attribute-sensitive git archive")
 		}
 	}
 

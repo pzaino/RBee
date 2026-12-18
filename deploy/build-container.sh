@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build and smoke the standalone linux/amd64 RBee runtime image from an exact
-# verified source snapshot. Uses the pinned supported Alpine 3.24 amd64 base
-# digest and a bounded source context assembled only from that snapshot.
+# D06-R/D07 build and smoke the standalone linux/amd64 RBee runtime image from
+# an exact verified source snapshot. Uses the pinned supported Alpine 3.24
+# amd64 base digest and a bounded source context assembled only from that
+# snapshot.
 set -euo pipefail
 
 BASE_IMAGE="alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"
@@ -15,8 +16,8 @@ usage() {
 usage: deploy/build-container.sh --expected-rev SHA --image-tag NAME --output-dir DIR [--candidate-patch FILE]
 
 Builds and smokes the linux/amd64 RBee container image from an exact verified
-source snapshot. Requires Docker, the immutable Alpine 3.24.4 amd64 base image
-digest present locally, and outbound HTTPS to fetch the checksum-verified
+source snapshot. Requires Docker, flock, the immutable Alpine 3.24.4 amd64 base
+image digest present locally, and outbound HTTPS to fetch the checksum-verified
 official Go 1.26.11 archive during the build stage. --candidate-patch is applied
 once to the clean expected revision snapshot; caller worktree changes are never
 used.
@@ -53,7 +54,7 @@ done
 [[ "$image_tag" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "invalid image tag"
 command -v docker >/dev/null 2>&1 || die "docker is required"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
-
+command -v flock >/dev/null 2>&1 || die "flock is required for exclusive image-tag ownership"
 raw_output_dir="$output_dir"
 [ ! -L "$raw_output_dir" ] || die "output directory must not be a symlink"
 output_dir="$(realpath -m -- "$raw_output_dir")"
@@ -71,16 +72,21 @@ chmod 700 -- "$work_dir"
 output_created=0
 build_attempted=0
 success=0
+inspect_container=""
 cleanup() {
   local rc=$?
+  if [ -n "${inspect_container:-}" ]; then
+    docker rm -f "$inspect_container" >/dev/null 2>&1 || true
+  fi
   if [ "$success" -ne 1 ]; then
     if [ "$output_created" -eq 1 ] && [ -d "$output_dir" ]; then
       rm -f -- "$output_dir/container-manifest.txt"
       echo "failed" > "$output_dir/FAILED" 2>/dev/null || true
     fi
     if [ "$build_attempted" -eq 1 ]; then
-      # Remove only the two uniquely owned tags this invocation checked were
-      # absent and could have made; unrelated images are never touched.
+      # Remove only the two uniquely owned tags checked absent while this
+      # invocation held the exclusive per-tag lock. Unrelated images are never
+      # touched.
       docker rmi -f "$image_tag" "${image_tag}-build" >/dev/null 2>&1 || true
     fi
   fi
@@ -115,6 +121,30 @@ expected_build="$(awk '/^# build-packages$/{flag=1;next}/^# runtime-packages$/{f
 expected_runtime="$(awk '/^# runtime-packages$/{flag=1;next}flag' "$lock_file")"
 if [ -z "$expected_build" ] || [ -z "$expected_runtime" ]; then
   die "package lock file is missing sections"
+fi
+
+# Acquire exclusive ownership of this caller-chosen image tag before touching
+# Docker metadata. The lock releases automatically when this process exits, so
+# another invocation cannot race tag inspection, build or failure cleanup.
+lock_root="${TMPDIR:-/tmp}/rbee-container-tag-locks"
+if [ -L "$lock_root" ]; then
+  die "image tag lock directory must not be a symlink"
+fi
+case "${lock_root}/" in
+  "${repo_root}/"*) die "image tag lock directory must be outside the source tree" ;;
+esac
+if [ ! -e "$lock_root" ]; then
+  mkdir -m 700 -- "$lock_root" || die "failed to create image tag lock directory"
+fi
+[ -d "$lock_root" ] || die "image tag lock path is not a directory"
+[ "$(stat -c '%u' "$lock_root")" = "$(id -u)" ] || die "image tag lock directory must be owned by the invoking user"
+if [ $((8#$(stat -c '%a' "$lock_root") & 8#077)) -ne 0 ]; then
+  die "image tag lock directory must be owner-only"
+fi
+lock_path="$lock_root/${image_tag}.lock"
+exec 9>"$lock_path" || die "failed to open image tag lock"
+if ! flock -n 9; then
+  die "image tag is already locked by another build invocation: $image_tag"
 fi
 
 if docker image inspect "$image_tag" >/dev/null 2>&1; then
@@ -175,37 +205,94 @@ if [ "$(cat "$output_dir/runtime-packages.txt")" != "$expected_runtime" ]; then
   exit 1
 fi
 
+image_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to inspect built image ID"
+image_arch="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_tag")" || die "failed to inspect built image architecture"
+user_value="$(docker image inspect --format '{{.Config.User}}' "$image_tag")" || die "failed to inspect built image user"
+entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image_tag")" || die "failed to inspect built image entrypoint"
+docker image inspect --format '{{json .Config}}' "$image_tag" > "$output_dir/image-config.json" || die "failed to capture built image config"
+docker image inspect "$image_tag" > "$output_dir/image-inspect.json" || die "failed to capture built image metadata"
+docker history --no-trunc --format '{{json .}}' "$image_tag" > "$output_dir/image-history.json" || die "failed to capture built image history"
+if grep -q '"ExposedPorts"' "$output_dir/image-config.json"; then
+  die "container image unexpectedly exposes ports"
+fi
+[ "$image_arch" = "linux/amd64" ] || die "built image is not linux/amd64: $image_arch"
+[ "$user_value" = "10001:10001" ] || die "built image user is not 10001:10001: $user_value"
+case "$entrypoint" in
+  *"/opt/rbee/bin/rbee-deploy"*) ;;
+  *) die "built image entrypoint does not select rbee-deploy: $entrypoint" ;;
+esac
+
 docker run --rm --network none --entrypoint /bin/sh "$image_tag" -c '
   set -eu
   test "$(id -u)" = 10001
+  test "$(id -g)" = 10001
   ! test -e /root/.ssh
   ldd /opt/rbee/bin/rbee > /tmp/ldd.txt
   ! grep -q "not found" /tmp/ldd.txt
   cat /tmp/ldd.txt
   /opt/rbee/bin/rbee-deploy --help >/dev/null
 ' > "$output_dir/smoke.log" 2>&1 || { cat "$output_dir/smoke.log" >&2; exit 1; }
+
+# Negative helper smoke must fail with the expected RBee helper exit status and
+# redacted diagnostic. Docker engine errors (125/126/127), signals, exit 0 and
+# unrelated failures are never classified as expected application refusal.
+expected_negative_diag="launch failed: DISPLAY environment variable is required"
+negative_rc=0
 docker run --rm --network none --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev --tmpfs /run/rbee:rw,noexec,nosuid,nodev "$image_tag" \
-  launch -binary /opt/rbee/bin/rbee -config /etc/rbee/config.json -lock-dir /run/rbee/locks > "$output_dir/smoke-failclosed.log" 2>&1 && die "container unexpectedly started without mounted config/display"
-image_id="$(docker image inspect --format '{{.Id}}' "$image_tag")"
-image_arch="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_tag")"
-user_value="$(docker image inspect --format '{{.Config.User}}' "$image_tag")"
-entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image_tag")"
-docker image inspect --format '{{json .Config}}' "$image_tag" > "$output_dir/image-config.json"
-docker image inspect "$image_tag" > "$output_dir/image-inspect.json"
-docker history --no-trunc --format '{{json .}}' "$image_tag" > "$output_dir/image-history.json"
-docker run --rm --network none --entrypoint /bin/sh "$image_tag" -c '
-  find / -xdev \( -path /proc -o -path /sys -o -path /root \) -prune -o -exec stat -c "%A %a %u:%g %n" {} +
-' | LC_ALL=C sort > "$output_dir/rootfs-inventory.txt"
-if grep -q '"ExposedPorts"' "$output_dir/image-config.json"; then
-  die "container image unexpectedly exposes ports"
+  launch -binary /opt/rbee/bin/rbee -config /etc/rbee/config.json -lock-dir /run/rbee/locks > "$output_dir/smoke-failclosed.log" 2>&1 || negative_rc=$?
+[ "$negative_rc" -eq 1 ] || die "container negative smoke expected RBee helper exit 1, got $negative_rc"
+[ "$(wc -c < "$output_dir/smoke-failclosed.log")" -le 4096 ] || die "container negative smoke diagnostic exceeds bounded size"
+negative_text="$(cat "$output_dir/smoke-failclosed.log")"
+[ "$negative_text" = "$expected_negative_diag" ] || die "container negative smoke produced an unexpected diagnostic"
+
+# Separate config-material refusal: the shipped binary loads an absent config
+# path before any listener or native work and exits through its fixed error
+# path. This remains distinct from the helper display/config preflight above.
+config_negative_rc=0
+docker run --rm --network none --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev \
+  --entrypoint /opt/rbee/bin/rbee "$image_tag" -config /etc/rbee/missing.json > "$output_dir/smoke-config-failclosed.log" 2>&1 || config_negative_rc=$?
+[ "$config_negative_rc" -eq 1 ] || die "container missing-config smoke expected RBee exit 1, got $config_negative_rc"
+[ "$(wc -c < "$output_dir/smoke-config-failclosed.log")" -le 4096 ] || die "container missing-config diagnostic exceeds bounded size"
+config_negative_text="$(cat "$output_dir/smoke-config-failclosed.log")"
+case "$config_negative_text" in
+  *$'\n'*) die "container missing-config smoke produced multiple diagnostic lines" ;;
+  *'Invalid configuration: open config "/etc/rbee/missing.json"'*) ;;
+  *) die "container missing-config smoke produced an unexpected diagnostic" ;;
+esac
+
+# Separate invalid-profile material refusal created only in disposable tmpfs.
+profile_negative_rc=0
+docker run --rm --network none --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev --entrypoint /bin/sh "$image_tag" -c '
+  set -eu
+  printf "%s\n" "{\"security\":{\"mode\":\"mtls\"},\"desktop\":{\"id\":\"isolated-vdi\"}}" > /tmp/rbee-invalid.json
+  chmod 600 /tmp/rbee-invalid.json
+  exec /opt/rbee/bin/rbee -config /tmp/rbee-invalid.json
+' > "$output_dir/smoke-profile-failclosed.log" 2>&1 || profile_negative_rc=$?
+[ "$profile_negative_rc" -eq 1 ] || die "container invalid-profile smoke expected RBee exit 1, got $profile_negative_rc"
+[ "$(wc -c < "$output_dir/smoke-profile-failclosed.log")" -le 4096 ] || die "container invalid-profile diagnostic exceeds bounded size"
+profile_negative_text="$(cat "$output_dir/smoke-profile-failclosed.log")"
+case "$profile_negative_text" in
+  *$'\n'*) die "container invalid-profile smoke produced multiple diagnostic lines" ;;
+  *'Invalid configuration: security.mode mtls requires cert_file, key_file, ca_file and credentials_file'*) ;;
+  *) die "container invalid-profile smoke produced an unexpected diagnostic" ;;
+esac
+
+after_smoke_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to re-inspect built image ID after smoke"
+[ "$after_smoke_id" = "$image_id" ] || die "built image identity changed during smoke checks"
+
+# Export the merged image filesystem of a disposable never-started container
+# owned by this invocation. This includes /root and avoids unprivileged in-image
+# traversal errors or elevated capabilities; it is a metadata inventory, not a
+# vulnerability/secret scan or host mount exposure.
+inspect_container="$(docker create --network none "$image_tag")" || die "failed to create disposable inventory container"
+if ! docker export "$inspect_container" | tar --numeric-owner -tvf - | LC_ALL=C sort > "$output_dir/rootfs-inventory.txt"; then
+  die "failed to export built image rootfs inventory"
 fi
-[ "$image_arch" = "linux/amd64" ] || die "built image is not linux/amd64: $image_arch"
-[ "$user_value" = "10001:10001" ] || die "built image user is not 10001:10001: $user_value"
 
 cp -- "$source_manifest" "$output_dir/source-manifest.txt"
 cp -- "$context_manifest" "$output_dir/context-manifest.txt"
 cat > "$output_dir/container-manifest.txt" <<EOF
-schema_version=3
+schema_version=4
 source_base_rev=$expected_rev
 build_mode=$build_mode
 candidate_patch_sha256=$patch_sha
@@ -239,9 +326,20 @@ image_platform=$image_arch
 image_user=$user_value
 image_entrypoint=$entrypoint
 image_exposed_ports=none
+smoke_negative_expected_exit=1
+smoke_negative_exit=$negative_rc
+smoke_negative_diagnostic=display_required
+smoke_config_expected_exit=1
+smoke_config_exit=$config_negative_rc
+smoke_config_diagnostic=config_open_failed
+smoke_profile_expected_exit=1
+smoke_profile_exit=$profile_negative_rc
+smoke_profile_diagnostic=invalid_security_profile_material
+smoke_image_id_after=$after_smoke_id
 image_config_sha256=$(sha256sum "$output_dir/image-config.json" | awk '{print $1}')
 image_inspect_sha256=$(sha256sum "$output_dir/image-inspect.json" | awk '{print $1}')
 image_history_sha256=$(sha256sum "$output_dir/image-history.json" | awk '{print $1}')
+rootfs_inventory_scope=merged_image_filesystem_tar_inventory_not_security_scan
 rootfs_inventory_sha256=$(sha256sum "$output_dir/rootfs-inventory.txt" | awk '{print $1}')
 rootfs_inventory_entries=$(wc -l < "$output_dir/rootfs-inventory.txt" | tr -d ' ')
 build_stage_log_sha256=$(sha256sum "$output_dir/build-stage.log" | awk '{print $1}')
@@ -252,6 +350,8 @@ build_packages_sha256=$(sha256sum "$output_dir/build-packages.txt" | awk '{print
 runtime_packages_sha256=$(sha256sum "$output_dir/runtime-packages.txt" | awk '{print $1}')
 smoke_log_sha256=$(sha256sum "$output_dir/smoke.log" | awk '{print $1}')
 smoke_failclosed_log_sha256=$(sha256sum "$output_dir/smoke-failclosed.log" | awk '{print $1}')
+smoke_config_failclosed_log_sha256=$(sha256sum "$output_dir/smoke-config-failclosed.log" | awk '{print $1}')
+smoke_profile_failclosed_log_sha256=$(sha256sum "$output_dir/smoke-profile-failclosed.log" | awk '{print $1}')
 include_package_lock_sha256=$(sha256sum "$lock_file" | awk '{print $1}')
 EOF
 success=1

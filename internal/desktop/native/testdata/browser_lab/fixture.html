@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>RBee D07 fixture</title>
+  <link rel="stylesheet" href="/fixture.css">
+  <script src="/fixture.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1 id="title">RBee D07 local browser fixture</h1>
+  </header>
+  <main>
+    <section class="controls">
+      <label for="input">Input field</label>
+      <input id="input" type="text" autocomplete="off" maxlength="64" aria-label="Input field">
+      <label for="other">Other control</label>
+      <input id="other" type="text" autocomplete="off" maxlength="64" aria-label="Other control">
+      <div class="buttons">
+        <button id="button" type="button">Click target</button>
+        <button id="other-button" type="button">Other target</button>
+      </div>
+      <div id="readback" aria-live="polite">button=0 other=0 wrong=0</div>
+      <pre id="event-log">[]</pre>
+    </section>
+    <section class="scrolls">
+      <div id="vscroll" class="scroll" tabindex="0">
+        <div class="vcontent">Vertical scroll content line 01<br>02<br>03<br>04<br>05<br>06<br>07<br>08<br>09<br>10<br>11<br>12<br>13<br>14<br>15<br>16<br>17<br>18<br>19<br>20<br>21<br>22<br>23<br>24</div>
+      </div>
+      <div id="hscroll" class="scroll" tabindex="0">
+        <div class="hcontent">Horizontal scroll content extends far to the right for native wheel observation.</div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

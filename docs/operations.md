@@ -36,21 +36,24 @@ export GOTOOLCHAIN=local
 deploy/build.sh --expected-rev <exact-base-sha> --output /path/outside/repo/rbee-build
 ```
 
-`deploy/snapshot.sh` materialises the exact expected commit into a private
-temporary snapshot instead of building the live workspace. Release mode
-requires `HEAD` to equal `--expected-rev` and a clean tracked/untracked/staged
-tree (ignored caller workspace files such as `go.work` are never read).
-Candidate builds use `--candidate-patch` applied exactly once to that clean
-snapshot and are recorded as candidate snapshots with base revision and patch
-SHA-256; caller worktree/untracked/ignored/ancestor-workspace changes and
-sensitive/symlink/special-file inputs are isolated or refused. The build
+`deploy/snapshot.sh` materialises the exact expected commit directly from the
+canonical Git object database into a private temporary snapshot instead of
+building the live workspace (`git archive`, export-ignore attributes and caller
+Git configuration are not used). Release mode requires `HEAD` to equal
+`--expected-rev` and a clean tracked/untracked/staged tree (ignored caller
+workspace files such as `go.work` are never read). Candidate builds validate
+the patch full-index/tree metadata and apply it exactly once to that clean
+snapshot against an exact temporary tree, recording candidate-snapshot base
+revision and patch SHA-256; caller worktree/untracked/ignored/ancestor-
+workspace changes and sensitive/symlink/special-file inputs are isolated or
+refused. The build clears inherited CGO/compiler/pkg-config/tool overrides and
 forces controlled Go settings (`GOTOOLCHAIN=local`, `GOWORK=off`, `GOENV=off`,
-empty `GOFLAGS`, `GOPROXY=off`, `GOSUMDB=sum.golang.org`, empty private proxy
-settings, `CGO_ENABLED=1`, `GOOS=linux`, `GOARCH=amd64`, `CC=gcc`) plus
-`go mod verify`/`-mod=readonly -buildvcs=false`, and never changes module
-files. A source manifest identifies exact snapshot files/hashes; it is not a
-commit signature and byte-identical output is not claimed without repeated
-evidence.
+empty `GOFLAGS`/private proxies, `CGO_ENABLED=1`, `GOOS=linux`,
+`GOARCH=amd64`, `GOAMD64=v1`, `CC=gcc`, private `GOTMPDIR`) plus
+`go mod verify`/`-mod=readonly -buildvcs=false`, ELF/readelf/ldd/build-info
+checks, and never changes module files. Build manifests use schema 3; a source
+manifest identifies exact snapshot files/hashes and is not a commit signature,
+and byte-identical output is not claimed without repeated evidence.
 
 The pinned linux/amd64 container recipe and package lock are in
 `deploy/Dockerfile` and `deploy/container-package-lock.txt` using normally
@@ -61,7 +64,13 @@ build it with `deploy/build-container.sh` after placing that exact digest
 locally. The script materialises the same exact snapshot and an allowlisted
 context, rejects sensitive/symlink inputs before Docker access, verifies the
 Go archive SHA-256 and explicit Go module proxy/sumdb checks in the build
-stage, and records source/context/image manifests. The container runs as
+stage, and records source/context/image manifests (container manifest schema
+4). Build invocations are serialised per image tag with an owner-only `flock`;
+negative smokes require exact RBee exit 1 and bounded expected diagnostics so
+Docker engine statuses such as 125/126/127 or signals cannot be mistaken for
+expected refusal; and the image ID is re-inspected unchanged after smoke. The
+rootfs listing is a metadata inventory of a disposable `docker export`, not a
+vulnerability or secret scan. The container runs as
 unprivileged UID 10001 with no published ports, no build toolchain in the
 runtime stage and no host X socket/display access; approved OS/package
 vulnerability and image-secret scanner databases were unavailable in the
@@ -142,7 +151,14 @@ duplicate keys, malformed/null/overflowing durations, non-boolean/null
 observability switches, inconsistent limits and non-loopback binds fail startup.
 Periodic idle probing defaults to `desktop.probe_interval: "15s"`; `0s`
 disables periodic probing only while the startup probe remains mandatory.
-Metrics are disabled unless `observability.enable_metrics=true`.
+Metrics are disabled unless `observability.enable_metrics=true`. A supplied
+configuration file is opened through the shared non-blocking descriptor
+(`O_NONBLOCK|O_CLOEXEC|O_NOCTTY`), validated on the same descriptor with
+`fstat` as a non-empty regular file of at most 1 MiB whose mode is not
+group/other writable on Linux, then read boundedly; a FIFO, device, directory
+or path replaced with one fails closed rather than blocking startup. Trusted
+secret-manager symlinks to restricted regular files remain supported under the
+documented provisioning-path assumption.
 
 Remote listeners are refused in this revision by the shipped CLI.
 `security.mode` may be `local_token`, `tls_token` or `mtls`; the latter two
@@ -341,14 +357,21 @@ replays/conflicts, geometry and focus failures, and terminal command/batch
 outcomes.
 
 Logs use fixed fields and error classifications. They never include request
-bodies, typed text, key names, credentials, tokens, focus tokens, raw X11 window
-identifiers, raw backend errors or unknown action names. Lease identifiers are
-not logged; desktop and generation are recorded instead. Focus logs may record
-the state, geometry generation and focused window dimensions, never the token or
-raw window ID. Successful high-volume events are debug-level. Executor lifecycle
-and fault transitions use bounded fixed fields (`from`, `to`, `reason`), log
-only on actual transitions, and never emit per-tick logs for successful periodic
-probes.
+bodies, typed text, key names, credentials, tokens, focus tokens, raw X11
+window identifiers, raw backend errors or unknown action names. Lease
+identifiers are not logged; desktop and generation are recorded instead. Focus
+logs may record the state, geometry generation and focused window dimensions,
+never the token or raw window ID. Successful high-volume events are
+debug-level. Executor lifecycle and fault transitions use bounded fixed fields
+(`from`, `to`, `reason`), log only on actual transitions, and never emit
+per-tick logs for successful periodic probes. Validated opaque request IDs are
+intentionally carried in command outcome/rejection/conflict audit log records
+(and request-outcome reads) as part of the established audit contract; this is
+an explicit **open policy decision** relative to the original D05 T27 wording
+that audit records omit request IDs. Raw credentials, payloads, lease IDs,
+focus tokens and raw errors remain excluded from these records and from
+metrics; revisit the request-ID field only through a deliberate audit-contract
+change.
 
 Request outcomes include the process instance, lease and generation, so a
 missing or mismatched identity is visible. A missing outcome is not proof that
@@ -547,9 +570,17 @@ stopping the old process:
 The D06 and D06-R lab tests exercise both token and mTLS sequential
 rotation/rollback on owned Xvfb displays, including refusal of overlapping
 starts, fail-closed bad replacements, non-revoked rollback and the D06-R real
-Supervisor 4.2.5 explicit stop/reset/restart/no-auto-restart behavior. These
-tests are lab evidence, not production automation; readiness/admission/lock
-helpers do not enforce cooperation of arbitrary direct `rbee` invocations or
+Supervisor 4.2.5 explicit stop/reset/restart/no-auto-restart behavior. D07 adds
+opt-in local controlled Chromium and Firefox fixtures under owned Xvfb and
+private bubblewrap namespaces, verifying measured coordinate mapping, window
+move/resize, DPR scaling, click/text/key/scroll, focus/stale guards, replay,
+outcomes, release denial and restart with the real shipped runtime. Browser UI
+page-zoom shortcuts are excluded because RBee keyTap intentionally does not
+synthesize modifier chords; display scaling and geometry variations are
+measured instead. These are local fixture results, not target VDI/browser
+qualification. All these tests are lab evidence, not production automation;
+readiness/admission/lock helpers do not enforce cooperation of arbitrary direct
+`rbee` invocations or
 uncooperative X clients, and browser-to-management isolation remains a separate
 VDI/network-policy boundary (no CORS/CSP/proxy/tunnel substitute). See
 [../deploy/README.md](../deploy/README.md) for commands, secret lifecycle,
@@ -568,7 +599,7 @@ threat boundaries and Supervisor preconditions.
 - Start from the strict validated examples in `deploy/configs/`; keep
   `server.allow_remote:false`, `api.enable_v1:false`, explicit desktop ID and
   metrics opt-in. Remote activation remains refused and requires explicit
-  future review/D07 gates.
+  future review and qualification beyond the local D07 evidence.
 - Mount only the runtime generation (non-secret config and server credentials/
   keys) read-only from restricted paths; never mount client tokens/private keys,
   CA signing keys, browser profiles or Xauthority cookies shared across VDIs.
@@ -590,13 +621,17 @@ threat boundaries and Supervisor preconditions.
   display/Xauthority before starting a replacement.
 - Build the container with `deploy/build-container.sh` from the exact verified
   snapshot and its Alpine 3.24.4 immutable amd64 digest/package lock; review
-  recorded context/source/image manifests, history and rootfs separately.
-  Approved vulnerability/image-secret scanners and container-native Xvfb event
-  smoke were unavailable/separate D07 gates where applicable (record BLOCKED,
-  never claim clean from grep); runtime must be unprivileged, no published
-  ports, no privileged mode/Docker socket, no host display, bounded core
-  dumps/capabilities and forward `SIGTERM`/exit status via the exec entrypoint.
-  Inspect `/opt/rbee/bin` with `ldd` on matching ABI packages.
+  recorded context/source/image manifests (schema 4), history and rootfs
+  inventory separately. Approved vulnerability/image-secret scanners remain
+  unavailable in this environment and are recorded BLOCKED, never claimed
+  clean from grep; the opt-in container-native Xvfb event smoke
+  (`RBEE_CONTAINER_NATIVE_X11_TEST=1`) provides local container-lab event
+  evidence using an owned temporary derived image under `--network none`,
+  read-only rootfs, dropped capabilities and bounded tmpfs without host
+  socket/display/network-policy weakening. Runtime must be unprivileged, no
+  published ports, no privileged mode/Docker socket, no host display, bounded
+  core dumps/capabilities and forward `SIGTERM`/exit status via the exec
+  entrypoint. Inspect `/opt/rbee/bin` with `ldd` on matching ABI packages.
 - Scrape `/metrics` only with a dedicated `metrics.read` principal at a modest
   interval with bounded backoff; metrics are optional aggregates, not audit or
   delivery proof. Retain logs/outcomes for reconciliation.
