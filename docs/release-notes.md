@@ -285,6 +285,44 @@ published artifact associated with this workspace.
   native arm64 CGO execution remain BLOCKED/external; local fixtures and
   container smoke are not production deployment approval.
 
+### D08 release-safety closure and downstream read-only review
+
+- Container builds now use a fixed per-operator lock domain independent of
+  caller `TMPDIR`, reject remote/alternate Docker daemon contexts, create no
+  predictable `-build` tag, distinguish ambiguous daemon failures from
+  confirmed tag absence, build with `--iidfile` full immutable IDs plus
+  provenance labels, run all checks/smokes/rootfs inventory against immutable
+  IDs, publish the final tag only after validation, and write
+  `container-manifest.txt` schema 5. Failed builds leave created IDs in
+  `FAILED` for operator review instead of force-removing unverified images or
+  unrelated tags. Historical schema 4 receipts remain historical evidence.
+- The opt-in container-native Xvfb lab binds a verified runtime image through
+  an immutable alias, verifies full runtime/derived IDs, labels, binary hashes
+  and runtime package closure (rejecting changed runtime packages) separately
+  from fixture-only pinned additions, and cleans only recorded owned resources.
+- Browser lab helpers now use a cleared explicit sanctioned environment and a
+  minimal fixture-owned sanitized `/etc` (no broad host `/etc` mount), verify
+  synthetic environment/file-marker absence in runner and child, and report
+  missing requested browser targets individually as BLOCKED. Controlled local
+  Chromium/Firefox fixtures remain display-scale/window-geometry qualifications
+  only; page zoom and target VDI/browser/Google Chrome are not qualified.
+- Go `1.26.11` pins remain unchanged pending explicit maintainer approval of a
+  coordinated Go `1.26.12` patch upgrade (official release/security metadata
+  and checksum recorded, `govulncheck` remains exit 3 with only known deferred
+  `GO-2026-7052`/`7051`/`7049`). D05 T27 request-ID audit field remains an
+  explicit open policy decision. Approved OS/package/image-secret scanners and
+  CodeQL remain BLOCKED; local synthetic/CI evidence is not a clean scan or
+  production approval.
+- Read-only review of The CROWler `develop`/`main` identified browser-visible
+  legacy `/v1/rb` document-context XHR, unsafe fallback/status conflation,
+  direct `/opt/bin/rbee` `seluser` launch with unconditional `autorestart=true`,
+  and log filtering as incompatible with RBee's current authenticated private
+  management and launch/reset policy. No CROWler code,
+  configuration or integration was changed; a separately authorised
+  security-focused downstream review remains required. D08 validation also
+  corrected historical D07 gate-name/inventory traceability without altering
+  historical prose and appended the 217-row retrospective reconciliation.
+
 ## Breaking changes
 
 - API v1 is disabled by default. Set `api.enable_v1=true` to register

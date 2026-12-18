@@ -165,10 +165,17 @@ Requirements:
   already present locally (the script runs with `--pull=false`, verifies the
   exact amd64 platform and local `RepoDigests`, and refuses a missing digest,
   floating tag or `--pull` fallback). The same digest is used for both stages.
-- Host `flock`, `readelf`, `ldd`, `file` and `tar` utilities. Each invocation
-  holds an exclusive non-blocking `flock` for its chosen image tag under an
-  owner-only lock directory (`${TMPDIR:-/tmp}/rbee-container-tag-locks`), and
-  refuses existing owned or build-stage tags before touching Docker metadata.
+- Host `flock`, `readelf`, `ldd`, `file` and `tar` utilities. Supported
+  coordination boundary: one trusted operator UID using the default local
+  Docker daemon/context. Each invocation holds an exclusive non-blocking
+  `flock` for its chosen final tag in the fixed per-operator directory
+  `/tmp/rbee-container-build-locks-<uid>` independent of caller `TMPDIR`
+  (validating owner, mode, directory/file type and symlinks). `DOCKER_HOST`,
+  `DOCKER_CONTEXT` and non-default contexts are refused; multiple users
+  sharing a daemon or multiple hosts require isolated daemons. No predictable
+  `<tag>-build` image tag is created or touched. Ambiguous tag inspection/
+  permission/daemon failures are rejected rather than treated as absence, and
+  existing final tags are refused before output creation.
 - Outbound HTTPS during the build stage to the official Go 1.26.11 archive URL
   `https://go.dev/dl/go1.26.11.linux-amd64.tar.gz` (SHA-256 verified before
   extraction) and to the explicit Go module proxy
@@ -189,26 +196,36 @@ Requirements:
   or Xauthority are placed in layers or build args. The allowlist/context check
   is not a general-purpose secret scanner.
 
-The script builds `build` and `runtime` targets, verifies the exact APK package
-lists and v3.24 main/community repositories against
-`container-package-lock.txt`, checks no image port is exposed, runs an
-unprivileged runtime smoke (`id -u == 10001`, `ldd` no `not found`,
-`rbee-deploy --help`), and verifies fail-closed startup through three separately
-classified negative checks: helper launch without `DISPLAY` must exit 1 with the
-exact bounded `launch failed: DISPLAY environment variable is required`
-diagnostic, shipped RBee with a missing config must exit 1 with the bounded
-config-open diagnostic, and an invalid mTLS profile must exit 1 with the
-bounded missing-material diagnostic. Docker engine statuses such as 125/126/127,
-signals, exit 0 or unrelated diagnostics are never accepted as expected refusal.
-The script re-inspects the image ID after the smokes and requires it unchanged.
-It records package inventories, repository contents, full image
-inspect/config/history, a disposable-container `docker export` rootfs tar
-inventory (including `/root`, explicitly labelled
-`merged_image_filesystem_tar_inventory_not_security_scan`), logs and a
-`container-manifest.txt` (schema 4) in the output directory. On package-lock or
-smoke failure it writes a `FAILED` marker without a validated
-`container-manifest.txt`, removes only uniquely owned tags it created, and does
-not delete unrelated images. Runtime contract:
+The script builds `build` and `runtime` targets with Docker `--iidfile`,
+immediately validates full canonical immutable IDs (`sha256:<64hex>`), labels
+both images with invocation/source/context/patch/base provenance and verifies
+those labels. All package/repository inventories, image config/history
+inspection, positive/negative smoke checks, and disposable-export rootfs
+inventory address immutable image IDs, never mutable tags. It verifies exact
+APK lists and v3.24 main/community repository contents against
+`container-package-lock.txt`, checks exact JSON entrypoint
+`["/opt/rbee/bin/rbee-deploy"]`, exact user `10001:10001`, linux/amd64 and zero
+exposed ports, runs an unprivileged runtime smoke (`id -u == 10001`, `ldd` no
+`not found`, `rbee-deploy --help`), and verifies fail-closed startup through
+three separately classified negative checks: helper launch without `DISPLAY`
+must exit 1 with the exact bounded `launch failed: DISPLAY environment variable
+is required` diagnostic, shipped RBee with a missing config must exit 1 with
+the bounded config-open diagnostic, and an invalid mTLS profile must exit 1 with
+the bounded missing-material diagnostic. Docker engine statuses such as
+125/126/127, signals, exit 0 or unrelated diagnostics are never accepted as
+expected refusal. The final caller tag is published only after all checks and a
+fresh absence check; the script verifies the tag resolves to the immutable
+runtime ID before finalizing a `container-manifest.txt` (schema 5) containing
+build-stage/runtime IDs, invocation/provenance labels, IDs for every operation,
+package/repository evidence, full image inspect/config/history, and the
+disposable-container `docker export` rootfs inventory (including `/root`,
+explicitly labelled `merged_image_filesystem_tar_inventory_not_security_scan`).
+On failure it writes `FAILED` with any created immutable IDs for explicit
+operator review, writes no validated manifest, never force-removes unverified
+images or unrelated tags, removes only its recorded inspection container, and
+un-tags the final tag only while it still resolves to this invocation's
+immutable runtime ID. Historical schema 4 receipts remain historical evidence;
+schema 5 is the D08 output. Runtime contract:
 
 - runs as UID/GID `10001:10001`, with no build toolchain, source tree or Go
   compiler in the runtime stage;
@@ -234,21 +251,29 @@ not delete unrelated images. Runtime contract:
   secret scanner. The opt-in D07 container-native Xvfb event smoke
   (`RBEE_CONTAINER_NATIVE_X11_TEST=1` with
   `RBEE_D07_CONTAINER_RUNTIME_IMAGE=<owned runtime image>` and optional
-  `RBEE_CONTAINER_LAB_EVIDENCE_DIR`) derives a temporary lab image from the
-  exact runtime image and runs the shipped binaries with an owned Xvfb under
+  `RBEE_CONTAINER_LAB_EVIDENCE_DIR`) resolves and binds a verified full
+  runtime image ID through a unique temporary base alias, validates immutable
+  runtime/derived IDs/labels, compares runtime package versions against the
+  derived fixture while recording pinned fixture-only additions, verifies
+  binary hashes separately, runs the shipped binaries with an owned Xvfb under
   `--network none`, read-only rootfs, unprivileged user, dropped capabilities
-  and bounded tmpfs, verifying authenticated SDK input,
+  and bounded tmpfs, and cleans only recorded owned containers/tags/images with
+  retag/ownership guards. It verifies authenticated SDK input,
   replay/refusal/outcome semantics, sandbox policy and redacted logs. It is
   local container-lab evidence, not a production deployment or approved
   scanner result. Opt-in Chromium and Firefox local fixture qualification
   (`RBEE_BROWSER_LAB_TEST=1`, optional `RBEE_BROWSER_LAB_EVIDENCE_DIR`) uses
-  owned Xvfb and private bubblewrap namespaces with local fixture pages and
+  owned Xvfb and private bubblewrap namespaces with a cleared helper
+  environment, explicit sanctioned environment allowlist for helper and browser
+  child, minimal fixture-owned sanitized `/etc` (no broad host `/etc` mount),
+  synthetic env/file marker absence checks, and local fixture pages with
   browser automation protocols to exercise click/text/key/scroll, window
   move/resize, focus/stale guards, replay/outcomes, release denial and process
   restart; display scaling and window geometry are measured, while browser UI
   page-zoom shortcuts are explicitly not exercised because RBee keyTap
-  excludes modifier chords. These are controlled local fixtures, not
-  qualification of a production VDI or target browser profile.
+  excludes modifier chords. Missing requested browser targets are reported
+  individually as BLOCKED. These are controlled local fixtures, not
+  qualification of Google Chrome, a production VDI or target browser profile.
 
 ## Configuration examples
 
@@ -790,7 +815,8 @@ Before any VDI deployment is approved:
 - [ ] capacity/outcome/rate/connection budgets sized for workload, dedicated
       metrics scraper, backoff and fleet bandwidth planned;
 - [ ] known risk review: Go 1.26.11 deferred advisories GO-2026-7052/7051/7049
-      (fixed in Go 1.26.12; report govulncheck exit 3, not a clean scan),
+      (fixed in Go 1.26.12; report govulncheck exit 3, not a clean scan; D08
+      upgrade decision remains blocked pending explicit maintainer approval),
       RobotGo mid-CGO display loss can terminate the process and requires
       supervisor reset, X11 shared-display trust limitation, no native arm64
       qualification, and controlled local browser fixtures are not a production
@@ -799,17 +825,21 @@ Before any VDI deployment is approved:
       available opt-in and recorded in release-validation; target VDI
       Supervisor/account/browser policy remains an operator/external gate.
       Approved vulnerability/image-secret scanners and external CodeQL remain
-      explicitly BLOCKED where tooling/databases are unavailable; built-in
+      explicitly BLOCKED where tooling/databases are unavailable (CodeQL
+      workflow is disabled_inactivity with no exact-SHA runs); built-in
       path/allowlist checks are not a scanner guarantee;
 - [ ] maintainer review of the published increment and successor CI on the
-      published SHA before D08; baseline CI is not candidate CI; no commit/
+      published SHA before D09; baseline CI is not candidate CI; no commit/
       push/merge/tag or production deployment is performed by this repository
       task.
 
-Current D07 delivery status is **local qualification evidence only; publication
-and target/security gates pending**. Controlled local Chromium/Firefox fixtures
-and the container-native Xvfb smoke passed on local owned displays/namespaces;
-real target VDI/browser qualification, real native arm64 CGO execution, approved
-OS/image-secret scanners and external CodeQL remain BLOCKED/external;
-downstream CROWler changes are D08 (not made here), and production remote
-activation remains disabled and requires explicit future approval.
+Current D08 delivery status is **local safety/qualification evidence only;
+publication, Go-patch and target/security gates pending**. Controlled local
+Chromium/Firefox fixtures, container ownership/immutable-ID regression and
+container-native Xvfb smoke passed on local owned displays/namespaces;
+real target VDI/browser qualification, real native arm64 CGO execution,
+Go 1.26.12 upgrade approval, approved OS/image-secret scanners and external
+CodeQL remain BLOCKED/external; read-only CROWler review identified
+incompatible browser-visible/legacy transport and launch policy assumptions
+without any CROWler change; production remote activation remains disabled and
+requires explicit future approval.

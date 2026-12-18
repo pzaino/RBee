@@ -449,13 +449,17 @@ snapshots materialised from canonical Git objects with controlled build
 environments and allowlisted contexts; the container uses the pinned supported
 Alpine 3.24.4 amd64 digest and exact package lock, serialises build/tag
 ownership with `flock`, classifies negative smokes strictly and verifies the
-image ID after smoke. Build manifests (schema 3 host, schema 4 container) are
+image ID after smoke. Build manifests (schema 3 host, schema 5 container; historical schema 4 receipts remain historical) are
 provenance records, not commit signatures or byte-identical-reproducibility
-proof; approved OS/image-secret scanners were unavailable in the authoring
-environment and are not replaced by grep/path checks. Local D07 opt-in
+proof; schema 5 container receipts record immutable build/runtime IDs, verified
+labels, final-tag publication and ownership-limited cleanup/no forced
+deletion; approved OS/image-secret scanners were unavailable in the authoring
+environment and are not replaced by grep/path checks. Local D07/D08 opt-in
 container-native and browser fixtures run on owned displays/namespaces without
 weakening network or host-mount policy, but are lab evidence rather than target
-VDI qualification. See [../deploy/README.md](../deploy/README.md) for the
+VDI qualification; D08 browser lab helper/child use a cleared, explicit
+sanitized environment and minimal fixture-owned `/etc` rather than broad host
+configuration mounts. See [../deploy/README.md](../deploy/README.md) for the
 complete trust model, build provenance/scan status and topology checklist.
 
 Because RBee's in-process lease is not a cross-process display mutex, the

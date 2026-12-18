@@ -42,6 +42,20 @@ import (
 	"github.com/robotn/xgb/xproto"
 )
 
+const browserLabEnvMarkerName = "RBEE_D08_LAB_ENV_MARKER"
+
+var browserLabSanctionedEnvKeys = []string{
+	"DISPLAY",
+	"HOME",
+	"LANG",
+	"PATH",
+	"TZ",
+	"XAUTHORITY",
+	"XDG_CACHE_HOME",
+	"XDG_CONFIG_HOME",
+	"XDG_RUNTIME_DIR",
+}
+
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -84,6 +98,12 @@ type browserRunnerResponse struct {
 	SecretAccessible map[string]bool      `json:"secretAccessible"`
 	Requests         []fixtureHTTPRequest `json:"requests"`
 	OutputTail       string               `json:"outputTail"`
+
+	RunnerEnvironmentExact         bool `json:"runnerEnvironmentExact"`
+	RunnerEnvironmentMarkerPresent bool `json:"runnerEnvironmentMarkerPresent"`
+	ChildEnvironmentReadable       bool `json:"childEnvironmentReadable"`
+	ChildEnvironmentExact          bool `json:"childEnvironmentExact"`
+	ChildEnvironmentMarkerPresent  bool `json:"childEnvironmentMarkerPresent"`
 }
 
 type fixtureHTTPRequest struct {
@@ -101,7 +121,7 @@ func startBrowserRunner(t *testing.T, display *ownedXvfb, browser, sessionDir st
 		"--ro-bind", "/lib", "/lib",
 		"--ro-bind", "/lib64", "/lib64",
 		"--ro-bind", "/bin", "/bin",
-		"--ro-bind", "/etc", "/etc",
+		"--ro-bind", filepath.Join(sessionDir, "etc"), "/etc",
 		"--proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/dev/shm",
@@ -109,7 +129,11 @@ func startBrowserRunner(t *testing.T, display *ownedXvfb, browser, sessionDir st
 		"--dir", "/tmp/.X11-unix",
 		"--ro-bind", fmt.Sprintf("/tmp/.X11-unix/X%d", display.number), fmt.Sprintf("/tmp/.X11-unix/X%d", display.number),
 		"--bind", sessionDir, "/session",
+		"--clearenv",
 		"--setenv", "HOME", "/session/home",
+		"--setenv", "PATH", "/usr/bin:/bin",
+		"--setenv", "LANG", "C.UTF-8",
+		"--setenv", "TZ", "UTC",
 		"--setenv", "XDG_CONFIG_HOME", "/session/home/.config",
 		"--setenv", "XDG_CACHE_HOME", "/session/home/.cache",
 		"--setenv", "XDG_RUNTIME_DIR", "/session/run",
@@ -119,6 +143,8 @@ func startBrowserRunner(t *testing.T, display *ownedXvfb, browser, sessionDir st
 		"/usr/bin/node", "/session/browser_runner.mjs",
 	}
 	cmd := exec.Command("bwrap", cmdArgs...)
+	// Do not inherit the test process environment into the helper or browser.
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
 	cmd.Stderr = runner.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
@@ -145,6 +171,8 @@ func startBrowserRunner(t *testing.T, display *ownedXvfb, browser, sessionDir st
 		"scale":          scale,
 		"managementPort": managementPort,
 		"secretPaths":    secretPaths,
+		"envKeys":        browserLabSanctionedEnvKeys,
+		"envMarkerName":  browserLabEnvMarkerName,
 	}
 	response := runner.command(t, initCmd, 60*time.Second)
 	if !response.OK {
@@ -670,6 +698,34 @@ func waitScrollStable(t *testing.T, runner *browserRunner, label string, cond fu
 	}
 }
 
+func writeBrowserMinimalEtc(t *testing.T, sessionDir string) {
+	t.Helper()
+	etcDir := filepath.Join(sessionDir, "etc")
+	if err := os.MkdirAll(filepath.Join(etcDir, "fonts"), 0o700); err != nil {
+		t.Fatalf("create minimal browser etc: %v", err)
+	}
+	uid := os.Getuid()
+	gid := os.Getgid()
+	files := map[string]string{
+		"passwd":           fmt.Sprintf("root:x:0:0:root:/root:/bin/sh\nrbee-lab:x:%d:%d:RBee Browser Lab:/session/home:/bin/sh\n", uid, gid),
+		"group":            fmt.Sprintf("root:x:0:\nrbee-lab:x:%d:\n", gid),
+		"nsswitch.conf":    "passwd: files\ngroup: files\nhosts: files\n",
+		"hosts":            "127.0.0.1 localhost rbee-lab\n::1 localhost\n",
+		"resolv.conf":      "# isolated local fixture only\n",
+		"os-release":       "NAME=\"RBee Browser Lab\"\nID=rbee-lab\nVERSION_ID=1\nPRETTY_NAME=\"RBee Browser Lab synthetic environment\"\n",
+		"fonts/fonts.conf": "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n<fontconfig>\n  <dir>/usr/share/fonts</dir>\n  <cachedir>/session/home/.cache/fontconfig</cachedir>\n</fontconfig>\n",
+	}
+	for name, content := range files {
+		path := filepath.Join(etcDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatalf("mkdir minimal browser etc/%s: %v", name, err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write minimal browser etc/%s: %v", name, err)
+		}
+	}
+}
+
 func runBrowserScenario(t *testing.T, browser, scaleName string, scale float64, bins labBinaries) {
 	t.Helper()
 	display := startOwnedXvfb(t, reserveLabDisplay(t))
@@ -688,6 +744,13 @@ func runBrowserScenario(t *testing.T, browser, scaleName string, scale float64, 
 		if err := os.MkdirAll(filepath.Join(sessionDir, dir), 0o700); err != nil {
 			t.Fatalf("mkdir session %s: %v", dir, err)
 		}
+	}
+	writeBrowserMinimalEtc(t, sessionDir)
+	envMarkerValue := "D08-SYNTHETIC-ENV-MARKER-" + browser + "-" + strings.ReplaceAll(scaleName, ".", "_")
+	t.Setenv(browserLabEnvMarkerName, envMarkerValue)
+	syntheticMarkerFile := filepath.Join(t.TempDir(), "synthetic-env-file-marker")
+	if err := os.WriteFile(syntheticMarkerFile, []byte("synthetic-only-not-a-secret\n"), 0o600); err != nil {
+		t.Fatalf("write synthetic marker file: %v", err)
 	}
 	authData, err := os.ReadFile(display.authPath)
 	if err != nil {
@@ -717,6 +780,13 @@ func runBrowserScenario(t *testing.T, browser, scaleName string, scale float64, 
 		filepath.Join(gen.root, "client", "engine.token"),
 		filepath.Join(gen.root, "client", "metrics.token"),
 		filepath.Join(gen.root, "metadata.json"),
+		syntheticMarkerFile,
+	}
+	for _, hostEtcProbe := range []string{"/etc/hostname"} {
+		if _, err := os.Stat(hostEtcProbe); err == nil {
+			secretPaths = append(secretPaths, hostEtcProbe)
+			break
+		}
 	}
 	for _, path := range secretPaths {
 		if _, err := os.Stat(path); err != nil {
@@ -732,6 +802,14 @@ func runBrowserScenario(t *testing.T, browser, scaleName string, scale float64, 
 		if initResponse.SecretAccessible[path] {
 			t.Fatalf("browser helper namespace unexpectedly accessed host credential path %s", path)
 		}
+	}
+	if !initResponse.RunnerEnvironmentExact || initResponse.RunnerEnvironmentMarkerPresent {
+		t.Fatalf("browser helper environment is not restricted to the sanctioned allowlist (exact=%v markerPresent=%v)",
+			initResponse.RunnerEnvironmentExact, initResponse.RunnerEnvironmentMarkerPresent)
+	}
+	if !initResponse.ChildEnvironmentReadable || initResponse.ChildEnvironmentMarkerPresent {
+		t.Fatalf("browser child environment marker/readability check failed (readable=%v markerPresent=%v)",
+			initResponse.ChildEnvironmentReadable, initResponse.ChildEnvironmentMarkerPresent)
 	}
 	if !strings.HasPrefix(initResponse.PageURL, initResponse.FixtureURL) || !strings.Contains(initResponse.PageURL, "http://127.0.0.1:") {
 		t.Fatalf("browser page URL = %q, fixture URL = %q", initResponse.PageURL, initResponse.FixtureURL)
@@ -1060,6 +1138,8 @@ func runBrowserScenario(t *testing.T, browser, scaleName string, scale float64, 
 		"cmd":            "separation",
 		"secretPaths":    secretPaths,
 		"managementPort": port,
+		"envKeys":        browserLabSanctionedEnvKeys,
+		"envMarkerName":  browserLabEnvMarkerName,
 	}, 10*time.Second)
 	if separation.ManagementReach {
 		t.Fatal("final separation check reached management port")
@@ -1068,6 +1148,12 @@ func runBrowserScenario(t *testing.T, browser, scaleName string, scale float64, 
 		if separation.SecretAccessible[path] {
 			t.Fatalf("final separation check accessed host credential path %s", path)
 		}
+	}
+	if !separation.RunnerEnvironmentExact || separation.RunnerEnvironmentMarkerPresent ||
+		!separation.ChildEnvironmentReadable || separation.ChildEnvironmentMarkerPresent {
+		t.Fatalf("browser separation environment marker/allowlist regression (runnerExact=%v runnerMarker=%v childReadable=%v childMarker=%v)",
+			separation.RunnerEnvironmentExact, separation.RunnerEnvironmentMarkerPresent,
+			separation.ChildEnvironmentReadable, separation.ChildEnvironmentMarkerPresent)
 	}
 	for _, req := range separation.Requests {
 		switch req.Path {
@@ -1089,31 +1175,38 @@ func runBrowserScenario(t *testing.T, browser, scaleName string, scale float64, 
 		if strings.Contains(logText, typedText) {
 			t.Fatalf("RBee log leaked typed fixture text")
 		}
+		if strings.Contains(logText, envMarkerValue) {
+			t.Fatal("RBee log leaked synthetic environment marker value")
+		}
 	}
 
 	report := map[string]any{
-		"browser":                browser,
-		"scale_variant":          scaleName,
-		"requested_scale":        scale,
-		"user_agent":             initResponse.UserAgent,
-		"browser_args":           initResponse.BrowserArgs,
-		"browser_version":        commandVersion(t, browser),
-		"page_url":               initResponse.PageURL,
-		"fixture_url":            initResponse.FixtureURL,
-		"dpr":                    mapping.Scale,
-		"observed_pointer_scale": mapping.ObservedScale,
-		"x11_geometry":           mapping.Geometry,
-		"inner_width":            mapping.Metrics.InnerWidth,
-		"inner_height":           mapping.Metrics.InnerHeight,
-		"chrome_top_px":          mapping.ChromeTop,
-		"chrome_left_px":         mapping.ChromeLeft,
-		"expected_top_px":        mapping.ExpectedTop,
-		"typed_text":             typedText,
-		"resized_geometry":       geom,
-		"final_state":            finalState,
-		"management_reachable":   false,
-		"separation_requests":    separation.Requests,
-		"zoom_limitation":        "page zoom via browser UI shortcuts is not exercised because RBee keyTap intentionally excludes modifier chords; display scaling DPI and window position/size variations are measured and verified",
+		"browser":                  browser,
+		"scale_variant":            scaleName,
+		"requested_scale":          scale,
+		"user_agent":               initResponse.UserAgent,
+		"browser_args":             initResponse.BrowserArgs,
+		"browser_version":          commandVersion(t, browser),
+		"page_url":                 initResponse.PageURL,
+		"fixture_url":              initResponse.FixtureURL,
+		"dpr":                      mapping.Scale,
+		"observed_pointer_scale":   mapping.ObservedScale,
+		"x11_geometry":             mapping.Geometry,
+		"inner_width":              mapping.Metrics.InnerWidth,
+		"inner_height":             mapping.Metrics.InnerHeight,
+		"chrome_top_px":            mapping.ChromeTop,
+		"chrome_left_px":           mapping.ChromeLeft,
+		"expected_top_px":          mapping.ExpectedTop,
+		"typed_text":               typedText,
+		"resized_geometry":         geom,
+		"final_state":              finalState,
+		"management_reachable":     false,
+		"separation_requests":      separation.Requests,
+		"zoom_limitation":          "page zoom via browser UI shortcuts is not exercised because RBee keyTap intentionally excludes modifier chords; display scaling DPI and window position/size variations are measured and verified",
+		"runner_env_exact":         initResponse.RunnerEnvironmentExact,
+		"runner_env_marker_absent": !initResponse.RunnerEnvironmentMarkerPresent,
+		"child_env_exact":          initResponse.ChildEnvironmentExact,
+		"child_env_marker_absent":  !initResponse.ChildEnvironmentMarkerPresent,
 	}
 	if evidenceDir := os.Getenv("RBEE_BROWSER_LAB_EVIDENCE_DIR"); evidenceDir != "" {
 		if err := os.MkdirAll(evidenceDir, 0o700); err != nil {
@@ -1123,6 +1216,9 @@ func runBrowserScenario(t *testing.T, browser, scaleName string, scale float64, 
 		data, err := json.MarshalIndent(report, "", "  ")
 		if err != nil {
 			t.Fatalf("marshal browser report: %v", err)
+		}
+		if bytes.Contains(data, []byte(envMarkerValue)) {
+			t.Fatal("browser report leaked synthetic environment marker value")
 		}
 		if err := os.WriteFile(filepath.Join(evidenceDir, fileName), append(data, '\n'), 0o600); err != nil {
 			t.Fatalf("write browser report: %v", err)
@@ -1143,6 +1239,32 @@ func commandVersion(t *testing.T, browser string) string {
 	return strings.TrimSpace(string(output))
 }
 
+func browserExecutableAvailable(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().Perm()&0o111 != 0
+}
+
+func TestD08BrowserExecutableAvailability(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-browser")
+	if browserExecutableAvailable(missing) {
+		t.Fatal("missing browser path reported available")
+	}
+	nonExecutable := filepath.Join(t.TempDir(), "non-executable-browser")
+	if err := os.WriteFile(nonExecutable, []byte("fixture"), 0o600); err != nil {
+		t.Fatalf("write non-executable browser fixture: %v", err)
+	}
+	if browserExecutableAvailable(nonExecutable) {
+		t.Fatal("non-executable browser path reported available")
+	}
+	executable := filepath.Join(t.TempDir(), "executable-browser")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write executable browser fixture: %v", err)
+	}
+	if !browserExecutableAvailable(executable) {
+		t.Fatal("executable browser fixture reported unavailable")
+	}
+}
+
 func TestD07LocalBrowserNativeInputFixture(t *testing.T) {
 	if os.Getenv("RBEE_BROWSER_LAB_TEST") != "1" {
 		t.Skip("set RBEE_BROWSER_LAB_TEST=1 for opt-in local browser native-input fixture qualification")
@@ -1152,28 +1274,20 @@ func TestD07LocalBrowserNativeInputFixture(t *testing.T) {
 			t.Skipf("BLOCKED: %s is required for local browser lab: %v", tool, err)
 		}
 	}
-	browsers := []string{}
-	for name, path := range map[string]string{"chromium": "/usr/bin/chromium", "firefox": "/usr/bin/firefox"} {
-		if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0o111 != 0 {
-			browsers = append(browsers, name)
-		}
-	}
-	if len(browsers) == 0 {
-		t.Skip("BLOCKED: no installed Chromium or Firefox browser for local fixture qualification")
-	}
-	// Stable order.
-	ordered := make([]string, 0, len(browsers))
-	for _, name := range []string{"chromium", "firefox"} {
-		for _, found := range browsers {
-			if found == name {
-				ordered = append(ordered, name)
-			}
-		}
-	}
 	bins := buildLabBinaries(t)
-	for _, browser := range ordered {
+	for _, browser := range []string{"chromium", "firefox"} {
 		browser := browser
 		t.Run(browser, func(t *testing.T) {
+			path := map[string]string{"chromium": "/usr/bin/chromium", "firefox": "/usr/bin/firefox"}[browser]
+			if !browserExecutableAvailable(path) {
+				t.Run("default_display_scale", func(t *testing.T) {
+					t.Skipf("BLOCKED: requested browser %s is unavailable at %s", browser, path)
+				})
+				t.Run("display_scale_1.25", func(t *testing.T) {
+					t.Skipf("BLOCKED: requested browser %s is unavailable at %s", browser, path)
+				})
+				return
+			}
 			t.Run("default_display_scale", func(t *testing.T) {
 				runBrowserScenario(t, browser, "default", 0, bins)
 			})

@@ -621,10 +621,12 @@ threat boundaries and Supervisor preconditions.
   display/Xauthority before starting a replacement.
 - Build the container with `deploy/build-container.sh` from the exact verified
   snapshot and its Alpine 3.24.4 immutable amd64 digest/package lock; review
-  recorded context/source/image manifests (schema 4), history and rootfs
-  inventory separately. Approved vulnerability/image-secret scanners remain
-  unavailable in this environment and are recorded BLOCKED, never claimed
-  clean from grep; the opt-in container-native Xvfb event smoke
+  recorded context/source/image manifests (schema 5), history and rootfs
+  inventory separately. Schema 5 records build-stage/runtime immutable IDs,
+  labels, lock/daemon scope and ID-only smoke/export operations; the final tag
+  is published only after validation. Approved vulnerability/image-secret
+  scanners remain unavailable in this environment and are recorded BLOCKED,
+  never claimed clean from grep; the opt-in container-native Xvfb event smoke
   (`RBEE_CONTAINER_NATIVE_X11_TEST=1`) provides local container-lab event
   evidence using an owned temporary derived image under `--network none`,
   read-only rootfs, dropped capabilities and bounded tmpfs without host

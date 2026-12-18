@@ -1967,3 +1967,286 @@ the historical sections resolve to current source tests.
 | D06 | `baed0ff9cc17647a349f92435f90c390152a3d5f` | Historical D06-T01–T28 evidence preserved; corrected rows/T26/T27/T08 wording are not retroactively rewritten; D06 container schema 2 has been superseded by D06-R/D07 schemas 3/4 while historical Alpine 3.20/image evidence remains historical only. |
 | D06-R | `47282da31ee0fc0667cdb485821ed182f7d3c33d` closure published at `73bfeb5...` | Historical F1–F7/C01–C18 and Supervisor evidence preserved; P0 restored four accidentally removed `TestWaitReady...` tests/helpers from `740dc55` while retaining D06-R tests; F2–F6 D07 safety/observability closure above adds new regression tests on top without weakening D06-R assertions. |
 | D07 | `73bfeb5afb39579abedbe9a21157741c32da5f3a` | This section and the external `D07-REPORT.md` record baseline failure/P0 restoration, F2–F6 closure, G01–G22 local qualifications, blockers/open decisions, final patch and applied-tree evidence; D08/CROWler work was not started. |
+
+## D08 release safety closure, traceability restoration and downstream security review
+
+This appended section records the incremental D08 gate on exact published D07
+baseline `e728cd27569842e4d9b245bc837203aa9006c9cf` (`develop`, parent
+`73bfeb5afb39579abedbe9a21157741c32da5f3a`). The remote `develop` head and the
+original checkout `/home/pzaino/workspace/github/RBee` were both verified at
+that exact SHA and clean before work; the original checkout remained clean and
+unmodified after all local validation. Every historical section above
+(209,238 bytes, 1,969 lines, SHA-256
+`af5bb9ff5a000921ac99a31d3b69a881ffbc3941a388db27bfde9ec333aa15bc`) is
+preserved byte-for-byte as historical evidence, including D07's historical
+schema 4 receipts and shifted-appendix prose; no historical text was edited or
+retroactively certified. All work, caches, temporary clones and raw evidence
+remain outside the source checkout under `/media/data/opencode/`; no commit,
+tag, push, merge, PR, workflow/CI rerun, production deployment, D08 downstream
+implementation or The CROWler change was created.
+
+### D08 baseline, CI scope and restoration traceability (D08-01..04)
+
+- **Exact-SHA CI:** GitHub Actions run `50345558819` on
+  `e728cd27569842e4d9b245bc837203aa9006c9cf` completed `success` (push):
+  `build` job `155309085265` passed Verify toolchain/modules, Build, Test,
+  Test with race detector, Test without CGO and Vet; `native-x11` job
+  `155309084400` passed the exact native X11 fixture with owned Xvfb
+  (`-noreset -nolisten tcp`). This is exact-SHA public CI for the D07 commit,
+  not evidence for D07 opt-in browser/container/Supervisor/scanner gates and
+  not candidate CI.
+- **CodeQL availability:** API query for CodeQL runs at the exact SHA returned
+  `total_count=0`; repository workflow listing reports CodeQL workflow
+  `disabled_inactivity`. Public unauthenticated code-scanning alerts API
+  returned `401` (no access). No CodeQL scan or alert disposition is claimed.
+- **Restored test bytes:** `internal/deployment/readiness_test.go` at D07
+  (`e728cd`) is byte-identical to `740dc556c2dbef19b9b2aa39630ca104b85da808`
+  (SHA-256 `aadf2f4cedc97251100570093de978bb4b986962f053ce67f7de15c4fe65c50f`).
+  The displaced D06-R material in `internal/deployment/readiness_d06r_test.go`
+  is byte-identical to the pre-restoration `73bfeb5` `readiness_test.go`
+  (SHA-256 `175f98718994da859fe7ff51747a8ed96c55a6c3a604e492f6c99666ab799963`);
+  `readiness_linux_test.go` is identical to `73bfeb5` (SHA-256
+  `f896d8cc3c1e8cf385300e6880eb7bd237e836251ad78880e7cd14f6059e8496`). The
+  four restored tests (`TestWaitReadyClassifiesHealthReadyAndMetricsStates`,
+  `TestWaitReadyDistinguishesUnreachableSaturationAndProcessExit`,
+  `TestWaitReadyValidationBoundsAndErrorClassification`,
+  `TestWaitReadyInvalidMaterialAndTLSMTLSVerification`) plus helpers were
+  restored alongside D06-R tests and the Linux FIFO test
+  `TestD06RProtectedMetricsTokenFIFOAndSymlinkToFIFO`.
+- **Inventory method/discrepancy solved:** D07 counts (598/594/610) were
+  Git-tree `func Test...` counts, not all ordinary discovered top-level tests:
+  the count includes helper subprocess functions, build-tagged/opt-in tests
+  (`nativex11`), and Linux-conditional tests. Baseline `e728cd` has 610
+  `func Test...` functions; current D08 has 613 (four added, one replaced:
+  `TestD08BuildContainerOwnershipImmutableIDsAndReceipts`,
+  `TestD08ContainerLabFakeQualificationIntegrity`,
+  `TestD08ContainerLabFakeErrorMatrix`, `TestD08BrowserExecutableAvailability`,
+  replacing `TestD07BuildContainerNegativeSmokeClassification`). Exact
+  ordinary/tagged execution counts are reported with the command evidence
+  below; no test was deleted or weakened. `docs/release-validation.md`'s
+  earlier named-test errors are corrected in the crosswalk below without
+  editing historical prose.
+- **Published D07 gate-name correction (original semantics preserved):**
+  original G01–G22 meanings are restored in the following crosswalk. In
+  particular, D07's published G03–G09 had shifted original meanings; Appendix
+  A below records the original IDs and actual existing tests/commands without
+  renumbering them. The published D07 references
+  `TestD07SnapshotCandidatePatchValidationRejectsMetadataAndPathAbuse`,
+  `TestD07SnapshotCopyContextAllowlist`, `TestD07SnapshotRejectsMalformedInventory`,
+  `TestD07BuildScriptRejectsHostileEnvironment` and
+  `TestD07BuildContainerTagLockOwnershipAndCleanup` were not real top-level Go
+  test functions; their actual assertions are covered by
+  `TestD07SnapshotPatchMetadataAndPreimageSafety`,
+  `TestD06RSnapshotContextAllowlistAndMarkerIsolation`,
+  `TestD07SnapshotCanonicalTreeIgnoresAttributesAndReplacementRefs` subtests,
+  `TestD07BuildScriptControlledEnvironmentAndToolIdentity` and D08's
+  `TestD08BuildContainerOwnershipImmutableIDsAndReceipts` (including
+  `shared_per-user_lock_rejects_same_tag_despite_TMPDIR_differences` and
+  `final_and_legacy-stage-like_names_do_not_collide` subtests).
+
+#### Original D07 G01–G22 crosswalk (audit correction; original IDs retained)
+
+| Original ID | Original subject | Actual current source / test / command and status |
+|---|---|---|
+| G01 | Exact baseline/source checkout/CI failure reproduction | PASS: D07 preflight `d07/preflight/run.json` (run 50313770658), `baseline-deploy-test.log` compile failure; D08 baseline `preflight/baseline-state.txt`, original checkout clean and remote exact `e728cd`. |
+| G02 | Restore four readiness tests/helpers plus D06-R/Linux tests | PASS: byte comparisons above; `TestWaitReadyClassifiesHealthReadyAndMetricsStates` etc; `TestD06RProtectedMetricsTokenFIFOAndSymlinkToFIFO`. |
+| G03 | Historical per-ID reconciliation (original Appendix A) | CORRECTED / PARTIAL historically: D07 published shifted G03–G09 and nonexistent names; D08 crosswalk below plus 217-row retrospective table `evidence/d08/HISTORICAL-217-RECONCILIATION.md`; historical prose left unchanged. |
+| G04 | Canonical snapshot materialisation/attributes/path/mode/patch negatives | PASS: `TestD07SnapshotCanonicalTreeIgnoresAttributesAndReplacementRefs`, `TestD07SnapshotPatchMetadataAndPreimageSafety`, `TestD06RSnapshotExactIsolationAndRejections`; `deploy/snapshot.sh`. |
+| G05 | Controlled host build environment/ABI/toolchain/ldd/readelf | PASS: `TestD07BuildScriptControlledEnvironmentAndToolIdentity`, `TestD06RBuildScriptSnapshotIsolationAndNegatives`, final host build schema 3; `deploy/build.sh`. |
+| G06 | Container negative smoke classification/ownership/cleanup | PASS: `TestD08BuildContainerOwnershipImmutableIDsAndReceipts` (negative 125/126/127/signal/0/unrelated, label/ID, lock, cleanup ownership), `TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt`; schema 5 final build. |
+| G07 | Safe config/material reader (FIFO/replacement/limits/mode) | PASS: `TestD07ConfigLoadRejectsNonRegularMaterialWithBoundedSubprocess`, `TestD07ConfigLoadRejectsGrowthAfterStat`, `TestD06RProtectedMetricsTokenMaterial`, `TestSecretFileRejectsFIFOWithBoundedSubprocess`; `internal/regularfile` shared opener. |
+| G08 | Readiness deadline/parity/transport/metrics/material | PASS: `TestD07WaitReadyDeadlineCrossingDuringMetricsParsingCannotClassify`, four `TestWaitReady...`, D06-R readiness tests; D07 and D08 applied runs. |
+| G09 | Historical D05/D05-R observability/lifecycle/denial/audit scenarios | PASS with explicit PARTIAL/open policy: D05/D05-R mapped tests plus D07 `TestD07ReconciliationConcurrentMetricsTrafficAndBoundedAllocations`, `TestD07AuditRedactionFormatsLevelsAndOpenRequestIDPolicyDeviation`; D05 T27 request-ID field remains an open policy decision (details below). |
+| G10 | Full core regression and unsupported-native semantics | PASS: final candidate/applied `go test -count=1 -v ./...`, race, CGO-free, vet, build, module checks; `TestNewReportsUnsupportedTarget`, `TestNativeX11Fixture`, etc. |
+| G11 | Owned exact native fixtures + 20 fresh + 20 same-server repetitions | PASS local: D07/D08 owned Xvfb fixture evidence, 60.5% native tagged coverage; repetitions/evidence in candidate/applied native logs. |
+| G12 | D06 security lab and real isolated Supervisor 4.2.5 | PASS local: seven `TestD06Lab*` tests; `TestD06RSupervisorLabLifecycleAndPolicy`; target VDI policy remains external. |
+| G13 | Private-netns IPv4/IPv6 and 18/18 CLI refusal | PASS local: `TestD04PrivateNetworkTransportOutsideLoopback` (4 subtests, `unshare -Urn`), shipped CLI 18/18 exit 1/port closed; no remote activation. |
+| G14 | Actual final host/container build/smoke/inspection | PASS local: final candidate/applied `deploy/build.sh` schema 3 and `deploy/build-container.sh` schema 5 with immutable IDs, negative smokes, rootfs metadata inventory; exact IDs/hashes in evidence manifests. |
+| G15 | Container-native authenticated owned-Xvfb event smoke | PASS local: corrected `TestD07ContainerNativeX11Smoke` plus fake preflight tests; final container-native smoke report and derived-package comparison recorded under candidate/applied evidence. |
+| G16 | Chromium local controlled native-input fixture | PASS local controlled fixture: Chromium default/1.25 reports; click/text/key/scroll/focus/stale/replay/outcome/release/restart; no page zoom or Google Chrome/target VDI claim. |
+| G17 | Firefox local controlled native-input fixture | PASS local controlled fixture: Firefox default/1.25 reports; minimal sanitized `/etc` and env allowlist regression; no page zoom/target VDI claim. |
+| G18 | Actual target CROWler-compatible VDI qualification | BLOCKED external: no approved disposable target VDI image/account/network policy; procedures/blockers in report; no target provisioning or production change. |
+| G19 | Real native arm64 CGO/ABI qualification | BLOCKED platform: x86_64 host, no arm64 hardware/gcc; CGO-free arm64 cross-build kept distinct and not called native qualification. |
+| G20 | Two-Engine/two-VDI ownership, denial/resource coverage | PASS: `TestD04TwoDesktopsIsolationAndContention`, D06 lab dual-display/launch guard, repeated cycles and D08 container ownership tests; local/fake boundaries explicit. |
+| G21 | Approved scanners/CodeQL/vulnerability evidence | PARTIAL/BLOCKED: `govulncheck` exit 3 with only deferred `GO-2026-7052`/`7051`/`7049`; approved OS/package/image-secret scanners absent and CodeQL workflow disabled/no exact-SHA run (no clean claim). |
+| G22 | One incremental patch + fresh applied validation + report | PASS local delivery: final patch generated from actual files, apply-check/applied-tree validation on exact `e728cd`, original checkout pristine; publication/successor CI pending maintainer. |
+
+### D08 P1 safety corrections
+
+#### F1/F2 container ownership, immutable identity and provenance
+
+- `deploy/build-container.sh` now:
+  - refuses `DOCKER_HOST`, `DOCKER_CONTEXT` and non-default Docker contexts;
+    documents the supported cooperative boundary (one trusted operator UID,
+    default local Docker daemon; multi-user/shared-daemon/multi-host use
+    requires an isolated daemon);
+  - locks the caller tag in a fixed per-operator lock directory
+    `/tmp/rbee-container-build-locks-<uid>` (mode/owner checked, symlink and
+    truncation guarded) independent of caller `TMPDIR`; no predictable
+    `-build` image tag is created, so final-tag overlap and `-build` suffix
+    names cannot collide or force-remove another invocation's image;
+  - distinguishes confirmed Docker "No such image" from daemon/permission/
+    inspection errors; rejects ambiguous absence and existing tags before
+    output creation;
+  - builds build/runtime stages with `--iidfile` and immediately validates full
+    canonical `sha256:<64hex>` IDs; labels images with invocation/source/
+    context/patch/base labels and verifies labels and immutable ID resolution;
+  - uses immutable IDs for package/repository inventories, image config/history
+    inspection, positive/negative smokes and disposable-export rootfs
+    inventory; exact JSON entrypoint array, exact user/arch, and zero exposed
+    ports are checked;
+  - records build-stage/runtime IDs, invocation ID, base IDs, published tag ID,
+    container ID/removal and concurrency scope in `container-manifest.txt`
+    schema 5 (schema 4 receipts are historical and not rewritten);
+  - publishes the final tag only after all validation and a fresh absence
+    check, verifies the tag resolves to the immutable runtime ID before receipt
+    finalization, and never force-deletes images/tags on failure. Failed builds
+    write `FAILED` with created IDs and leave unverified image objects for
+    operator review; cleanup removes only the recorded inspection container by
+    full ID and, if publication occurred, only the final tag while it still
+    resolves to our runtime ID.
+- Deterministic fake-daemon tests (`TestD08BuildContainerOwnershipImmutableIDsAndReceipts`,
+  plus updated D06-R/delivery tests) cover same tag/same and different
+  `TMPDIR` barriers, both final/legacy-stage-like name orders, independent
+  tags, pre-existing/absent/malformed/daemon-error inspection, symlink/invalid
+  lock-root paths, build/runtime failures, tag injection during build,
+  retag/tag reassignment, malformed IDs, wrong entrypoint containing the right
+  substring, wrong architecture/user/exposed ports/packages, inventory
+  container image mismatch and cleanup failure. They assert no unrelated
+  sentinel/tag removal, no false receipt, and immutable-ID-only operations.
+  No unsafe destructive Docker test was run against shared resources.
+
+#### F3 container-native lab qualification integrity
+
+- `internal/desktop/native/container_lab_test.go` now resolves and validates
+  full immutable runtime ID; requires an existing runtime tag so a uniquely
+  generated binding alias can be removed without deleting the runtime image;
+  verifies the alias and Dockerfile bind verified runtime ID, uses `--iidfile`
+  plus labels for derived ID, verifies full runtime/derived IDs and tags,
+  compares runtime and derived package closure exactly (rejecting changed/
+  removed runtime packages and requiring pinned fixture additions
+  `xauth-1.1.5-r0`, `xorg-server-common-21.1.26-r0`, `xvfb-21.1.26-r0`,
+  `xkeyboard-config-2.47-r0`), verifies binary hashes separately, runs positive/negative
+  smokes by immutable IDs, records runtime/derived/additions evidence, and
+  cleans only verified owned containers/tags/images by recorded IDs with
+  retag/ownership guards. Fake tests
+  `TestD08ContainerLabFakeQualificationIntegrity` and
+  `TestD08ContainerLabFakeErrorMatrix` exercise valid flow and
+  malformed-ID/no-tag/retag/alias-reassignment/package-change/pin/hash/report/
+  cleanup failures before any real Docker run. Real container-native smoke
+  regression is recorded separately (local synthetic only; not target VDI
+  approval).
+
+#### Lab confidentiality and accurate browser boundaries
+
+- `internal/desktop/native/browser_lab_test.go` now launches `bwrap` with
+  `--clearenv` and an explicit minimal process environment, mounts only a
+  fixture-owned sanitized `/etc` (passwd/group/nsswitch/hosts/resolv/os-release/
+  fontconfig; no broad host `/etc`), while `browser_runner.mjs` uses an
+  explicit browser child environment allowlist and checks runner/child
+  synthetic marker absence without logging values. The sanitized `/etc`
+  exposes no host `/etc/hostname`; the synthetic env/file markers are absent
+  from runner/child probes and reports. Missing requested browser targets are
+  reported individually as `BLOCKED` subtests by `TestD07LocalBrowserNativeInputFixture`;
+  `TestD08BrowserExecutableAvailability` covers availability classification.
+  Chromium/Firefox reports remain controlled local fixtures at display scale
+  default/1.25; page zoom via UI modifier chords is explicitly unqualified and
+  Google Chrome/target VDI are not claimed.
+
+- **Applied validation timing/collision corrections:** the first fresh
+  applied-tree D08 validation run passed all functional/static/security steps
+  but three deterministic lock-barrier subtests inside
+  `full-test`/`focused-d08` timed out at their original short 5-second helper
+  wait while unrelated host load delayed snapshot preparation. The wait/release
+  barriers in `internal/deployment/container_safety_test.go` were raised to a
+  bounded 120-second timeout (still deterministic ready-file/FIFO barriers, not
+  sleep-based race ordering). A subsequent diagnostic attempt ran candidate and
+  applied validations concurrently and exposed that deterministic test tag
+  names plus the lock-root mode-mutation subtest could interfere across
+  processes through the fixed shared lock domain; test tags are now unique per
+  process/subtest and the lock-root path safety check runs sequentially as the
+  first non-parallel subtest before parallel subtests begin. No production lock, ownership, security assertion or receipt
+  rule was weakened; failed logs are preserved, and final candidate/applied
+  validations were run sequentially with per-subtest deterministic barriers
+  (the lock tests now complete in seconds).
+
+### Security release decisions and audit policy (D08-10/11)
+
+- **Go patch decision:** Official Go release history fetched at execution time
+  records `go1.26.12 (released 2026-12-08)` with security fixes to
+  `mime`, `mime/multipart` and `net/http`; official download metadata records
+  `go1.26.12.linux-amd64.tar.gz` SHA-256
+  `625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f`.
+  The active pin remains Go `1.26.11` in `go.mod`, `.github/workflows/go.yml`,
+  `.github/workflows/codeql.yml`, `deploy/Dockerfile`,
+  `deploy/build.sh`, `deploy/build-container.sh`, docs/examples and pinned
+  host toolchain. **BLOCKED pending explicit maintainer approval:** the
+  previous requirement reserves the toolchain upgrade for the maintainer;
+  recommended decision is a coordinated verified upgrade to a supported
+  1.26.x patch (1.26.12 at review date), not an unreviewed minor jump.
+  Current `govulncheck ./...` exits 3 with only reachable stdlib advisories
+  `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049` (fixed in 1.26.12); this is
+  not a clean scan. Pin inventory is in
+  `evidence/d08/preflight/go-pin-inventory.txt`.
+- **D05 T27 request-ID audit policy:** current validation bounds identifiers
+  and tests show credentials/tokens, typed text, raw backend/auth errors,
+  focus tokens, lease IDs and raw window IDs remain redacted from logs and
+  metrics; validated opaque request IDs intentionally appear in command
+  outcome/conflict/rejection audit records and outcome reads. This remains
+  **PARTIAL / OPEN POLICY DECISION** relative to original D05 T27 wording.
+  Maintainer choices: retain a strictly documented non-secret identifier
+  contract with operational controls, or adopt privacy-preserving redaction/
+  correlation in a separate authorised change (recommended if callers cannot
+  guarantee identifiers are non-sensitive). D08 does not change public
+  identifiers, SDK reconciliation or audit semantics.
+
+### External assurance and downstream read-only assessment
+
+- **External gates (separate from local pass):** approved OS/package/image-
+  secret scanner binaries/databases are absent (`trivy`, `grype`, `syft`,
+  `osv-scanner`, `gitleaks`, `semgrep`, `checkov`, `clair`, `aqua`, `dockle`,
+  `hadolint`, `cosign`, `codeql`, Docker Scout all absent) → **BLOCKED**, no
+  clean-scan claim; CodeQL workflow `disabled_inactivity` with zero exact-SHA
+  runs and unauthenticated alerts API 401 → **BLOCKED**; real native arm64
+  CGO/native hardware → **BLOCKED**; target CROWler-compatible VDI, target
+  browser/account/network/Supervisor policy → **BLOCKED/external**. Local
+  container-native/browser/Supervisor fixtures are synthetic evidence only.
+- **Read-only CROWler review:** full source-based assessment is recorded at
+  `evidence/d08/CROWLER-READONLY-ASSESSMENT.md`. Branches resolved read-only:
+  `develop` `c37d6b4e280e9e4ec30226a57ec88fe2014e6451`, `main`
+  `c7d78f4853dc9df81c558fda7381c4e457453cfc`. Verified components include
+  `pkg/browser/actions/runtime.go` (`RbeeEndpoints`, `HBSOptions`,
+  `hbsEndpoint`), `executor.go` (`executeHBS` document-context synchronous XHR,
+  no auth, status-only success), `action_rules.go` (defaults enable HBS,
+  Selenium fallback and legacy `http://localhost:3000/v1/rb`; planned/success
+  accounting conflation), `web.go` (`moveMouseRandomly` document-context
+  legacy endpoint and CDP log filtering for `rbee`), and
+  `selenium-patches/browserAutomation.conf` (`/opt/bin/rbee` as `seluser` with
+  unconditional `autorestart=true`). These are incompatible with RBee's
+  authenticated private management boundary and deployment policy; no
+  CROWler patch/implementation/activation was made. Any later downstream
+  security-focused task requires separate authorisation and must be fail-closed
+  with truthful outcome categories, no fallback ambiguity/auto-retry, no
+  weakened browser controls or access/challenge bypass, and explicit human
+  review for access challenges/rate limits.
+
+### D08 acceptance ledger (D08-01..16)
+
+| ID | Status | Evidence / exact source or command / remaining gap |
+|---|---|---|
+| D08-01 | PASS | Baseline `e728cd` local/remote and pristine original checkout (`preflight/baseline-state.txt`); exact-SHA CI run `50345558819` jobs `155309085265`/`155309084400` success; no mismatch. |
+| D08-02 | PASS | Restored readiness file byte hashes above; historical `docs/release-validation.md` prefix preserved byte-for-byte; inventory method discrepancy resolved. |
+| D08-03 | PASS (correction) | Original G01–G22 crosswalk above; published nonexistent D07 names mapped to actual functions/subtests; historical prose untouched. |
+| D08-04 | PASS (retrospective) | 217-row matrix `evidence/d08/HISTORICAL-217-RECONCILIATION.md` (212 PASS, 4 PARTIAL, 1 NOT APPLICABLE); every cited test token validated against current source; no new automation capability created. |
+| D08-05 | PASS | `TestD08BuildContainerOwnershipImmutableIDsAndReceipts` fake barriers cover same/different `TMPDIR`, final/legacy overlap both orders, independent tags, lock symlink/mode; `deploy/build-container.sh` fixed lock domain/no `-build` alias. |
+| D08-06 | PASS | Fake daemon errors/existing tags/pre-build failures/tag appearance/retag/cleanup failure tests reject ambiguous inspection and prove no false receipt/unrelated removal; failure leaves IDs in `FAILED` for operator review. |
+| D08-07 | PASS | Full immutable IDs from `--iidfile`, labels verified, all run/inspect/export checks use IDs, exact entrypoint/user/arch/ports, final tag publication/verification after validation; tests above. |
+| D08-08 | PASS local | Container lab alias/ID/label/package-closure/pin/hash/cleanup fake matrix; real container-native smoke rerun evidence (local synthetic only; target VDI remains BLOCKED); runtime binary hash equality separated from runtime package closure. |
+| D08-09 | PASS local | Browser lab `--clearenv`, explicit `cmd.Env`, minimal sanitized fixture `/etc`, runner/child synthetic marker absence and host `/etc` probe; test evidence under candidate/applied browser-lab-test; missing target availability test; page zoom/target VDI explicitly unqualified. |
+| D08-10 | BLOCKED (decision pending) | Official Go 1.26.12 release/security metadata and download checksum verified; pin inventory recorded; pins intentionally unchanged pending maintainer approval; govulncheck exit 3 known advisories; not a clean scan. |
+| D08-11 | PARTIAL (open policy) | D05 T27 request-ID field policy explicitly retained as open policy decision; current redaction/replay/metrics regressions pass; no unapproved audit/public contract changes. |
+| D08-12 | BLOCKED / PARTIAL | Govulncheck exit 3 findings recorded; CodeQL exact-SHA runs 0/disabled_inactivity, alerts API 401; all approved scanner binaries/databases absent; no clean-scan or CodeQL claim. |
+| D08-13 | PASS local | Final candidate/applied snapshot/host/container safety builds and tests; owned native/lab/Supervisor/private-netns/browser synthetic regressions; native arm64/target VDI/page zoom explicitly not qualified. |
+| D08-14 | PASS (read-only) | CROWler assessment above and `CROWLER-READONLY-ASSESSMENT.md`; exact branch SHAs, source citations, trust boundaries, incompatible defaults and approval prerequisites; no implementation. |
+| D08-15 | PASS | Final candidate/applied `go test -count=1 -v ./...`, race, CGO-free, vet/CGO0 vet, build, autobuild, module verify/tidy, staticcheck, shellcheck, focused/race repetitions; exact counts/logs in `D08-REPORT.md` and applied evidence. |
+| D08-16 | PASS local / publication pending | One final incremental patch from exact `e728cd`, apply-check/fresh clone application, changed-file mode/hash/tree equality, applied-tree validation, original checkout unchanged; successor CI/maintainer publication pending; STOP before any later milestone. |

@@ -767,24 +767,38 @@ func writeFakeDocker(t *testing.T, dir string) string {
 	script := `#!/usr/bin/env bash
 set -u
 printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
-case "${1:-}" in
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  context)
+    [ "${1:-}" = "show" ] || exit 1
+    echo "default"
+    exit 0
+    ;;
   image)
-    target="${@: -1}"
-    if [ "${target:-}" = "${FAKE_IMAGE_TAG:-}" ] || [ "${target:-}" = "${FAKE_IMAGE_TAG:-}-build" ]; then
-      exit 1
-    fi
-    for ((i=1; i<=$#; i++)); do
-      if [ "${!i}" = "--format" ]; then
-        j=$((i+1))
-        fmt="${!j}"
-        case "$fmt" in
-          *Os*Architecture*) echo "linux/amd64"; exit 0 ;;
-          *RepoDigests*) echo '["alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"]'; exit 0 ;;
-          *Config*) echo '{}'; exit 0 ;;
-          *) echo "sha256:0000000000000000000000000000000000000000000000000000000000000000"; exit 0 ;;
-        esac
-      fi
+    sub="${1:-}"; shift || true
+    [ "$sub" = "inspect" ] || exit 1
+    fmt=""; target=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --format) fmt="${2:-}"; shift 2 ;;
+        --format=*) fmt="${1#--format=}"; shift ;;
+        --*) shift ;;
+        *) target="$1"; shift ;;
+      esac
     done
+    base_id="sha256:3ea06e4cb95e726ea6c6cc4377570ac4c4050d78710004cbd631ca809daf7e8e"
+    case "$target" in
+      "$FAKE_IMAGE_TAG"|"$FAKE_IMAGE_TAG-build")
+        echo "Error response from daemon: No such image: $target:latest" >&2
+        exit 1
+        ;;
+    esac
+    case "$fmt" in
+      *'.Id'*) echo "$base_id" ;;
+      *Os*Architecture*) echo "linux/amd64" ;;
+      *RepoDigests*) echo '["alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"]' ;;
+      *) echo "$base_id" ;;
+    esac
     exit 0
     ;;
   build)
@@ -798,11 +812,11 @@ case "${1:-}" in
     fi
     exit 0
     ;;
-  rmi|run)
+  rmi|run|rm|create|export|tag|history)
     exit 0
     ;;
   *)
-    exit 0
+    exit 1
     ;;
 esac
 `
@@ -829,9 +843,10 @@ func TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt(t *testing.T) {
 		dockerLog := filepath.Join(t.TempDir(), "docker.log")
 		contextLog := filepath.Join(t.TempDir(), "context.log")
 		outDir := filepath.Join(t.TempDir(), "container-out")
+		tag := uniqueContainerTestTag(t, "d06r-fake-tag")
 		cmd := exec.Command(filepath.Join(fixture.repo, "deploy", "build-container.sh"),
 			"--expected-rev", fixture.rev,
-			"--image-tag", "d06r-fake-tag",
+			"--image-tag", tag,
 			"--output-dir", outDir,
 			"--candidate-patch", sensitivePatch,
 		)
@@ -839,7 +854,7 @@ func TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt(t *testing.T) {
 			"PATH="+fakeBin+":"+os.Getenv("PATH"),
 			"FAKE_DOCKER_LOG="+dockerLog,
 			"FAKE_CONTEXT_LOG="+contextLog,
-			"FAKE_IMAGE_TAG=d06r-fake-tag",
+			"FAKE_IMAGE_TAG="+tag,
 		)
 		output, err := cmd.CombinedOutput()
 		if err == nil || !strings.Contains(string(output), "sensitive-looking file name") {
@@ -863,16 +878,17 @@ func TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt(t *testing.T) {
 		dockerLog := filepath.Join(t.TempDir(), "docker.log")
 		contextLog := filepath.Join(t.TempDir(), "context.log")
 		outDir := filepath.Join(t.TempDir(), "container-out")
+		tag := uniqueContainerTestTag(t, "d06r-fake-tag")
 		cmd := exec.Command(filepath.Join(fixture.repo, "deploy", "build-container.sh"),
 			"--expected-rev", fixture.rev,
-			"--image-tag", "d06r-fake-tag",
+			"--image-tag", tag,
 			"--output-dir", outDir,
 		)
 		cmd.Env = append(os.Environ(),
 			"PATH="+fakeBin+":"+os.Getenv("PATH"),
 			"FAKE_DOCKER_LOG="+dockerLog,
 			"FAKE_CONTEXT_LOG="+contextLog,
-			"FAKE_IMAGE_TAG=d06r-fake-tag",
+			"FAKE_IMAGE_TAG="+tag,
 			"FAKE_DOCKER_BUILD_FAIL=1",
 		)
 		output, err := cmd.CombinedOutput()
@@ -901,8 +917,12 @@ func TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read docker log: %v", err)
 		}
-		if !strings.Contains(string(logData), "build ") || !strings.Contains(string(logData), "rmi -f d06r-fake-tag d06r-fake-tag-build") {
-			t.Fatalf("expected build and owned-tag cleanup in docker log:\n%s", logData)
+		if !strings.Contains(string(logData), "build ") || strings.Contains(string(logData), "rmi ") || strings.Contains(string(logData), "tag ") {
+			t.Fatalf("expected build attempt and no forced removal/publication in docker log:\n%s", logData)
+		}
+		failedData, readErr := os.ReadFile(filepath.Join(outDir, "FAILED"))
+		if readErr != nil || !strings.Contains(string(failedData), "failed") {
+			t.Fatalf("failed marker content = %q, %v", failedData, readErr)
 		}
 	})
 
@@ -911,13 +931,14 @@ func TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt(t *testing.T) {
 		fakeBin := t.TempDir()
 		// Fake docker answers image inspect for every query, simulating an
 		// already-owned tag and base images being present.
-		script := "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\nexit 0\n"
+		script := "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\nif [ \"${1:-}\" = context ]; then echo default; fi\nexit 0\n"
 		writeFixtureFile(t, filepath.Join(fakeBin, "docker"), script, 0o755)
 		dockerLog := filepath.Join(t.TempDir(), "docker.log")
 		outDir := filepath.Join(t.TempDir(), "container-out")
+		tag := uniqueContainerTestTag(t, "d06r-existing-tag")
 		cmd := exec.Command(filepath.Join(fixture.repo, "deploy", "build-container.sh"),
 			"--expected-rev", fixture.rev,
-			"--image-tag", "d06r-existing-tag",
+			"--image-tag", tag,
 			"--output-dir", outDir,
 		)
 		cmd.Env = append(os.Environ(),

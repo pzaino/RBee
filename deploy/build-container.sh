@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# D06-R/D07 build and smoke the standalone linux/amd64 RBee runtime image from
-# an exact verified source snapshot. Uses the pinned supported Alpine 3.24
+# D06-R/D07/D08 build and smoke the standalone linux/amd64 RBee runtime image
+# from an exact verified source snapshot. Uses the pinned supported Alpine 3.24
 # amd64 base digest and a bounded source context assembled only from that
-# snapshot.
+# snapshot. Builds consume immutable image IDs written by --iidfile; the
+# caller-chosen final tag is published only after all checks pass.
 set -euo pipefail
 
 BASE_IMAGE="alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"
@@ -16,11 +17,19 @@ usage() {
 usage: deploy/build-container.sh --expected-rev SHA --image-tag NAME --output-dir DIR [--candidate-patch FILE]
 
 Builds and smokes the linux/amd64 RBee container image from an exact verified
-source snapshot. Requires Docker, flock, the immutable Alpine 3.24.4 amd64 base
-image digest present locally, and outbound HTTPS to fetch the checksum-verified
-official Go 1.26.11 archive during the build stage. --candidate-patch is applied
-once to the clean expected revision snapshot; caller worktree changes are never
-used.
+source snapshot. Requires Docker (default local context), flock, tar, the
+immutable Alpine 3.24.4 amd64 base image digest present locally, and outbound
+HTTPS to fetch the checksum-verified official Go 1.26.11 archive during the
+build stage. --candidate-patch is applied once to the clean expected revision
+snapshot; caller worktree changes are never used.
+
+Coordination model: one trusted operator UID using the default local Docker
+daemon. Image-tag locks are advisory cooperative flock locks in a fixed
+per-UID directory independent of TMPDIR. DOCKER_HOST, DOCKER_CONTEXT and
+non-default Docker contexts are refused; multiple users sharing one daemon or
+multiple hosts require an isolated daemon per operator. A failed build never
+force-removes unverified image objects; it records created immutable IDs in
+FAILED for operator review.
 EOF
 }
 
@@ -55,6 +64,7 @@ done
 command -v docker >/dev/null 2>&1 || die "docker is required"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 command -v flock >/dev/null 2>&1 || die "flock is required for exclusive image-tag ownership"
+command -v tar >/dev/null 2>&1 || die "tar is required for rootfs inventory"
 raw_output_dir="$output_dir"
 [ ! -L "$raw_output_dir" ] || die "output directory must not be a symlink"
 output_dir="$(realpath -m -- "$raw_output_dir")"
@@ -67,27 +77,71 @@ fi
 [ "$go_tarball_sha256" = "$GO_TARBALL_SHA256_DEFAULT" ] || die "Go archive hash override is not permitted without updating and reviewing the recipe"
 [ "$go_tarball_url" = "$GO_TARBALL_URL_DEFAULT" ] || die "Go archive URL override is not permitted without updating and reviewing the recipe"
 
+# Only the default local Docker daemon participates in the per-tag advisory
+# lock namespace. Refuse remote/alternate daemon selection explicitly rather
+# than pretending that a local flock coordinates another host or daemon.
+if [ -n "${DOCKER_HOST:-}" ]; then
+  die "DOCKER_HOST is not supported by the cooperative local-daemon lock model"
+fi
+if [ -n "${DOCKER_CONTEXT:-}" ]; then
+  die "DOCKER_CONTEXT is not supported by the cooperative local-daemon lock model"
+fi
+
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/rbee-container.XXXXXX")"
 chmod 700 -- "$work_dir"
+invocation_id="d08-$$-${work_dir##*.}"
+[[ "$invocation_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid generated invocation identifier"
+
 output_created=0
-build_attempted=0
 success=0
-inspect_container=""
+build_stage_id=""
+runtime_id=""
+tag_publish_attempted=0
+inspect_container_id=""
+inspect_container_created=0
+rootfs_container_record=""
+
+validate_image_id() {
+  local value="$1" label="$2"
+  if [[ ! "$value" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    die "$label returned invalid canonical immutable image ID"
+  fi
+}
+
+validate_container_id() {
+  local value="$1" label="$2"
+  if [[ ! "$value" =~ ^[0-9a-f]{64}$ ]]; then
+    die "$label returned invalid canonical container ID"
+  fi
+}
+
 cleanup() {
   local rc=$?
-  if [ -n "${inspect_container:-}" ]; then
-    docker rm -f "$inspect_container" >/dev/null 2>&1 || true
+  set +e
+  if [ -n "${inspect_container_id:-}" ] && [ "${inspect_container_created:-0}" -eq 1 ]; then
+    docker rm -f "$inspect_container_id" >/dev/null 2>&1
+    inspect_container_created=0
   fi
   if [ "$success" -ne 1 ]; then
-    if [ "$output_created" -eq 1 ] && [ -d "$output_dir" ]; then
-      rm -f -- "$output_dir/container-manifest.txt"
-      echo "failed" > "$output_dir/FAILED" 2>/dev/null || true
+    if [ "${tag_publish_attempted:-0}" -eq 1 ] && [ -n "${runtime_id:-}" ] && [ -n "${image_tag:-}" ]; then
+      local current_tag_id
+      current_tag_id="$(docker image inspect --format '{{.Id}}' "$image_tag" 2>/dev/null)"
+      if [ "$current_tag_id" = "$runtime_id" ]; then
+        # The final tag was verified absent before publication. Remove only
+        # this tag when it still resolves to our immutable runtime image; never
+        # force-remove the underlying image or any retagged/unrelated target.
+        docker rmi "$image_tag" >/dev/null 2>&1
+      fi
     fi
-    if [ "$build_attempted" -eq 1 ]; then
-      # Remove only the two uniquely owned tags checked absent while this
-      # invocation held the exclusive per-tag lock. Unrelated images are never
-      # touched.
-      docker rmi -f "$image_tag" "${image_tag}-build" >/dev/null 2>&1 || true
+    if [ "${output_created:-0}" -eq 1 ] && [ -d "${output_dir:-}" ]; then
+      rm -f -- "$output_dir/container-manifest.txt" "$output_dir/container-manifest.txt.tmp"
+      {
+        echo "failed"
+        echo "invocation_id=$invocation_id"
+        [ -n "${build_stage_id:-}" ] && echo "build_stage_image_id=$build_stage_id"
+        [ -n "${runtime_id:-}" ] && echo "runtime_image_id=$runtime_id"
+        [ -n "${inspect_container_id:-}" ] && echo "inspection_container_id=$inspect_container_id"
+      } >> "$output_dir/FAILED" 2>/dev/null
     fi
   fi
   if [ -n "${work_dir:-}" ] && [ -d "$work_dir" ]; then
@@ -123,76 +177,154 @@ if [ -z "$expected_build" ] || [ -z "$expected_runtime" ]; then
   die "package lock file is missing sections"
 fi
 
-# Acquire exclusive ownership of this caller-chosen image tag before touching
-# Docker metadata. The lock releases automatically when this process exits, so
-# another invocation cannot race tag inspection, build or failure cleanup.
-lock_root="${TMPDIR:-/tmp}/rbee-container-tag-locks"
+# Acquire advisory ownership of the caller-chosen final tag in a common
+# per-operator directory independent of caller TMPDIR before any Docker
+# metadata access. No predictable "-build" tag is created or touched.
+lock_root="/tmp/rbee-container-build-locks-$(id -u)"
 if [ -L "$lock_root" ]; then
   die "image tag lock directory must not be a symlink"
 fi
-case "${lock_root}/" in
-  "${repo_root}/"*) die "image tag lock directory must be outside the source tree" ;;
-esac
 if [ ! -e "$lock_root" ]; then
-  mkdir -m 700 -- "$lock_root" || die "failed to create image tag lock directory"
+  mkdir -m 700 -- "$lock_root" 2>/dev/null || true
 fi
-[ -d "$lock_root" ] || die "image tag lock path is not a directory"
+if [ -L "$lock_root" ] || [ ! -d "$lock_root" ]; then
+  die "image tag lock directory is not a valid directory"
+fi
 [ "$(stat -c '%u' "$lock_root")" = "$(id -u)" ] || die "image tag lock directory must be owned by the invoking user"
 if [ $((8#$(stat -c '%a' "$lock_root") & 8#077)) -ne 0 ]; then
   die "image tag lock directory must be owner-only"
 fi
 lock_path="$lock_root/${image_tag}.lock"
-exec 9>"$lock_path" || die "failed to open image tag lock"
+if [ -L "$lock_path" ]; then
+  die "image tag lock file must not be a symlink"
+fi
+if [ -e "$lock_path" ] && [ ! -f "$lock_path" ]; then
+  die "image tag lock path must be a regular file"
+fi
+exec 9>>"$lock_path" || die "failed to open image tag lock"
+if [ -L "$lock_path" ] || [ ! -f "$lock_path" ]; then
+  die "image tag lock path changed during open"
+fi
 if ! flock -n 9; then
   die "image tag is already locked by another build invocation: $image_tag"
 fi
 
-if docker image inspect "$image_tag" >/dev/null 2>&1; then
-  die "image tag already exists; use a new owned tag: $image_tag"
-fi
-if docker image inspect "${image_tag}-build" >/dev/null 2>&1; then
-  die "build stage tag already exists; use a new owned tag: ${image_tag}-build"
-fi
-for image in "$BASE_IMAGE" "$RUNTIME_IMAGE"; do
-  docker image inspect "$image" >/dev/null 2>&1 || die "immutable base image is not present locally: $image (pull that exact digest first)"
-  arch="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
-  [ "$arch" = "linux/amd64" ] || die "base image $image must resolve to linux/amd64 (got $arch)"
-  if ! docker image inspect --format '{{json .RepoDigests}}' "$image" | grep -q "$image"; then
-    die "local image reference does not record required digest: $image"
+context_name="$(docker context show 2>/dev/null)" || die "failed to verify active Docker context"
+[ "$context_name" = "default" ] || die "unsupported Docker context '$context_name': use the default local Docker daemon"
+
+check_tag_absent() {
+  local phase="$1"
+  local err="$work_dir/tag-inspect.err"
+  local out rc
+  set +e
+  out="$(docker image inspect --format '{{.Id}}' "$image_tag" 2>"$err")"
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    die "image tag already exists${phase}: $image_tag (id=$out)"
   fi
+  if [ "$rc" -eq 1 ] && grep -q '^Error response from daemon: No such image:' "$err"; then
+    return 0
+  fi
+  die "unable to determine whether image tag exists${phase} (inspect exit $rc)"
+}
+
+check_tag_absent "; use a new owned tag"
+
+image_id_ref=""
+for image in "$BASE_IMAGE" "$RUNTIME_IMAGE"; do
+  image_id_ref="$(docker image inspect --format '{{.Id}}' "$image")" || die "immutable base image is not present locally: $image (pull that exact digest first)"
+  validate_image_id "$image_id_ref" "base image $image"
+  arch="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" || die "failed to inspect base image architecture: $image"
+  [ "$arch" = "linux/amd64" ] || die "base image $image must resolve to linux/amd64 (got $arch)"
+  repo_digests="$(docker image inspect --format '{{json .RepoDigests}}' "$image")" || die "failed to inspect base image digests: $image"
+  grep -Fq -- "\"$image\"" <<< "$repo_digests" || die "local image reference does not record required digest: $image"
 done
+base_id="$(docker image inspect --format '{{.Id}}' "$BASE_IMAGE")" || die "failed to inspect base image ID"
+runtime_base_id="$(docker image inspect --format '{{.Id}}' "$RUNTIME_IMAGE")" || die "failed to inspect runtime base image ID"
+validate_image_id "$base_id" "base image"
+validate_image_id "$runtime_base_id" "runtime base image"
 
 mkdir -p -- "$output_dir"
 output_created=1
 
+build_labels=(
+  --label "rbee.container.invocation=$invocation_id"
+  --label "rbee.container.source_manifest_sha256=$source_manifest_sha"
+  --label "rbee.container.context_manifest_sha256=$context_manifest_sha"
+  --label "rbee.container.patch_sha256=$patch_sha"
+  --label "rbee.container.base_image=$BASE_IMAGE"
+)
 build_args=(
   --build-arg "BASE_IMAGE=$BASE_IMAGE"
   --build-arg "RUNTIME_IMAGE=$RUNTIME_IMAGE"
   --build-arg "GO_TARBALL_URL=$go_tarball_url"
   --build-arg "GO_TARBALL_SHA256=$go_tarball_sha256"
 )
-build_attempted=1
-if ! docker build --pull=false --platform linux/amd64 "${build_args[@]}" --target build -t "${image_tag}-build" -f "$context_dir/deploy/Dockerfile" "$context_dir" > "$output_dir/build-stage.log" 2>&1; then
+
+build_stage_idfile="$work_dir/build-stage.iid"
+runtime_idfile="$work_dir/runtime.iid"
+if ! docker build --pull=false --platform linux/amd64 --iidfile "$build_stage_idfile" "${build_labels[@]}" "${build_args[@]}" --target build -f "$context_dir/deploy/Dockerfile" "$context_dir" > "$output_dir/build-stage.log" 2>&1; then
   echo "container build stage failed" >&2
   tail -80 "$output_dir/build-stage.log" >&2
   exit 1
 fi
-if ! docker build --pull=false --platform linux/amd64 "${build_args[@]}" --target runtime -t "$image_tag" -f "$context_dir/deploy/Dockerfile" "$context_dir" > "$output_dir/runtime-stage.log" 2>&1; then
+if [ ! -f "$build_stage_idfile" ] || [ -L "$build_stage_idfile" ]; then
+  die "build stage did not write a regular iidfile"
+fi
+build_stage_id="$(tr -d '\r\n' < "$build_stage_idfile")"
+validate_image_id "$build_stage_id" "build stage"
+
+if ! docker build --pull=false --platform linux/amd64 --iidfile "$runtime_idfile" "${build_labels[@]}" "${build_args[@]}" --target runtime -f "$context_dir/deploy/Dockerfile" "$context_dir" > "$output_dir/runtime-stage.log" 2>&1; then
   echo "container runtime stage failed" >&2
   tail -80 "$output_dir/runtime-stage.log" >&2
   exit 1
 fi
+if [ ! -f "$runtime_idfile" ] || [ -L "$runtime_idfile" ]; then
+  die "runtime stage did not write a regular iidfile"
+fi
+runtime_id="$(tr -d '\r\n' < "$runtime_idfile")"
+validate_image_id "$runtime_id" "runtime stage"
 
-base_arch="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$BASE_IMAGE")"
-base_id="$(docker image inspect --format '{{.Id}}' "$BASE_IMAGE")"
+verify_built_image() {
+  local id="$1" label="$2" resolved
+  resolved="$(docker image inspect --format '{{.Id}}' "$id")" || die "failed to inspect $label by immutable ID"
+  validate_image_id "$resolved" "$label inspection"
+  [ "$resolved" = "$id" ] || die "$label immutable image ID mismatch"
+}
 
-docker run --rm --network none --entrypoint /bin/sh "${image_tag}-build" -c 'apk info -v | sort' > "$output_dir/build-packages.txt"
-docker run --rm --network none --entrypoint /bin/sh "$image_tag" -c 'apk info -v | sort' > "$output_dir/runtime-packages.txt"
-docker run --rm --network none --entrypoint /bin/sh "${image_tag}-build" -c 'cat /etc/apk/repositories' > "$output_dir/build-repositories.txt"
-docker run --rm --network none --entrypoint /bin/sh "$image_tag" -c 'cat /etc/apk/repositories' > "$output_dir/runtime-repositories.txt"
+verify_image_label() {
+  local image="$1" key="$2" want="$3" got
+  got="$(docker image inspect --format '{{index .Config.Labels "'"$key"'"}}' "$image")" || die "failed to inspect image label $key"
+  [ "$got" = "$want" ] || die "image label $key mismatch"
+}
+
+verify_built_image "$build_stage_id" "build-stage image"
+verify_built_image "$runtime_id" "runtime image"
+for image in "$build_stage_id" "$runtime_id"; do
+  verify_image_label "$image" "rbee.container.invocation" "$invocation_id"
+  verify_image_label "$image" "rbee.container.source_manifest_sha256" "$source_manifest_sha"
+  verify_image_label "$image" "rbee.container.context_manifest_sha256" "$context_manifest_sha"
+  verify_image_label "$image" "rbee.container.patch_sha256" "$patch_sha"
+  verify_image_label "$image" "rbee.container.base_image" "$BASE_IMAGE"
+done
+
+# All package/repository inspection and smoke operations address immutable
+# image IDs, never mutable tags.
+docker run --rm --network none --entrypoint /bin/sh "$build_stage_id" -c 'apk info -v | sort' > "$output_dir/build-packages.txt"
+docker run --rm --network none --entrypoint /bin/sh "$runtime_id" -c 'apk info -v | sort' > "$output_dir/runtime-packages.txt"
+docker run --rm --network none --entrypoint /bin/sh "$build_stage_id" -c 'cat /etc/apk/repositories' > "$output_dir/build-repositories.txt"
+docker run --rm --network none --entrypoint /bin/sh "$runtime_id" -c 'cat /etc/apk/repositories' > "$output_dir/runtime-repositories.txt"
+expected_repositories="$work_dir/expected-repositories.txt"
+printf '%s\n' \
+  'https://dl-cdn.alpinelinux.org/alpine/v3.24/main' \
+  'https://dl-cdn.alpinelinux.org/alpine/v3.24/community' > "$expected_repositories"
 for repo_file in "$output_dir/build-repositories.txt" "$output_dir/runtime-repositories.txt"; do
-  grep -qx 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main' "$repo_file" || die "unexpected APK main repository in $repo_file"
-  grep -qx 'https://dl-cdn.alpinelinux.org/alpine/v3.24/community' "$repo_file" || die "unexpected APK community repository in $repo_file"
+  if ! cmp -s -- "$expected_repositories" "$repo_file"; then
+    echo "unexpected APK repository set in $repo_file" >&2
+    diff -u -- "$expected_repositories" "$repo_file" >&2 || true
+    exit 1
+  fi
 done
 if [ "$(cat "$output_dir/build-packages.txt")" != "$expected_build" ]; then
   echo "build-stage package lock mismatch" >&2
@@ -205,24 +337,19 @@ if [ "$(cat "$output_dir/runtime-packages.txt")" != "$expected_runtime" ]; then
   exit 1
 fi
 
-image_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to inspect built image ID"
-image_arch="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_tag")" || die "failed to inspect built image architecture"
-user_value="$(docker image inspect --format '{{.Config.User}}' "$image_tag")" || die "failed to inspect built image user"
-entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' "$image_tag")" || die "failed to inspect built image entrypoint"
-docker image inspect --format '{{json .Config}}' "$image_tag" > "$output_dir/image-config.json" || die "failed to capture built image config"
-docker image inspect "$image_tag" > "$output_dir/image-inspect.json" || die "failed to capture built image metadata"
-docker history --no-trunc --format '{{json .}}' "$image_tag" > "$output_dir/image-history.json" || die "failed to capture built image history"
-if grep -q '"ExposedPorts"' "$output_dir/image-config.json"; then
-  die "container image unexpectedly exposes ports"
-fi
+image_arch="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$runtime_id")" || die "failed to inspect built image architecture"
+user_value="$(docker image inspect --format '{{.Config.User}}' "$runtime_id")" || die "failed to inspect built image user"
+entrypoint="$(docker image inspect --format '{{json .Config.Entrypoint}}' "$runtime_id")" || die "failed to inspect built image entrypoint"
+exposed_ports_count="$(docker image inspect --format '{{len .Config.ExposedPorts}}' "$runtime_id")" || die "failed to inspect built image exposed ports"
+docker image inspect --format '{{json .Config}}' "$runtime_id" > "$output_dir/image-config.json" || die "failed to capture built image config"
+docker image inspect "$runtime_id" > "$output_dir/image-inspect.json" || die "failed to capture built image metadata"
+docker history --no-trunc --format '{{json .}}' "$runtime_id" > "$output_dir/image-history.json" || die "failed to capture built image history"
+[ "$exposed_ports_count" = "0" ] || die "container image unexpectedly exposes ports"
 [ "$image_arch" = "linux/amd64" ] || die "built image is not linux/amd64: $image_arch"
 [ "$user_value" = "10001:10001" ] || die "built image user is not 10001:10001: $user_value"
-case "$entrypoint" in
-  *"/opt/rbee/bin/rbee-deploy"*) ;;
-  *) die "built image entrypoint does not select rbee-deploy: $entrypoint" ;;
-esac
+[ "$entrypoint" = '["/opt/rbee/bin/rbee-deploy"]' ] || die "built image entrypoint does not exactly match the recipe: $entrypoint"
 
-docker run --rm --network none --entrypoint /bin/sh "$image_tag" -c '
+docker run --rm --network none --entrypoint /bin/sh "$runtime_id" -c '
   set -eu
   test "$(id -u)" = 10001
   test "$(id -g)" = 10001
@@ -238,7 +365,7 @@ docker run --rm --network none --entrypoint /bin/sh "$image_tag" -c '
 # unrelated failures are never classified as expected application refusal.
 expected_negative_diag="launch failed: DISPLAY environment variable is required"
 negative_rc=0
-docker run --rm --network none --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev --tmpfs /run/rbee:rw,noexec,nosuid,nodev "$image_tag" \
+docker run --rm --network none --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev --tmpfs /run/rbee:rw,noexec,nosuid,nodev "$runtime_id" \
   launch -binary /opt/rbee/bin/rbee -config /etc/rbee/config.json -lock-dir /run/rbee/locks > "$output_dir/smoke-failclosed.log" 2>&1 || negative_rc=$?
 [ "$negative_rc" -eq 1 ] || die "container negative smoke expected RBee helper exit 1, got $negative_rc"
 [ "$(wc -c < "$output_dir/smoke-failclosed.log")" -le 4096 ] || die "container negative smoke diagnostic exceeds bounded size"
@@ -250,7 +377,7 @@ negative_text="$(cat "$output_dir/smoke-failclosed.log")"
 # path. This remains distinct from the helper display/config preflight above.
 config_negative_rc=0
 docker run --rm --network none --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev \
-  --entrypoint /opt/rbee/bin/rbee "$image_tag" -config /etc/rbee/missing.json > "$output_dir/smoke-config-failclosed.log" 2>&1 || config_negative_rc=$?
+  --entrypoint /opt/rbee/bin/rbee "$runtime_id" -config /etc/rbee/missing.json > "$output_dir/smoke-config-failclosed.log" 2>&1 || config_negative_rc=$?
 [ "$config_negative_rc" -eq 1 ] || die "container missing-config smoke expected RBee exit 1, got $config_negative_rc"
 [ "$(wc -c < "$output_dir/smoke-config-failclosed.log")" -le 4096 ] || die "container missing-config diagnostic exceeds bounded size"
 config_negative_text="$(cat "$output_dir/smoke-config-failclosed.log")"
@@ -262,7 +389,7 @@ esac
 
 # Separate invalid-profile material refusal created only in disposable tmpfs.
 profile_negative_rc=0
-docker run --rm --network none --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev --entrypoint /bin/sh "$image_tag" -c '
+docker run --rm --network none --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev --entrypoint /bin/sh "$runtime_id" -c '
   set -eu
   printf "%s\n" "{\"security\":{\"mode\":\"mtls\"},\"desktop\":{\"id\":\"isolated-vdi\"}}" > /tmp/rbee-invalid.json
   chmod 600 /tmp/rbee-invalid.json
@@ -277,22 +404,41 @@ case "$profile_negative_text" in
   *) die "container invalid-profile smoke produced an unexpected diagnostic" ;;
 esac
 
-after_smoke_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to re-inspect built image ID after smoke"
-[ "$after_smoke_id" = "$image_id" ] || die "built image identity changed during smoke checks"
+verify_built_image "$runtime_id" "runtime image after smoke checks"
 
 # Export the merged image filesystem of a disposable never-started container
 # owned by this invocation. This includes /root and avoids unprivileged in-image
 # traversal errors or elevated capabilities; it is a metadata inventory, not a
 # vulnerability/secret scan or host mount exposure.
-inspect_container="$(docker create --network none "$image_tag")" || die "failed to create disposable inventory container"
-if ! docker export "$inspect_container" | tar --numeric-owner -tvf - | LC_ALL=C sort > "$output_dir/rootfs-inventory.txt"; then
+inspect_name="rbee-d08-inspect-${invocation_id}"
+inspect_container_id="$(docker create --name "$inspect_name" --network none "$runtime_id")" || die "failed to create disposable inventory container"
+validate_container_id "$inspect_container_id" "inventory container creation"
+inspect_container_created=1
+container_image="$(docker container inspect --format '{{.Image}}' "$inspect_container_id")" || die "failed to inspect disposable inventory container"
+[ "$container_image" = "$runtime_id" ] || die "disposable inventory container image mismatch"
+if ! docker export "$inspect_container_id" | tar --numeric-owner -tvf - | LC_ALL=C sort > "$output_dir/rootfs-inventory.txt"; then
   die "failed to export built image rootfs inventory"
 fi
+[ -s "$output_dir/rootfs-inventory.txt" ] || die "built image rootfs inventory is empty"
+rootfs_container_record="$inspect_container_id"
+docker rm "$inspect_container_id" >/dev/null || die "failed to remove disposable inventory container"
+inspect_container_created=0
+inspect_container_id=""
+
+check_tag_absent " during pre-publication check"
+if ! docker tag "$runtime_id" "$image_tag"; then
+  die "failed to publish image tag $image_tag"
+fi
+tag_publish_attempted=1
+published_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to inspect published image tag"
+validate_image_id "$published_id" "published tag inspection"
+[ "$published_id" = "$runtime_id" ] || die "published image tag resolves to an unexpected image ID"
 
 cp -- "$source_manifest" "$output_dir/source-manifest.txt"
 cp -- "$context_manifest" "$output_dir/context-manifest.txt"
-cat > "$output_dir/container-manifest.txt" <<EOF
-schema_version=4
+manifest_tmp="$output_dir/container-manifest.txt.tmp"
+cat > "$manifest_tmp" <<EOF
+schema_version=5
 source_base_rev=$expected_rev
 build_mode=$build_mode
 candidate_patch_sha256=$patch_sha
@@ -302,9 +448,13 @@ context_manifest_sha256=$context_manifest_sha
 context_files=$context_file_count
 base_image=$BASE_IMAGE
 base_image_release=$BASE_IMAGE_RELEASE
-base_image_platform=$base_arch
+base_image_platform=linux/amd64
 base_image_id=$base_id
 runtime_image=$RUNTIME_IMAGE
+runtime_base_image_id=$runtime_base_id
+build_stage_image_id=$build_stage_id
+runtime_image_id=$runtime_id
+build_invocation_id=$invocation_id
 go_toolchain=go1.26.11
 go_toolchain_url=$go_tarball_url
 go_toolchain_sha256=$go_tarball_sha256
@@ -320,8 +470,10 @@ cgo_enabled=1
 buildvcs=false
 docker_pull=false
 docker_platform=linux/amd64
+concurrency_scope=single-operator-uid-default-local-docker-context-cooperative-flock
 image_tag=$image_tag
-image_id=$image_id
+image_id=$runtime_id
+published_tag_id=$published_id
 image_platform=$image_arch
 image_user=$user_value
 image_entrypoint=$entrypoint
@@ -335,11 +487,14 @@ smoke_config_diagnostic=config_open_failed
 smoke_profile_expected_exit=1
 smoke_profile_exit=$profile_negative_rc
 smoke_profile_diagnostic=invalid_security_profile_material
-smoke_image_id_after=$after_smoke_id
+smoke_image_id_after=$published_id
 image_config_sha256=$(sha256sum "$output_dir/image-config.json" | awk '{print $1}')
 image_inspect_sha256=$(sha256sum "$output_dir/image-inspect.json" | awk '{print $1}')
 image_history_sha256=$(sha256sum "$output_dir/image-history.json" | awk '{print $1}')
 rootfs_inventory_scope=merged_image_filesystem_tar_inventory_not_security_scan
+rootfs_inventory_source_image_id=$runtime_id
+rootfs_inventory_container_id=$rootfs_container_record
+rootfs_inventory_container_removed=true
 rootfs_inventory_sha256=$(sha256sum "$output_dir/rootfs-inventory.txt" | awk '{print $1}')
 rootfs_inventory_entries=$(wc -l < "$output_dir/rootfs-inventory.txt" | tr -d ' ')
 build_stage_log_sha256=$(sha256sum "$output_dir/build-stage.log" | awk '{print $1}')
@@ -354,7 +509,12 @@ smoke_config_failclosed_log_sha256=$(sha256sum "$output_dir/smoke-config-failclo
 smoke_profile_failclosed_log_sha256=$(sha256sum "$output_dir/smoke-profile-failclosed.log" | awk '{print $1}')
 include_package_lock_sha256=$(sha256sum "$lock_file" | awk '{print $1}')
 EOF
+
+final_tag_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to re-verify published image tag"
+validate_image_id "$final_tag_id" "published tag re-verification"
+[ "$final_tag_id" = "$runtime_id" ] || die "published image tag changed before receipt finalization"
+mv -f -- "$manifest_tmp" "$output_dir/container-manifest.txt"
 success=1
 trap - EXIT
-cleanup
-echo "container image built and smoke-checked: $image_tag id=$image_id"
+rm -rf -- "$work_dir"
+echo "container image built and smoke-checked: $image_tag id=$runtime_id build-stage-id=$build_stage_id"

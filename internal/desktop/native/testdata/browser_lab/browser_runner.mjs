@@ -11,6 +11,13 @@ import net from "node:net";
 import readline from "node:readline";
 import { spawn } from "node:child_process";
 
+// The launcher/bwrap may inject these two non-secret runtime variables even
+// under --clearenv. Remove them so the helper runs with exactly the sanctioned
+// allowlist from the start of its own logic; the browser child receives only
+// the explicit browserEnv() allowlist.
+delete process.env.NODE_VERSION;
+delete process.env.PWD;
+
 const CONTENT_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -47,6 +54,60 @@ function browserEnv() {
     DISPLAY: process.env.DISPLAY || "",
     XAUTHORITY: process.env.XAUTHORITY || "",
     LANG: "C.UTF-8",
+    TZ: "UTC",
+  };
+}
+
+function sortedKeys(keys) {
+  return keys.slice().sort();
+}
+
+function sameKeys(actual, expected) {
+  if (actual.length !== expected.length) return false;
+  for (let i = 0; i < actual.length; i++) {
+    if (actual[i] !== expected[i]) return false;
+  }
+  return true;
+}
+
+function readProcessEnvironment(pid, expectedKeys, markerName) {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/environ`, "utf8");
+    const entries = raw.split("\0").filter((entry) => entry.length > 0);
+    const keys = entries.map((entry) => {
+      const idx = entry.indexOf("=");
+      return idx >= 0 ? entry.slice(0, idx) : entry;
+    });
+    const markerPresent = markerName
+      ? entries.some((entry) => entry.startsWith(markerName + "="))
+      : false;
+    return {
+      readable: true,
+      exact: sameKeys(sortedKeys(keys), expectedKeys),
+      markerPresent,
+    };
+  } catch {
+    return { readable: false, exact: false, markerPresent: false };
+  }
+}
+
+function environmentProbe(cmd) {
+  const expectedKeys = sortedKeys(Array.isArray(cmd.envKeys) ? cmd.envKeys : []);
+  const markerName = typeof cmd.envMarkerName === "string" ? cmd.envMarkerName : "";
+  const runnerKeys = sortedKeys(Object.keys(process.env));
+  const runnerExact = expectedKeys.length > 0 && sameKeys(runnerKeys, expectedKeys);
+  const runnerMarkerPresent = markerName
+    ? Object.prototype.hasOwnProperty.call(process.env, markerName)
+    : false;
+  const child = state.child
+    ? readProcessEnvironment(state.child.pid, expectedKeys, markerName)
+    : { readable: false, exact: false, markerPresent: false };
+  return {
+    runnerEnvironmentExact: runnerExact,
+    runnerEnvironmentMarkerPresent: runnerMarkerPresent,
+    childEnvironmentReadable: child.readable,
+    childEnvironmentExact: child.exact,
+    childEnvironmentMarkerPresent: child.markerPresent,
   };
 }
 
@@ -449,6 +510,7 @@ async function initBrowser(cmd) {
   await evaluate("window.__fixture.reset()");
   const userAgent = await evaluate("navigator.userAgent");
   const pageURL = await evaluate("window.location.href");
+  const environmentState = environmentProbe(cmd);
   return {
     ok: true,
     browser: state.browser,
@@ -461,6 +523,7 @@ async function initBrowser(cmd) {
     managementReachable,
     secretAccessible,
     requests: state.requests.slice(),
+    ...environmentState,
   };
 }
 
@@ -535,7 +598,8 @@ async function handleCommand(cmd) {
       secretAccessible[secretPath] = fs.existsSync(secretPath);
     }
     const managementReachable = await tcpReachable(cmd.managementPort);
-    writeResponse({ ok: true, secretAccessible, managementReachable, requests: state.requests.slice(), outputTail: state.browserOutput.slice(-2000) });
+    const environmentState = environmentProbe(cmd);
+    writeResponse({ ok: true, secretAccessible, managementReachable, requests: state.requests.slice(), outputTail: state.browserOutput.slice(-2000), ...environmentState });
     return;
   }
   if (cmd.cmd === "close") {
