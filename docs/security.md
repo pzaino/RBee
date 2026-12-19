@@ -453,8 +453,15 @@ image ID after smoke. Build manifests (schema 3 host, schema 5 container; histor
 provenance records, not commit signatures or byte-identical-reproducibility
 proof; schema 5 container receipts record immutable build/runtime IDs, verified
 labels, final-tag publication and ownership-limited cleanup/no forced
-deletion; approved OS/image-secret scanners were unavailable in the authoring
-environment and are not replaced by grep/path checks. Local D07/D08 opt-in
+deletion, and all required evidence digests/counts are validated and
+re-verified before final tag/manifest publication, with complete receipt
+schema/field validation before the tag is created. Local D09/D10 release-qualified
+lab evidence additionally reconstructs the verified source via the canonical
+snapshot helper, checks receipt/evidence/working-tree parity and rejects extra
+Go/workspace/environment/helper files before building the driver in a
+controlled Go 1.26.12 environment; approved OS/image-secret scanners were
+unavailable in the authoring environment and are not replaced by grep/path
+checks. Local D07/D08 opt-in
 container-native and browser fixtures run on owned displays/namespaces without
 weakening network or host-mount policy, but are lab evidence rather than target
 VDI qualification; D08 browser lab helper/child use a cleared, explicit
@@ -697,13 +704,17 @@ cancellation retains its typed outcome.
   records as an explicit open policy decision relative to D05 T27 wording; no
   credential, payload, lease ID, focus token or raw backend error is logged.
   The D09 approved Go 1.26.12 patch upgrade resolves the known Go 1.26.11
-  standard-library advisory risk; current source/toolchain `govulncheck` exits
-  0 with no reachable vulnerabilities and is not a clean-scan claim for
+  standard-library advisory risk; D10 fresh source/toolchain `govulncheck`
+  exits 0 with no reachable vulnerabilities and is not a clean-scan claim for
   unavailable external scanners/CodeQL. The D05 T27 audit request-ID policy
   remains explicitly OPEN/PARTIAL; no raw-ID audit contract change is made
   without maintainer approval. RobotGo mid-CGO display loss can still terminate
   the process and requires supervisor reset; no in-process recovery or native
-  retry exists. Container builds now require the default local Docker
+  retry exists. Container builds require the default local Docker
   context/builder (rejecting environment/config selectors and non-default
-  effective driver/endpoint) and qualification evidence is bound to a validated
-  schema 5 receipt when release-qualified, with ad hoc runs labelled separately.
+  effective driver/endpoint); all receipt evidence digests/counts are checked
+  and re-verified before final tag/manifest publication and the complete schema
+  5 receipt is validated before tagging. Release-qualified qualification
+  evidence is bound to a verified snapshot-derived source/context/patch and
+  controlled driver build, with ad hoc runs labelled separately; source or
+  environment drift fails before Docker/cleanup.

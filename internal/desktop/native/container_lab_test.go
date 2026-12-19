@@ -240,34 +240,87 @@ func requireLabTagAbsent(runner containerLabDocker, tag, label string) error {
 	return fmt.Errorf("unable to determine whether %s tag %s exists (exit=%d): %s", label, tag, code, boundedLabText(stderr, 300))
 }
 
-func buildLabDriver(repoRoot, driverPath string) error {
+func buildLabDriver(repoRoot, driverPath string) (labDriverBuildInfo, error) {
+	info := labDriverBuildInfo{
+		Toolchain:      "go1.26.12",
+		GoWork:         "off",
+		GoEnv:          "off",
+		GoFlags:        "empty",
+		GoProxy:        "off",
+		GoSumDB:        "sum.golang.org",
+		CGOEnabled:     "0",
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		GOAMD64:        "v1",
+		ModuleVerified: "passed",
+	}
+	goEnv, err := prepareLabDriverGoEnvironment(repoRoot)
+	if err != nil {
+		return info, err
+	}
+	defer goEnv.cleanup()
 	ctx, cancel := context.WithTimeout(context.Background(), labDriverBuildTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", driverPath, "./internal/desktop/native/testdata/container_lab/driver")
-	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
-	stdout := &limitedLabBuffer{limit: labDriverBuildOutputLimit}
-	stderr := &limitedLabBuffer{limit: labDriverBuildOutputLimit}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	err := cmd.Run()
-	if err != nil {
+	runBounded := func(label string, args ...string) error {
+		cmd := exec.CommandContext(ctx, goEnv.goBinary, args...)
+		cmd.Dir = repoRoot
+		cmd.Env = goEnv.env
+		stdout := &limitedLabBuffer{limit: labDriverBuildOutputLimit}
+		stderr := &limitedLabBuffer{limit: labDriverBuildOutputLimit}
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		err := cmd.Run()
+		if err == nil {
+			return nil
+		}
 		output := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("build static container lab driver timed out after %s: %s", labDriverBuildTimeout, boundedLabText(output, 300))
+			return fmt.Errorf("%s timed out after %s: %s", label, labDriverBuildTimeout, boundedLabText(output, 300))
 		}
 		if errors.Is(ctx.Err(), context.Canceled) {
-			return fmt.Errorf("build static container lab driver canceled: %s", boundedLabText(output, 300))
+			return fmt.Errorf("%s canceled: %s", label, boundedLabText(output, 300))
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-				return fmt.Errorf("build static container lab driver terminated by signal %s: %s", status.Signal(), boundedLabText(output, 300))
+				return fmt.Errorf("%s terminated by signal %s: %s", label, status.Signal(), boundedLabText(output, 300))
 			}
 		}
-		return fmt.Errorf("build static container lab driver failed: %w: %s", err, boundedLabText(output, 300))
+		return fmt.Errorf("%s failed: %w: %s", label, err, boundedLabText(output, 300))
 	}
-	return nil
+	goModPath := filepath.Join(repoRoot, "go.mod")
+	goSumPath := filepath.Join(repoRoot, "go.sum")
+	modBefore, err := hashLabRegularFile(goModPath, labSourceManifestMaxBytes)
+	if err != nil {
+		return info, fmt.Errorf("hash lab driver module file: %w", err)
+	}
+	sumBefore, err := hashLabRegularFile(goSumPath, labSourceManifestMaxBytes)
+	if err != nil {
+		return info, fmt.Errorf("hash lab driver module sum file: %w", err)
+	}
+	if err := runBounded("verify lab driver module inputs", "mod", "verify"); err != nil {
+		info.ModuleVerified = "failed"
+		return info, err
+	}
+	if err := runBounded("build static container lab driver", "build", "-mod=readonly", "-buildvcs=false", "-trimpath", "-o", driverPath, "./internal/desktop/native/testdata/container_lab/driver"); err != nil {
+		return info, err
+	}
+	modAfter, err := hashLabRegularFile(goModPath, labSourceManifestMaxBytes)
+	if err != nil {
+		return info, fmt.Errorf("re-hash lab driver module file: %w", err)
+	}
+	sumAfter, err := hashLabRegularFile(goSumPath, labSourceManifestMaxBytes)
+	if err != nil {
+		return info, fmt.Errorf("re-hash lab driver module sum file: %w", err)
+	}
+	if modAfter != modBefore || sumAfter != sumBefore {
+		return info, fmt.Errorf("lab driver build changed module inputs")
+	}
+	driverInfo, err := os.Lstat(driverPath)
+	if err != nil || driverInfo.Mode()&os.ModeSymlink != 0 || !driverInfo.Mode().IsRegular() || driverInfo.Mode().Perm()&0o111 == 0 {
+		return info, fmt.Errorf("static container lab driver build did not produce a regular executable")
+	}
+	return info, nil
 }
 
 type labOwnedResources struct {
@@ -664,6 +717,7 @@ type containerLabOptions struct {
 	EvidenceDir       string
 	SourceManifest    string
 	ExpectedRuntimeID string
+	CandidatePatch    string
 }
 
 func runContainerLabQualification(repoRoot, runtimeRef, evidenceDir string, runner containerLabDocker) error {
@@ -674,23 +728,31 @@ func runContainerLabQualification(repoRoot, runtimeRef, evidenceDir string, runn
 }
 
 type labQualificationResult struct {
-	runtimeRef         string
-	runtimeID          string
-	derivedID          string
-	derivedTag         string
-	baseAlias          string
-	invocation         string
-	driverSum          string
-	runtimeHashOut     string
-	derivedHashOut     string
-	derivedPackagesOut string
-	positiveOut        string
-	negativeCode       int
-	negativeCombined   string
-	buildLog           string
-	runtimePackages    map[string]string
-	derivedPackages    map[string]string
-	additions          []string
+	runtimeRef                 string
+	runtimeID                  string
+	derivedID                  string
+	derivedTag                 string
+	baseAlias                  string
+	invocation                 string
+	driverSum                  string
+	runtimeHashOut             string
+	derivedHashOut             string
+	derivedPackagesOut         string
+	positiveOut                string
+	negativeCode               int
+	negativeCombined           string
+	buildLog                   string
+	runtimePackages            map[string]string
+	derivedPackages            map[string]string
+	additions                  []string
+	driverBuild                labDriverBuildInfo
+	sourceBinding              bool
+	verifiedSourceMode         string
+	verifiedSourcePatch        string
+	verifiedSourceManifestSHA  string
+	verifiedSourceContextSHA   string
+	verifiedSourceFiles        int
+	verifiedSourceContextFiles int
 }
 
 func runContainerLabQualificationWithOptions(repoRoot string, opts containerLabOptions, runner containerLabDocker) (retErr error) {
@@ -726,6 +788,7 @@ func runContainerLabQualificationWithOptions(repoRoot string, opts containerLabO
 	var receipt *labSourceReceipt
 	expectedRuntimeID := ""
 	manifestPath := strings.TrimSpace(opts.SourceManifest)
+	var verifiedSource *labVerifiedSource
 	if manifestPath != "" {
 		receipt, err = validateLabSourceReceipt(repoRoot, manifestPath, opts.ExpectedRuntimeID, runtimeRef)
 		if err != nil {
@@ -733,10 +796,43 @@ func runContainerLabQualificationWithOptions(repoRoot string, opts containerLabO
 			return retErr
 		}
 		expectedRuntimeID = receipt.ExpectedRuntimeID
+		verifiedSource, err = prepareVerifiedLabSource(repoRoot, receipt, opts.CandidatePatch)
+		if err != nil {
+			retErr = err
+			return retErr
+		}
+		defer verifiedSource.cleanup()
 	} else if strings.TrimSpace(opts.ExpectedRuntimeID) != "" {
 		retErr = fmt.Errorf("expected runtime image ID requires a source build manifest for release-qualified evidence")
 		return retErr
+	} else if strings.TrimSpace(opts.CandidatePatch) != "" {
+		retErr = fmt.Errorf("candidate patch requires a source build manifest for release-qualified evidence")
+		return retErr
 	}
+
+	driverBuildDir, err := os.MkdirTemp("", "rbee-d10-lab-driver-")
+	if err != nil {
+		retErr = fmt.Errorf("create private lab driver build output directory: %w", err)
+		return retErr
+	}
+	defer os.RemoveAll(driverBuildDir)
+	driverBuildPath := filepath.Join(driverBuildDir, "container-lab-driver")
+	driverBuildRoot := repoRoot
+	if verifiedSource != nil {
+		driverBuildRoot = verifiedSource.root
+	}
+	driverBuildInfo, err := buildLabDriver(driverBuildRoot, driverBuildPath)
+	if err != nil {
+		retErr = err
+		return retErr
+	}
+	driverBytes, err := os.ReadFile(driverBuildPath)
+	if err != nil {
+		retErr = fmt.Errorf("read lab driver: %w", err)
+		return retErr
+	}
+	driverSum := sha256.Sum256(driverBytes)
+	driverDigest := hex.EncodeToString(driverSum[:])
 
 	provenance, err := verifyLabDockerBackend(runner)
 	if err != nil {
@@ -829,12 +925,23 @@ func runContainerLabQualificationWithOptions(repoRoot string, opts containerLabO
 	}
 
 	result := labQualificationResult{
-		runtimeRef:   runtimeRef,
-		runtimeID:    runtimeID,
-		derivedTag:   owned.derivedTag,
-		baseAlias:    owned.baseAlias,
-		invocation:   invocation,
-		negativeCode: 1,
+		runtimeRef:    runtimeRef,
+		runtimeID:     runtimeID,
+		derivedTag:    owned.derivedTag,
+		baseAlias:     owned.baseAlias,
+		invocation:    invocation,
+		negativeCode:  1,
+		driverSum:     driverDigest,
+		driverBuild:   driverBuildInfo,
+		sourceBinding: verifiedSource != nil,
+	}
+	if verifiedSource != nil {
+		result.verifiedSourceMode = verifiedSource.mode
+		result.verifiedSourcePatch = verifiedSource.patchSHA
+		result.verifiedSourceManifestSHA = verifiedSource.sourceManifestSHA
+		result.verifiedSourceContextSHA = verifiedSource.contextManifestSHA
+		result.verifiedSourceFiles = verifiedSource.sourceFiles
+		result.verifiedSourceContextFiles = verifiedSource.contextFiles
 	}
 	run := func() error {
 		workDir, err := os.MkdirTemp("", "rbee-d08-lab-")
@@ -860,15 +967,12 @@ func runContainerLabQualificationWithOptions(repoRoot string, opts containerLabO
 		}
 
 		driverPath := filepath.Join(contextDir, "container-lab-driver")
-		if err := buildLabDriver(repoRoot, driverPath); err != nil {
-			return err
+		if err := os.WriteFile(driverPath, driverBytes, 0o755); err != nil {
+			return fmt.Errorf("write lab driver into context: %w", err)
 		}
-		driverBytes, err := os.ReadFile(driverPath)
-		if err != nil {
-			return fmt.Errorf("read lab driver: %w", err)
+		if err := os.Chmod(driverPath, 0o755); err != nil {
+			return fmt.Errorf("set lab driver context mode: %w", err)
 		}
-		driverSum := sha256.Sum256(driverBytes)
-		result.driverSum = hex.EncodeToString(driverSum[:])
 
 		dockerfilePath := filepath.Join(contextDir, "Dockerfile.lab")
 		if err := os.WriteFile(dockerfilePath, []byte(fmt.Sprintf(containerLabDockerfile, owned.baseAlias)), 0o600); err != nil {
@@ -1126,9 +1230,15 @@ func runContainerLabQualificationWithOptions(repoRoot string, opts containerLabO
 				"context_files=" + strconv.Itoa(receipt.ContextFiles),
 			}
 		}
-		manifest := fmt.Sprintf("runtime_image=%s\nruntime_image_id=%s\nderived_image=%s\nderived_image_id=%s\nbase_alias=%s\nlab_invocation=%s\nlab_driver_sha256=%s\nqualification_mode=%s\nrelease_receipt_verified=%t\nexpected_runtime_image_id=%s\ncleanup_verified=true\n",
+		manifest := fmt.Sprintf("runtime_image=%s\nruntime_image_id=%s\nderived_image=%s\nderived_image_id=%s\nbase_alias=%s\nlab_invocation=%s\nlab_driver_sha256=%s\nqualification_mode=%s\nrelease_receipt_verified=%t\nexpected_runtime_image_id=%s\nverified_source_binding=%t\ncleanup_verified=true\n",
 			result.runtimeRef, result.runtimeID, result.derivedTag, result.derivedID, result.baseAlias, result.invocation, result.driverSum,
-			mode, releaseVerified, expectedField)
+			mode, releaseVerified, expectedField, result.sourceBinding)
+		if result.sourceBinding {
+			manifest += fmt.Sprintf("verified_source_mode=%s\nverified_source_snapshot_manifest_sha256=%s\nverified_source_context_manifest_sha256=%s\nverified_source_tree_files=%d\nverified_context_files=%d\nverified_candidate_patch_sha256=%s\n",
+				result.verifiedSourceMode, result.verifiedSourceManifestSHA, result.verifiedSourceContextSHA,
+				result.verifiedSourceFiles, result.verifiedSourceContextFiles, result.verifiedSourcePatch)
+		}
+		manifest += strings.Join(formatLabDriverBuildInfo(result.driverBuild), "\n") + "\n"
 		manifest += strings.Join(receiptLines, "\n")
 		if len(receiptLines) > 0 {
 			manifest += "\n"
@@ -1173,7 +1283,14 @@ func runContainerLabQualificationWithOptions(repoRoot string, opts containerLabO
 				"candidate_patch_sha256=" + receipt.PatchSHA + "\n" +
 				"source_manifest_sha256=" + receipt.SourceManifestSHA + "\n" +
 				"context_manifest_sha256=" + receipt.ContextManifestSHA + "\n" +
+				"verified_source_snapshot_manifest_sha256=" + result.verifiedSourceManifestSHA + "\n" +
+				"verified_source_context_manifest_sha256=" + result.verifiedSourceContextSHA + "\n" +
+				"verified_source_mode=" + result.verifiedSourceMode + "\n" +
+				"verified_source_tree_files=" + strconv.Itoa(result.verifiedSourceFiles) + "\n" +
+				"verified_context_files=" + strconv.Itoa(result.verifiedSourceContextFiles) + "\n" +
+				"verified_candidate_patch_sha256=" + result.verifiedSourcePatch + "\n" +
 				"build_invocation_id=" + receipt.BuildInvocationID + "\n" +
+				strings.Join(formatLabDriverBuildInfo(result.driverBuild), "\n") + "\n" +
 				"verified=true\n"
 			files = append(files, struct{ name, content string }{"source-receipt-binding.txt", binding})
 		}
@@ -1202,11 +1319,13 @@ func TestD07ContainerNativeX11Smoke(t *testing.T) {
 	evidenceDir := os.Getenv("RBEE_CONTAINER_LAB_EVIDENCE_DIR")
 	sourceManifest := strings.TrimSpace(os.Getenv("RBEE_CONTAINER_LAB_SOURCE_MANIFEST"))
 	expectedRuntimeID := strings.TrimSpace(os.Getenv("RBEE_CONTAINER_LAB_RUNTIME_IMAGE_ID"))
+	candidatePatch := strings.TrimSpace(os.Getenv("RBEE_CONTAINER_LAB_CANDIDATE_PATCH"))
 	if err := runContainerLabQualificationWithOptions(labRepoRoot(t), containerLabOptions{
 		RuntimeRef:        runtimeImage,
 		EvidenceDir:       evidenceDir,
 		SourceManifest:    sourceManifest,
 		ExpectedRuntimeID: expectedRuntimeID,
+		CandidatePatch:    candidatePatch,
 	}, execContainerLabDocker{}); err != nil {
 		t.Fatal(err)
 	}

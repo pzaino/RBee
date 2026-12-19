@@ -285,6 +285,52 @@ published artifact associated with this workspace.
   native arm64 CGO execution remain BLOCKED/external; local fixtures and
   container smoke are not production deployment approval.
 
+### D10 receipt evidence and release-qualified source provenance
+
+- **Container receipt evidence is fail-closed:** `deploy/build-container.sh`
+  now computes every required evidence digest and inventory count through
+  checked shell assignments, validates canonical lowercase SHA-256 digests and
+  positive bounded counts against the actual files, re-verifies all values
+  immediately before manifest construction, and validates the complete schema 5
+  receipt (field set, fixed runtime/Go/Docker/backend/smoke fields, IDs and
+  cross-field identity relationships) before the final tag is published. The
+  success manifest is published last after the tag is re-verified; failed
+  evidence reads/counts or manifest publication leave `FAILED` and no success
+  manifest, preserve unrelated tags/images and remove only owned tag/container
+  state using the existing owner-aware cleanup rules. No schema bump, new
+  endpoint, capability or security-default relaxation is included.
+- **Release-qualified lab source and driver provenance:** the container-native
+  lab now reconstructs the source from the receipt's exact base revision and
+  candidate patch through `deploy/snapshot.sh`, requires generated
+  source/context manifests to match the receipt/evidence and the working tree
+  files/modes/hashes to match that verified manifest, rejects extra
+  Go/workspace/environment/helper files, and distinguishes clean committed
+  `release-clean` trees from exact-byte `candidate-snapshot` patches. The lab
+  driver is built from the verified snapshot in a controlled Go 1.26.12
+  environment (`GOTOOLCHAIN=local`, `GOWORK=off`, `GOENV=off`, empty `GOFLAGS`,
+  `GOPROXY=off`, `GOSUMDB=sum.golang.org`, `CGO_ENABLED=0`, private
+  `GOTMPDIR`/`TMPDIR`, verified modules) and its build/source/patch binding is
+  recorded in lab evidence; ambient contamination and mismatches fail before
+  Docker/cleanup. Ad hoc mode remains explicitly labelled
+  `ad_hoc_not_release_qualified` and no target CROWler/VDI capability was added.
+- **TLS timeout test investigation:** the published D09 first race-attempt
+  failure of `TestD04TLSHandshakeTimeoutAndInvalidHandshakesReleaseSlot`
+  under unrelated host load was preserved and analyzed; the failure shows a
+  legitimate 150 ms test timeout handshake racing scheduler delay, not a
+  production data race or protocol defect. Repeated focused ordinary and race
+  runs (including restricted `GOMAXPROCS=1`/`2` runs) pass without modification;
+  no production timeout, security default or test assertion was relaxed.
+- **Audit policy and assurance remain explicit:** the D05 T27 raw request-ID
+  audit policy remains **OPEN/PARTIAL** with existing behavior, assertions,
+  redaction, API/SDK identifiers/replay/outcome contracts unchanged. Fresh
+  `govulncheck ./...` on Go 1.26.12/current database exits 0 with no reachable
+  vulnerabilities; approved external scanner binaries/databases remain absent
+  and CodeQL remains disabled/without exact-SHA analysis and alert API
+  authentication (401), so both are **BLOCKED**, not clean. Native arm64 CGO,
+  target VDI/browser/account/network/Supervisor qualification and downstream
+  implementation remain external/unqualified; no D11 scope or production
+  integration is claimed.
+
 ### D09 release assurance, receipt isolation and security decisions
 
 - The D08 CI CGO-free failure `TestD04ResponseLossReplayConflictAndCoalescing`

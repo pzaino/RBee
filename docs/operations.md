@@ -623,17 +623,24 @@ threat boundaries and Supervisor preconditions.
   snapshot and its Alpine 3.24.4 immutable amd64 digest/package lock; review
   recorded context/source/image manifests (schema 5), history and rootfs
   inventory separately. Schema 5 records build-stage/runtime immutable IDs,
-  labels, lock/daemon scope and ID-only smoke/export operations; the final tag
-  is published only after validation. Approved vulnerability/image-secret
-  scanners remain unavailable in this environment and are recorded BLOCKED,
-  never claimed clean from grep; the opt-in container-native Xvfb event smoke
-  (`RBEE_CONTAINER_NATIVE_X11_TEST=1`) provides local container-lab event
-  evidence using an owned temporary derived image under `--network none`,
-  read-only rootfs, dropped capabilities and bounded tmpfs without host
-  socket/display/network-policy weakening. Runtime must be unprivileged, no
-  published ports, no privileged mode/Docker socket, no host display, bounded
-  core dumps/capabilities and forward `SIGTERM`/exit status via the exec
-  entrypoint. Inspect `/opt/rbee/bin` with `ldd` on matching ABI packages.
+  labels, lock/daemon scope and ID-only smoke/export operations; every required
+  evidence digest/count is checked and re-verified against the actual files,
+  the complete receipt field set/fixed values/ID relationships are validated
+  before any final tag publication, and the success manifest is published last
+  after the tag resolves to the immutable runtime ID. Approved
+  vulnerability/image-secret scanners remain unavailable in this environment
+  and are recorded BLOCKED, never claimed clean from grep; the opt-in
+  container-native Xvfb event smoke (`RBEE_CONTAINER_NATIVE_X11_TEST=1`)
+  provides local container-lab event evidence using an owned temporary derived
+  image under `--network none`, read-only rootfs, dropped capabilities and
+  bounded tmpfs without host socket/display/network-policy weakening;
+  release-qualified runs additionally require verified source/context/patch
+  provenance reconstructed via `deploy/snapshot.sh` and a controlled Go
+  1.26.12 driver build from that verified source, failing closed on source,
+  environment or toolchain drift. Runtime must be unprivileged, no published
+  ports, no privileged mode/Docker socket, no host display, bounded core
+  dumps/capabilities and forward `SIGTERM`/exit status via the exec entrypoint.
+  Inspect `/opt/rbee/bin` with `ldd` on matching ABI packages.
 - Scrape `/metrics` only with a dedicated `metrics.read` principal at a modest
   interval with bounded backoff; metrics are optional aggregates, not audit or
   delivery proof. Retain logs/outcomes for reconciliation.

@@ -207,6 +207,9 @@ browser/VDI qualification, approved OS/package/image-secret scanners, external
 CodeQL, and RobotGo mid-CGO crash requiring supervisor reset. D09 completed the
 approved Go 1.26.12 patch upgrade; `govulncheck ./...` on that toolchain/current
 vulnerability database exits 0 with no reachable vulnerabilities (this is not a
-clean claim for unavailable external scanners/CodeQL). The D05 T27 audit
-request-ID policy remains an explicit open policy decision. Do not expose the
-management port to an untrusted network.
+clean claim for unavailable external scanners/CodeQL). D10 validates complete
+container receipt evidence before final tag/manifest publication and binds
+release-qualified lab qualification to verified snapshot source/context/patch
+and controlled Go 1.26.12 driver provenance. The D05 T27 audit request-ID
+policy remains an explicit open policy decision. Do not expose the management
+port to an untrusted network.

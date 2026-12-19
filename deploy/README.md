@@ -246,22 +246,31 @@ is required` diagnostic, shipped RBee with a missing config must exit 1 with
 the bounded config-open diagnostic, and an invalid mTLS profile must exit 1 with
 the bounded missing-material diagnostic. Docker engine statuses such as
 125/126/127, signals, exit 0 or unrelated diagnostics are never accepted as
-expected refusal. The final caller tag is published only after all checks and a
-fresh absence check; the script verifies the tag resolves to the immutable
-runtime ID before finalizing a `container-manifest.txt` (schema 5) containing
-build-stage/runtime IDs, invocation/provenance labels, IDs for every operation,
-package/repository evidence, full image inspect/config/history, and the
-disposable-container `docker export` rootfs inventory (including `/root`,
+expected refusal. All required receipt evidence digests are produced through
+checked shell assignments, validated as canonical lowercase 64-hex SHA-256
+digests, and paired with positive bounded counts that must match the actual
+inventory/manifest line counts; every value is re-read and re-verified against
+the actual files immediately before receipt construction. The complete
+generated `container-manifest.txt` (schema 5) is validated for its exact field
+set, duplicate/missing/malformed fields, fixed runtime/Go/Docker/backend/smoke
+values, canonical digests/IDs/counts and cross-field identity relationships
+before the tag absence check or publication. The final caller tag is published
+only after all checks and a fresh absence check; the script verifies the tag
+resolves to the immutable runtime ID before publishing the source/context
+manifests and then the complete `container-manifest.txt` last. The receipt
+records build-stage/runtime IDs, invocation/provenance labels, IDs for every
+operation, package/repository evidence, full image inspect/config/history, and
+the disposable-container `docker export` rootfs inventory (including `/root`,
 explicitly labelled `merged_image_filesystem_tar_inventory_not_security_scan`).
 On failure it writes `FAILED` with any created immutable IDs and cleanup
-outcome for explicit operator review, writes no validated manifest, never
-force-removes unverified images or unrelated tags, removes only its recorded
-inspection container, and un-tags the final tag only while it still resolves to
-this invocation's immutable runtime ID; failed cleanup removal is recorded as
-uncertain rather than claimed removed. Historical schema 4 receipts remain
-historical evidence; schema 5 remains the compatible D09 output with added
-`docker_context`, client/server/buildx/builder/driver/endpoint/BuildKit and
-`docker_backend_model` fields. Runtime contract:
+outcome for explicit operator review, writes no validated manifest or final
+tag, never force-removes unverified images or unrelated tags, removes only its
+recorded inspection container, and un-tags the final tag only while it still
+resolves to this invocation's immutable runtime ID; failed cleanup removal is
+recorded as uncertain rather than claimed removed. Historical schema 4 receipts
+remain historical evidence; schema 5 remains the compatible D09/D10 output with
+added `docker_context`, client/server/buildx/builder/driver/endpoint/BuildKit
+and `docker_backend_model` fields. Runtime contract:
 
 - runs as UID/GID `10001:10001`, with no build toolchain, source tree or Go
   compiler in the runtime stage;
@@ -304,15 +313,29 @@ historical evidence; schema 5 remains the compatible D09 output with added
   IDs rather than claiming removal. When a source receipt is supplied,
   release-qualified mode requires the exact schema 5 manifest, source HEAD,
   source/context/patch identity, expected runtime ID, evidence file hashes,
-  package/repository inventories, image metadata and labels; ad hoc runs remain
-  available only with an explicit `ad_hoc_not_release_qualified` label. An
-  evidence directory must be a new private path with a trustworthy parent; the
-  exclusive claimed directory retains `FAILED` without a success manifest on
-  failure and writes the success summary only after complete verification and
-  confirmed cleanup. It verifies authenticated SDK input,
-  replay/refusal/outcome semantics, sandbox policy and redacted logs. It is
-  local container-lab evidence, not a production deployment or approved
-  scanner result. Opt-in Chromium and Firefox local fixture qualification
+  package/repository inventories, image metadata and labels; it reconstructs
+  the release source from the receipt revision and exact candidate patch (or
+  clean committed tree for `release-clean`) through `deploy/snapshot.sh`,
+  requires generated source/context manifests to match the receipt/evidence
+  bytes and counts, verifies the working-tree files, modes and hashes match the
+  verified manifest, and rejects extra Go/workspace/environment/helper files.
+  The generated static lab driver is built from that verified snapshot with a
+  controlled Go `1.26.12` environment (`GOTOOLCHAIN=local`, `GOWORK=off`,
+  `GOENV=off`, empty `GOFLAGS`, `GOPROXY=off`, `GOSUMDB=sum.golang.org`,
+  `CGO_ENABLED=0`, `GOOS=linux`, `GOARCH=amd64`, `GOAMD64=v1`, private
+  `GOTMPDIR`/`TMPDIR`, module verification and unchanged `go.mod`/`go.sum`),
+  and its provenance is recorded with the verified source/patch/context
+  bindings. Ambient `GOFLAGS`/`GOWORK`/`GOENV`/`GOTOOLCHAIN` contamination,
+  missing or mismatched candidate patches, source/working-tree drift and
+  unsupported toolchains fail before any Docker call or cleanup mutation. Ad
+  hoc runs remain available only with an explicit
+  `ad_hoc_not_release_qualified` label. An evidence directory must be a new
+  private path with a trustworthy parent; the exclusive claimed directory
+  retains `FAILED` without a success manifest on failure and writes the success
+  summary only after complete verification and confirmed cleanup. It verifies
+  authenticated SDK input, replay/refusal/outcome semantics, sandbox policy and
+  redacted logs. It is local container-lab evidence, not a production
+  deployment or approved scanner result. Opt-in Chromium and Firefox local fixture qualification
   (`RBEE_BROWSER_LAB_TEST=1`, optional `RBEE_BROWSER_LAB_EVIDENCE_DIR`) uses
   owned Xvfb and private bubblewrap namespaces with a cleared helper
   environment, explicit sanctioned environment allowlist for helper and browser
@@ -881,19 +904,23 @@ Before any VDI deployment is approved:
       unavailable (CodeQL workflow is disabled_inactivity with no exact-SHA
       runs); built-in path/allowlist checks are not a scanner guarantee;
 - [ ] maintainer review of the published increment and successor CI on the
-      published SHA before D09; published D08 baseline CI failed the CGO-free
-      test and remains a red starting state; no commit/push/merge/tag,
-      CI rerun or production deployment is performed by this repository task.
+      published SHA before D10; published D09 baseline `335ed1c` has a completed
+      successful CI run, while D10 publication and its successor CI remain
+      pending; no commit/push/merge/tag, CI rerun or production deployment is
+      performed by this repository task.
 
-Current D09 delivery status is **local safety/qualification evidence only;
-publication, successor CI and external assurance gates pending**. Controlled
-local Chromium/Firefox fixtures, container ownership/immutable-ID regression,
-default-local-builder enforcement and container-native release-qualified smoke
-passed on local owned displays/namespaces; Go 1.26.12 upgrade and
-output/receipt/lifecycle fixes are implemented and locally verified, while
-D05 T27 audit policy remains OPEN/PARTIAL, approved OS/image-secret scanners
-and external CodeQL remain BLOCKED/external, native arm64/target VDI/browser
-remain unqualified, and production remote activation remains disabled and
-requires explicit future approval. The D08 read-only CROWler assessment remains
-historical source evidence only; no CROWler implementation or downstream
-integration was performed.
+Current D10 delivery status is **local safety/qualification evidence only;
+publication, successor CI and external assurance gates pending**. The D10
+container receipt evidence hardening and release-qualified verified-source
+provenance are implemented and locally validated on the candidate and fresh
+applied trees; controlled local Chromium/Firefox fixtures, container
+ownership/immutable-ID regression, default-local-builder enforcement and
+container-native release-qualified smoke remain local owned-display/namespace
+evidence only. Go 1.26.12 pins, module versions, security defaults and output
+modes are unchanged from published D09; D05 T27 audit policy remains
+OPEN/PARTIAL, approved OS/image-secret scanners and external CodeQL remain
+BLOCKED/external, native arm64/target VDI/browser/account/network/Supervisor
+qualification remains unqualified, and production remote activation remains
+disabled and requires explicit future approval. The D08 read-only CROWler
+assessment remains historical source evidence only; no CROWler implementation
+or downstream integration was performed.

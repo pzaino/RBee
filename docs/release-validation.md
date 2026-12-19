@@ -2451,3 +2451,170 @@ implementation or The CROWler change was created.
 | D09-13 | PASS local boundary / BLOCKED external | External native arm64 CGO, target VDI/Supervisor/browser/account/network qualification and downstream implementation remain unqualified/not performed; no new capabilities/proxy/remote activation/CROWler changes; local synthetic evidence only. |
 | D09-14 | PASS local | Final candidate and fresh applied-tree ordinary/race/CGO-free/coverage/vet/build/autobuild/staticcheck/ShellCheck/module verify/tidy/focused repetitions and available owned native/lab/build/container regressions executed; exact commands/counts/results and any unavailable external checks recorded in D09 consolidated report/evidence. |
 | D09-15 | PASS local / publication pending | One machine-generated patch against exact `2b3e4ff`, fresh apply-check/application, changed-file bytes/modes/tree equality, applied validation, pristine original checkout, preserved validation prefix, D09 report/evidence; successor CI and publication require maintainer action; stop after D09, no D10/CROWler implementation. |
+
+## D10 receipt evidence hardening, release-qualified source provenance and assurance
+
+### D10 baseline, published D09 state and preserved historical record (D10-01)
+
+- **Published baseline:** exact D09 published commit
+  `335ed1c0e9ac1ebdd9b66ecf9c9b30b93d8b055c` (parent
+  `2b3e4ff181f7424aedde5a75b2230ffb73979684`) was verified clean in the
+  original checkout and at `origin/develop`; the published D09 commit diff is
+  byte-identical to the D09 generated patch (SHA-256
+  `ee071d5fd54d15b9e542d81f813af815be7abcf6493f8e2fdc963736a169cd3f`). No
+  commit, tag, push, CI rerun, workflow activation, deployment or D11/CROWler
+  implementation was performed.
+- **Published D09 CI:** exact-SHA GitHub Actions run `50429656496` is
+  `completed/success` on attempt 1: build job `155599662787` succeeded (all 17
+  steps including CGO-free tests and Vet) and native-x11 job `155599662686`
+  succeeded (12 steps). Job-log API access remained unavailable (HTTP 403);
+  run/job metadata is preserved under the D10 preflight evidence. No CI log or
+  result was fabricated and no rerun was requested.
+- **Preservation:** the complete D09 `docs/release-validation.md` prefix
+  **251,723 bytes / 2,453 lines**, SHA-256
+  `5d60a3f6aa1b25a4830b7dd678a666a83a81a4a3845957d46abef439bd8808ff`, is
+  unchanged byte-for-byte; this is the only appended D10 section. Active Go
+  pins remain exact Go `1.26.12` (`GOTOOLCHAIN=local`), module versions and
+  `go.mod`/`go.sum` are unchanged, Linux native release remains
+  `CGO_ENABLED=1` for RobotGo/X11, and CGO-free remains a separate
+  portability/control check. No dependency, package, image or base-digest
+  upgrade is included.
+
+### D10 F1 fail-closed container receipt evidence (D10-02)
+
+- **Baseline reproduction:** on the published D09 `deploy/build-container.sh`,
+  a controlled fake Docker fixture with a `sha256sum` wrapper failing on
+  `image-config.json` exited 0 with a success message and published final tag
+  while writing an empty `image_config_sha256=` and no `FAILED` marker
+  (`evidence/d10/preflight/f1-repro-baseline.*`). The defect was a missing
+  hash assignment followed by command substitution inside the receipt heredoc
+  and publication checks that did not reject the incomplete receipt.
+- **Correction:** `deploy/build-container.sh` now uses checked receipt helpers
+  (`receipt_digest_file`, `receipt_count_file`, `receipt_manifest_count`, and
+  checked `verify_*` variants) that assign canonical lowercase 64-hex SHA-256
+  digests and positive bounded counts only after validating the producer
+  output, compare counts against actual inventory/manifest line counts,
+  re-verify every required evidence file immediately before construction, and
+  validate the complete generated schema 5 receipt (exact field set, no
+  duplicates/missing/malformed values, fixed Go/Docker/runtime/backend/smoke
+  fields, canonical IDs/digests/counts and cross-field identity relationships)
+  before `check_tag_absent`/`docker tag`. The heredoc contains no command
+  substitution or unchecked producer output. The final tag is verified against
+  the immutable runtime ID, source/context manifests and the completed
+  `container-manifest.txt` are published last, and existing owner-aware
+  cleanup/tag rules/private modes are preserved. New
+  `internal/deployment/d10_container_receipt_test.go` covers pre/post-claim
+  evidence hash failures, late package-lock failure, disappearance between
+  compute and verification, malformed/empty/zero/mismatched counts, final
+  manifest publication failure with owned-tag cleanup, and complete successful
+  receipt acceptance; focused test exit 0.
+
+### D10 F2 verified release-qualified source and driver provenance (D10-03, D10-04)
+
+- `internal/desktop/native/container_lab_verified_source_test.go` and the
+  updated `container_lab_test.go` bind release-qualified lab evidence to the
+  caller's verified source. The lab reconstructs the exact source through
+  `deploy/snapshot.sh` from receipt base revision/patch, compares generated
+  source/context manifests to receipt evidence bytes/hashes/counts, verifies
+  the current working tree files/modes/hashes against the verified manifest,
+  rejects extra Go/workspace/environment/native-helper files, requires no patch
+  for `release-clean` committed trees and the exact patch bytes/SHA-256 for
+  `candidate-snapshot`, and fails closed before Docker or cleanup on drift.
+  The static lab driver is built from the verified snapshot with a controlled
+  Go `1.26.12` environment (`GOTOOLCHAIN=local`, `GOWORK=off`, `GOENV=off`,
+  empty `GOFLAGS`, `GOPROXY=off`, `GOSUMDB=sum.golang.org`, `CGO_ENABLED=0`,
+  `GOOS=linux`, `GOARCH=amd64`, `GOAMD64=v1`, private `GOTMPDIR`/`TMPDIR`,
+  `go mod verify`, unchanged `go.mod`/`go.sum`, bounded timeout/output), then
+  copied into the lab context. Ambient `GOFLAGS`/`GOWORK`/`GOENV`/unsupported
+  `GOTOOLCHAIN`, missing/different/malformed patches, source/working-tree mode
+  or path mismatch, unexpected candidate-snapshot metadata, stale evidence,
+  wrong immutable ID/labels and unsupported toolchain fail before mutations.
+  Derived evidence/binding records `verified_source_*`, verified manifest
+  hashes/counts, verified candidate patch digest and `lab_driver_build_*`
+  fields; ad hoc D07/D08 mode remains explicitly labelled
+  `ad_hoc_not_release_qualified`/`release_receipt_verified=false`.
+- `internal/desktop/native/container_lab_d10_test.go` covers positive
+  release-clean and exact-patch candidate-snapshot paths, controlled driver
+  metadata, candidate patch mandatory/exact behavior, changed tracked driver
+  and qualification-helper source with unchanged HEAD, evidence manifest byte
+  mutation with refreshed receipt hash, working-tree mode/path mismatch,
+  ambient environment contamination, unsupported toolchain, extra
+  `go.work`/`go.env`/`.env`/native-helper files, ancestor workspace, wrong
+  expected/immutable ID/labels and stale evidence. Existing D08/D09 receipt,
+  lab fake, cleanup, backend and tamper matrices remain passing; D09 native
+  fixture helpers now construct exact committed source/context snapshots from
+  the real snapshot helper instead of synthetic manifest placeholders.
+
+### D10 F3 TLS timeout test investigation (D10-05)
+
+- The preserved D09 candidate first-attempt race failure
+  (`TestD04TLSHandshakeTimeoutAndInvalidHandshakesReleaseSlot`,
+  `cmd/rbee/listener_test.go:578`, broken pipe under unrelated host load) and
+  D09 diagnosis are copied/hash-recorded under the D10 F3 evidence. The
+  failure occurred after a server-side `read tcp ... i/o timeout` on the same
+  client port: the test configures a 150 ms `ReadHeaderTimeout`/300 ms read
+  timeout and, under scheduler starvation, a legitimate client handshake or
+  request exceeded the short test deadline; this is not a production data race
+  or protocol/policy defect, and no `go test -race` data-race report was
+  emitted.
+- Repeated focused investigation on exact Go `1.26.12`: ordinary `-count=100`
+  passed, race `-count=100` passed, race with `GOMAXPROCS=2 -count=200` passed,
+  and ordinary with `GOMAXPROCS=1 -count=200` passed (all exit 0 under the
+  existing loaded host; logs preserved in the D10 F3 evidence). No production
+  timeout, TLS/security default, test assertion or fixture timing was relaxed
+  or changed; the historical D09 first-failure evidence remains preserved.
+
+### D10 audit policy, assurance and historical non-PASS dispositions (D10-06..10)
+
+- **D05 T27 audit privacy remains OPEN/PARTIAL:** no maintainer approval for
+  removing/replacing raw request-ID audit fields was given. Existing raw
+  validated request-ID audit records/assertions, redaction, replay/idempotency/
+  outcome contracts, API/SDK identifiers and metrics behavior are unchanged;
+  no new correlation/key scheme or policy change is inferred.
+- **Fresh assurance:** exact candidate source with Go `1.26.12` and current
+  official vulnerability database (`govulncheck v1.11.0`, DB updated
+  2026-12-16 21:59:06 UTC) exits 0 with `No vulnerabilities found.` and
+  `Your code is affected by 0 vulnerabilities.` (non-reachable notes: 4
+  imported-package/5 module findings); this is not a clean-scan claim for
+  unavailable external tools. Approved external scanner binaries/databases
+  (`trivy`, `grype`, `syft`, `osv-scanner`, `gitleaks`, `semgrep`, `checkov`,
+  `clair`, `aqua`, `dockle`, `hadolint`, `cosign`, `codeql`, Docker Scout)
+  remain absent and are **BLOCKED**. Read-only GitHub API checks record CodeQL
+  workflow `disabled_inactivity`, zero workflow runs overall and for baseline
+  `335ed1c...`, no CodeQL check-run among commit checks, and code-scanning
+  alerts API HTTP 401 (`Requires authentication`) -> **BLOCKED**, not clean.
+- **Historical five non-PASS rows/dispositions preserved:** `D02-R-R13`
+  PARTIAL (Go 1.26.12 upgrade now completed in D09; approved external
+  scanners/CodeQL separately BLOCKED), `D02-R-R16` NOT APPLICABLE (maintainer
+  publication/successor CI, not agent action; D10 publication pending),
+  `D03-F02` PARTIAL (fixed-size Xvfb root resize limitation), `D05-T27`
+  PARTIAL (open raw request-ID audit policy), `D06-R-C11` PARTIAL (approved
+  external scanners/databases unavailable; image/rootfs inventory is not a
+  vulnerability/secret scan). Historical rows were not retroactively converted
+  to PASS.
+- **Unchanged security and scope boundaries:** v1 remains disabled by default;
+  remote startup remains refused and listener examples loopback-only;
+  authentication/authorization, leases/fencing, rate limits, replay/
+  idempotency/outcome contracts, bounded input/resources, redaction and private
+  evidence/output modes are unchanged; no endpoint, capability, proxy/fallback
+  or CROWler/downstream code was added. Native arm64 CGO/hardware/toolchain,
+  target CROWler-compatible VDI/account/network/Supervisor/browser
+  qualification and real external scanner/CodeQL assurance remain
+  external/unqualified.
+
+### D10 acceptance ledger (D10-01..12)
+
+| ID | Status | Evidence / exact source, command or remaining gap |
+|---|---|---|
+| D10-01 | PASS | Exact published D09 base `335ed1c...` verified clean; D09 commit diff equals published patch hash; published CI run `50429656496` success metadata and job statuses recorded with log API 403; full 251,723-byte/2,453-line validation prefix preserved; Go 1.26.12/module/security pins unchanged. |
+| D10-02 | PASS | Baseline F1 false-success receipt reproduced; checked hash/count helpers, complete schema 5 validation before tag, manifest-last publication and owned cleanup/private modes implemented; `TestD10ContainerReceiptEvidenceIsFatal` and existing D08/D09 container/ownership tests passing. |
+| D10-03 | PASS | Release-qualified lab reconstructs source via `deploy/snapshot.sh`, validates receipt/source/context/working-tree parity, exact candidate patch or clean commit, and controlled Go 1.26.12 driver build; evidence/binding fields record verified source/patch/driver provenance; positive candidate/release tests pass. |
+| D10-04 | PASS | Fail-closed negative coverage for missing/different candidate patch, changed tracked/helper source, evidence/mode/path mismatch, ambient env contamination, unsupported toolchain, extra workspace/env/helper files, ancestor workspace, wrong IDs/labels and stale evidence; failures occur before Docker mutation/cleanup where required; ad hoc label separation retained. |
+| D10-05 | PASS (investigation) | Preserved D09 TLS test first-failure log/diagnosis, cause analysis and focused ordinary/race repeats on exact Go 1.26.12 (100 ordinary, 100 race, 200 race GOMAXPROCS=2, 200 ordinary GOMAXPROCS=1) all exit 0; no production timeout, security default or test assertion changed. |
+| D10-06 | PARTIAL (OPEN POLICY) | Maintainer approval for raw request-ID audit removal absent; existing audit behavior/tests/redaction/API/SDK/replay/outcome contracts preserved and documented; separate explicit policy decision required. |
+| D10-07 | PASS | Fresh `govulncheck ./...` on exact candidate source with Go 1.26.12/current DB exits 0 with no reachable vulnerabilities; candidate/applied validation reruns recorded; not a clean-scan claim. |
+| D10-08 | BLOCKED / PARTIAL | Approved external scanners/databases absent and CodeQL disabled/0 exact-SHA runs/alerts API 401 -> BLOCKED; five historical non-PASS rows/dispositions preserved above; no installation, activation or upload. |
+| D10-09 | PASS (boundary) | Defaults/remote refusal/authn/authz/leases/rate/replay/bounds/redaction/private modes unchanged; no endpoint/capability/proxy/fallback/CROWler changes; native arm64 and target VDI/browser/account/network/Supervisor remain external/unqualified. |
+| D10-10 | PASS | Current deployment/release-notes/security/operations/README documentation updated narrowly; historical D09 validation prefix preserved byte-for-byte and one D10 section appended; D10 report and raw evidence stored outside source tree under `/media/data/opencode/rbee/evidence/d10/`. |
+| D10-11 | PASS local | Candidate full offline validation (format/shell/module, ordinary/race/CGO-free/coverage/vet/build/autobuild/static/govulncheck, F1/F2/F3 focused repeats, native/lab/Supervisor/private-netns/CLI/browser fixtures, host/container builds and release-qualified container lab) executed on exact tree; exact commands/results recorded in D10 report/evidence. |
+| D10-12 | PASS local / publication pending | One machine-generated patch against exact `335ed1c`, fresh applied clone apply-check/application/reverse-check and full applied validation, candidate/applied changed-file hashes/modes/tree equality, pristine original checkout; no commit/tag/push/CI rerun/D11/publication performed. |

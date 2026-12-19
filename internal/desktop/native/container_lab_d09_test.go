@@ -146,7 +146,120 @@ exit 1
 	})
 }
 
+func writeLabSourceFixtureFile(t *testing.T, root, rel, content string, mode os.FileMode) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir fixture path %s: %v", rel, err)
+	}
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatalf("write fixture file %s: %v", rel, err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("chmod fixture file %s: %v", rel, err)
+	}
+}
+
+func runLabFixtureGit(t *testing.T, repo string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = repo
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Rbee Fixture",
+		"GIT_AUTHOR_EMAIL=fixture@example.invalid",
+		"GIT_COMMITTER_NAME=Rbee Fixture",
+		"GIT_COMMITTER_EMAIL=fixture@example.invalid",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, output)
+	}
+	return string(output)
+}
+
+// newLabSourceFixtureRepo creates a minimal, committed source repository that
+// exercises the canonical deploy/snapshot.sh source and context verification.
+// It copies the real snapshot helper and package lock from the checkout under
+// test, but keeps the Git history, lock data and implementation fixtures
+// synthetic and disposable.
+func newLabSourceFixtureRepo(t *testing.T) string {
+	t.Helper()
+	sourceRepo := labRepoRoot(t)
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("create fixture repo: %v", err)
+	}
+	runLabFixtureGit(t, repo, "init", "-q")
+	writeLabSourceFixtureFile(t, repo, "go.mod", "module fixture.invalid/rbee\n\ngo 1.26.12\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "go.sum", "", 0o644)
+	writeLabSourceFixtureFile(t, repo, "autobuild.sh", "#!/usr/bin/env bash\nexit 0\n", 0o755)
+	writeLabSourceFixtureFile(t, repo, "LICENSE", "fixture license\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "README.md", "fixture readme\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "configs/rbee.example.json", "{}\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "cmd/rbee/main.go", "package main\n\nfunc main() {}\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "cmd/rbee-deploy/main.go", "package main\n\nfunc main() {}\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "internal/desktop/native/testdata/container_lab/driver/main.go", "package main\n\nfunc main() {}\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "internal/desktop/native/container_lab_fixture_test.go", "//go:build ignore\n\npackage native\n\nconst fixtureHelperMarker = \"base\"\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "pkg/fixture/fixture.go", "package fixture\n", 0o644)
+	writeLabSourceFixtureFile(t, repo, "docs/fixture.md", "fixture docs\n", 0o644)
+	snapshotData, err := os.ReadFile(filepath.Join(sourceRepo, "deploy", "snapshot.sh"))
+	if err != nil {
+		t.Fatalf("read canonical snapshot helper: %v", err)
+	}
+	writeLabSourceFixtureFile(t, repo, "deploy/snapshot.sh", string(snapshotData), 0o755)
+	lockData, err := os.ReadFile(filepath.Join(sourceRepo, "deploy", "container-package-lock.txt"))
+	if err != nil {
+		t.Fatalf("read canonical package lock: %v", err)
+	}
+	writeLabSourceFixtureFile(t, repo, "deploy/container-package-lock.txt", string(lockData), 0o644)
+	runLabFixtureGit(t, repo, "add", "-A")
+	runLabFixtureGit(t, repo, "commit", "-qm", "fixture base")
+	return repo
+}
+
+// makeLabCandidatePatch modifies a fixture source file and returns an exact
+// full-index candidate patch path and its SHA-256 digest. The working tree is
+// left matching the patch postimage with HEAD unchanged at the clean base.
+func makeLabCandidatePatch(t *testing.T, repo, rel, content string) (string, string) {
+	t.Helper()
+	full := filepath.Join(repo, filepath.FromSlash(rel))
+	info, err := os.Lstat(full)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("fixture candidate target %s unavailable: %v", rel, err)
+	}
+	if err := os.WriteFile(full, []byte(content), info.Mode().Perm()); err != nil {
+		t.Fatalf("write candidate target %s: %v", rel, err)
+	}
+	diff := runLabFixtureGit(t, repo, "diff", "--full-index", "--no-renames", "--no-ext-diff", "--", rel)
+	if strings.TrimSpace(diff) == "" {
+		t.Fatal("candidate fixture diff is empty")
+	}
+	patchDir := t.TempDir()
+	patchPath := filepath.Join(patchDir, "candidate.patch")
+	if err := os.WriteFile(patchPath, []byte(diff), 0o600); err != nil {
+		t.Fatalf("write candidate fixture patch: %v", err)
+	}
+	sum := sha256.Sum256([]byte(diff))
+	return patchPath, hex.EncodeToString(sum[:])
+}
+
 func validFakeLabReleaseFixture(t *testing.T, repo, runtimeID, imageTag string) (*fakeLabDocker, *labSourceReceipt, string) {
+	t.Helper()
+	return validFakeLabReceiptFixture(t, repo, runtimeID, imageTag, "")
+}
+
+func validFakeLabCandidateFixture(t *testing.T, repo, runtimeID, imageTag, candidatePatch string) (*fakeLabDocker, *labSourceReceipt, string) {
+	t.Helper()
+	if strings.TrimSpace(candidatePatch) == "" {
+		t.Fatal("candidate fixture requires a candidate patch path")
+	}
+	return validFakeLabReceiptFixture(t, repo, runtimeID, imageTag, candidatePatch)
+}
+
+func validFakeLabReceiptFixture(t *testing.T, repo, runtimeID, imageTag, candidatePatch string) (*fakeLabDocker, *labSourceReceipt, string) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "receipt")
 	if err := os.Mkdir(dir, 0o700); err != nil {
@@ -174,8 +287,27 @@ func validFakeLabReleaseFixture(t *testing.T, repo, runtimeID, imageTag string) 
 		t.Fatalf("parse package lock: %v", err)
 	}
 	lockSum := sha256.Sum256(lockData)
-	sourceManifest := "# rbee-tree-manifest-v1 mode sha256 path\n644 " + strings.Repeat("a", 64) + " fixture.txt\n"
-	contextManifest := "# rbee-tree-manifest-v1 mode sha256 path\n644 " + strings.Repeat("b", 64) + " fixture.txt\n"
+	materialized, err := materializeLabSourceSnapshot(repo, head, candidatePatch)
+	if err != nil {
+		t.Fatalf("materialize fixture source snapshot: %v", err)
+	}
+	defer materialized.cleanup()
+	if candidatePatch == "" {
+		if materialized.mode != "release-clean" || materialized.patchSHA != "none" {
+			t.Fatalf("fixture release snapshot mode=%q patch=%q", materialized.mode, materialized.patchSHA)
+		}
+	} else if materialized.mode != "candidate-snapshot" || materialized.patchSHA == "none" {
+		t.Fatalf("fixture candidate snapshot mode=%q patch=%q", materialized.mode, materialized.patchSHA)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "source-manifest.txt")); !os.IsNotExist(err) {
+		t.Fatalf("fixture source manifest unexpectedly exists: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "source-manifest.txt"), materialized.sourceManifestData, 0o600); err != nil {
+		t.Fatalf("write source manifest evidence: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "context-manifest.txt"), materialized.contextManifestData, 0o600); err != nil {
+		t.Fatalf("write context manifest evidence: %v", err)
+	}
 	repositories := "https://dl-cdn.alpinelinux.org/alpine/v3.24/main\nhttps://dl-cdn.alpinelinux.org/alpine/v3.24/community\n"
 	config := `{"User":"10001:10001","Entrypoint":["/opt/rbee/bin/rbee-deploy"],"ExposedPorts":{}}`
 	inspect := fmt.Sprintf(`[{"Id":"%s"}]`, runtimeID)
@@ -185,12 +317,12 @@ func validFakeLabReleaseFixture(t *testing.T, repo, runtimeID, imageTag string) 
 	fields := map[string]string{
 		"schema_version":                      "5",
 		"source_base_rev":                     head,
-		"build_mode":                          "release-clean",
-		"candidate_patch_sha256":              "none",
-		"source_manifest_sha256":              evidenceHash("source-manifest.txt", sourceManifest),
-		"source_tree_files":                   "1",
-		"context_manifest_sha256":             evidenceHash("context-manifest.txt", contextManifest),
-		"context_files":                       "1",
+		"build_mode":                          materialized.mode,
+		"candidate_patch_sha256":              materialized.patchSHA,
+		"source_manifest_sha256":              materialized.sourceManifestSHA,
+		"source_tree_files":                   fmt.Sprintf("%d", materialized.sourceFiles),
+		"context_manifest_sha256":             materialized.contextManifestSHA,
+		"context_files":                       fmt.Sprintf("%d", materialized.contextFiles),
 		"base_image":                          "alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b",
 		"runtime_image":                       "alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b",
 		"base_image_release":                  "3.24.4",
@@ -292,7 +424,7 @@ func mutateManifestFile(t *testing.T, path string, mutate func(string) string) {
 }
 
 func TestD09LabReleaseReceiptBindingAndModeDistinction(t *testing.T) {
-	repo := labRepoRoot(t)
+	repo := newLabSourceFixtureRepo(t)
 
 	t.Run("valid release-qualified receipt binds exact source identity and backend provenance", func(t *testing.T) {
 		fake, receipt, manifestPath := validFakeLabReleaseFixture(t, repo, "sha256:"+strings.Repeat("1", 64), "rbee-d09-runtime-test")
@@ -512,8 +644,15 @@ func TestD09LabReleaseReceiptBindingAndModeDistinction(t *testing.T) {
 			{
 				name: "malformed tree manifest header with refreshed hash",
 				mutate: func(t *testing.T, _ *fakeLabDocker, manifestPath, _ string) {
-					content := "# wrong-header\n644 " + strings.Repeat("a", 64) + " fixture.txt\n"
-					if err := os.WriteFile(filepath.Join(filepath.Dir(manifestPath), "source-manifest.txt"), []byte(content), 0o600); err != nil {
+					path := filepath.Join(filepath.Dir(manifestPath), "source-manifest.txt")
+					original, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatalf("read source manifest: %v", err)
+					}
+					lines := strings.Split(strings.TrimSuffix(string(original), "\n"), "\n")
+					lines[0] = "# wrong-header"
+					content := strings.Join(lines, "\n") + "\n"
+					if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 						t.Fatalf("replace source manifest: %v", err)
 					}
 					sum := sha256.Sum256([]byte(content))
@@ -674,7 +813,7 @@ func TestD09LabReleaseReceiptBindingAndModeDistinction(t *testing.T) {
 }
 
 func TestD09LabCleanupUncertaintyAndMalformedInputs(t *testing.T) {
-	repo := labRepoRoot(t)
+	repo := newLabSourceFixtureRepo(t)
 
 	t.Run("confirmed absent container is not removed or reported uncertain", func(t *testing.T) {
 		fake := newFakeLabDocker()
@@ -850,7 +989,7 @@ func TestD09LabCleanupUncertaintyAndMalformedInputs(t *testing.T) {
 }
 
 func TestD09LabBuilderBackendValidation(t *testing.T) {
-	repo := labRepoRoot(t)
+	repo := newLabSourceFixtureRepo(t)
 
 	cases := []struct {
 		name      string

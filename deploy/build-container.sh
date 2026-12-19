@@ -123,6 +123,267 @@ validate_container_id() {
   fi
 }
 
+validate_receipt_digest() {
+  local value="$1" label="$2"
+  [[ "$value" =~ ^[0-9a-f]{64}$ ]] || die "receipt evidence $label digest is missing or malformed"
+}
+
+validate_receipt_count() {
+  local value="$1" label="$2"
+  [[ "$value" =~ ^[1-9][0-9]*$ ]] || die "receipt evidence $label count is not a positive integer: $value"
+  [ "$value" -le 1000000 ] || die "receipt evidence $label count exceeds expected bounds: $value"
+}
+
+# receipt_digest_file sets RECEIPT_DIGEST only after a checked, canonical
+# sha256sum result. Never embed sha256sum in a heredoc or unchecked command
+# substitution: a failed or malformed hash must abort receipt generation.
+receipt_digest_file() {
+  local label="$1" path="$2" output hash
+  if [ ! -f "$path" ] || [ -L "$path" ]; then
+    die "receipt evidence $label is missing or not a regular file: $path"
+  fi
+  output="$(sha256sum -- "$path")" || die "failed to hash receipt evidence $label: $path"
+  [[ "$output" != *$'\n'* ]] || die "receipt evidence $label digest output has multiple lines"
+  [[ "$output" =~ ^([0-9a-f]{64})[[:space:]][[:space:]] ]] || die "receipt evidence $label digest output is malformed"
+  hash="${BASH_REMATCH[1]}"
+  validate_receipt_digest "$hash" "$label"
+  RECEIPT_DIGEST="$hash"
+}
+
+# receipt_count_file sets RECEIPT_COUNT only for a positive bounded integer that
+# independently matches the line count of the actual inventory file.
+receipt_count_file() {
+  local label="$1" path="$2" count normalized actual
+  if [ ! -f "$path" ] || [ -L "$path" ]; then
+    die "receipt evidence $label is missing or not a regular file: $path"
+  fi
+  [ -s "$path" ] || die "receipt evidence $label inventory is empty"
+  count="$(wc -l -- "$path")" || die "failed to count receipt evidence $label"
+  normalized="${count%% *}"
+  normalized="${normalized//[[:space:]]/}"
+  validate_receipt_count "$normalized" "$label"
+  actual="$(LC_ALL=C awk 'END { print NR }' "$path")" || die "failed to verify receipt evidence $label count"
+  validate_receipt_count "$actual" "$label"
+  [ "$normalized" = "$actual" ] || die "receipt evidence $label count $normalized does not match inventory $actual"
+  RECEIPT_COUNT="$normalized"
+}
+
+receipt_manifest_count() {
+  local label="$1" path="$2" header count total wc_total
+  if [ ! -f "$path" ] || [ -L "$path" ]; then
+    die "receipt evidence $label is missing or not a regular file: $path"
+  fi
+  header="$(head -n 1 -- "$path")" || die "failed to read receipt evidence $label header"
+  [ "$header" = "# rbee-tree-manifest-v1 mode sha256 path" ] || die "receipt evidence $label has malformed manifest header"
+  count="$(LC_ALL=C awk 'NR > 1 { n++ } END { print n + 0 }' "$path")" || die "failed to count receipt evidence $label entries"
+  validate_receipt_count "$count" "$label"
+  total="$(LC_ALL=C awk 'END { print NR }' "$path")" || die "failed to verify receipt evidence $label total lines"
+  wc_total="$(wc -l -- "$path")" || die "failed to verify receipt evidence $label line count"
+  wc_total="${wc_total%% *}"
+  wc_total="${wc_total//[[:space:]]/}"
+  validate_receipt_count "$total" "$label total"
+  [ "$wc_total" = "$total" ] || die "receipt evidence $label line count mismatch"
+  [ $((count + 1)) -eq "$total" ] || die "receipt evidence $label entry count does not match manifest"
+  RECEIPT_COUNT="$count"
+}
+
+verify_receipt_digest_file() {
+  local label="$1" path="$2" expected="$3"
+  receipt_digest_file "$label" "$path"
+  [ "$RECEIPT_DIGEST" = "$expected" ] || die "receipt evidence $label changed before receipt publication"
+}
+
+verify_receipt_count_file() {
+  local label="$1" path="$2" expected="$3"
+  receipt_count_file "$label" "$path"
+  [ "$RECEIPT_COUNT" = "$expected" ] || die "receipt evidence $label inventory count changed before receipt publication"
+}
+
+verify_receipt_manifest_count_file() {
+  local label="$1" path="$2" expected="$3"
+  receipt_manifest_count "$label" "$path"
+  [ "$RECEIPT_COUNT" = "$expected" ] || die "receipt evidence $label manifest count changed before receipt publication"
+}
+
+# Validate the complete generated schema 5 receipt before publication or tag.
+validate_container_receipt_file() {
+  local file="$1" line key value seen_fields=" " line_count=0
+  local -A receipt_values=()
+  if [ ! -f "$file" ] || [ -L "$file" ]; then
+    die "generated container receipt is not a regular file"
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    line_count=$((line_count + 1))
+    [[ "$line" =~ ^[a-z0-9_]+= ]] || die "generated container receipt line $line_count is malformed"
+    key="${line%%=*}"
+    value="${line#*=}"
+    [[ "$seen_fields" != *" $key "* ]] || die "generated container receipt contains duplicate field: $key"
+    seen_fields="${seen_fields}${key} "
+    receipt_values["$key"]="$value"
+    case "$key" in
+      schema_version)
+        [ "$value" = "5" ] || die "generated container receipt schema_version is not 5"
+        ;;
+      source_base_rev)
+        [[ "$value" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || die "generated container receipt source_base_rev is malformed"
+        ;;
+      build_mode)
+        [[ "$value" =~ ^(release-clean|candidate-snapshot)$ ]] || die "generated container receipt build_mode is malformed"
+        ;;
+      candidate_patch_sha256)
+        [[ "$value" =~ ^(none|[0-9a-f]{64})$ ]] || die "generated container receipt field $key is malformed"
+        ;;
+      source_manifest_sha256|context_manifest_sha256|go_toolchain_sha256|image_config_sha256|image_inspect_sha256|image_history_sha256|rootfs_inventory_sha256|build_stage_log_sha256|runtime_stage_log_sha256|build_repositories_sha256|runtime_repositories_sha256|build_packages_sha256|runtime_packages_sha256|smoke_log_sha256|smoke_failclosed_log_sha256|smoke_config_failclosed_log_sha256|smoke_profile_failclosed_log_sha256|include_package_lock_sha256)
+        [[ "$value" =~ ^[0-9a-f]{64}$ ]] || die "generated container receipt field $key is malformed"
+        ;;
+      base_image_id|runtime_base_image_id|build_stage_image_id|runtime_image_id|image_id|published_tag_id|smoke_image_id_after|rootfs_inventory_source_image_id)
+        [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]] || die "generated container receipt field $key is malformed"
+        ;;
+      rootfs_inventory_container_id)
+        [[ "$value" =~ ^[0-9a-f]{64}$ ]] || die "generated container receipt field $key is malformed"
+        ;;
+      source_tree_files|context_files|rootfs_inventory_entries)
+        validate_receipt_count "$value" "$key"
+        ;;
+      base_image|runtime_image)
+        [[ "$value" =~ ^[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]] || die "generated container receipt field $key is malformed"
+        ;;
+      base_image_release)
+        [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "generated container receipt field $key is malformed"
+        ;;
+      base_image_platform|image_platform)
+        [ "$value" = "linux/amd64" ] || die "generated container receipt $key mismatch"
+        ;;
+      build_invocation_id)
+        [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "generated container receipt field $key is malformed"
+        ;;
+      go_toolchain)
+        [ "$value" = "go1.26.12" ] || die "generated container receipt Go toolchain mismatch"
+        ;;
+      go_toolchain_url)
+        [ "$value" = "https://go.dev/dl/go1.26.12.linux-amd64.tar.gz" ] || die "generated container receipt Go archive URL mismatch"
+        ;;
+      go_module_proxy)
+        [ "$value" = "https://proxy.golang.org" ] || die "generated container receipt Go module proxy mismatch"
+        ;;
+      go_sumdb)
+        [ "$value" = "sum.golang.org" ] || die "generated container receipt Go sum database mismatch"
+        ;;
+      go_env)
+        [ "$value" = "disabled" ] || die "generated container receipt Go environment mode mismatch"
+        ;;
+      go_work)
+        [ "$value" = "off" ] || die "generated container receipt Go workspace mode mismatch"
+        ;;
+      go_flags|go_private)
+        [ "$value" = "empty" ] || die "generated container receipt $key mismatch"
+        ;;
+      goos)
+        [ "$value" = "linux" ] || die "generated container receipt GOOS mismatch"
+        ;;
+      goarch)
+        [ "$value" = "amd64" ] || die "generated container receipt GOARCH mismatch"
+        ;;
+      cgo_enabled)
+        [ "$value" = "1" ] || die "generated container receipt CGO mode mismatch"
+        ;;
+      buildvcs|docker_pull)
+        [ "$value" = "false" ] || die "generated container receipt $key mismatch"
+        ;;
+      docker_platform)
+        [ "$value" = "linux/amd64" ] || die "generated container receipt Docker platform mismatch"
+        ;;
+      concurrency_scope)
+        [ "$value" = "single-operator-uid-default-local-docker-context-cooperative-flock" ] || die "generated container receipt concurrency scope mismatch"
+        ;;
+      docker_context|docker_builder_name|docker_builder_endpoint)
+        [ "$value" = "default" ] || die "generated container receipt $key mismatch"
+        ;;
+      docker_client_version|docker_server_version|docker_buildx_version)
+        [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "generated container receipt field $key is malformed"
+        ;;
+      docker_builder_driver)
+        [ "$value" = "docker" ] || die "generated container receipt Docker builder driver mismatch"
+        ;;
+      docker_builder_buildkit_version)
+        [[ "$value" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9]+)*$ ]] || die "generated container receipt BuildKit version is malformed"
+        ;;
+      docker_backend_model)
+        [ "$value" = "default-local-docker-driver" ] || die "generated container receipt Docker backend model mismatch"
+        ;;
+      image_tag)
+        [[ "$value" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "generated container receipt image_tag is malformed"
+        ;;
+      image_user)
+        [ "$value" = "10001:10001" ] || die "generated container receipt user mismatch"
+        ;;
+      image_entrypoint)
+        [ "$value" = '["/opt/rbee/bin/rbee-deploy"]' ] || die "generated container receipt entrypoint mismatch"
+        ;;
+      image_exposed_ports)
+        [ "$value" = "none" ] || die "generated container receipt exposed ports mismatch"
+        ;;
+      smoke_negative_expected_exit|smoke_negative_exit|smoke_config_expected_exit|smoke_config_exit|smoke_profile_expected_exit|smoke_profile_exit)
+        [ "$value" = "1" ] || die "generated container receipt $key mismatch"
+        ;;
+      smoke_negative_diagnostic)
+        [ "$value" = "display_required" ] || die "generated container receipt negative smoke diagnostic mismatch"
+        ;;
+      smoke_config_diagnostic)
+        [ "$value" = "config_open_failed" ] || die "generated container receipt config smoke diagnostic mismatch"
+        ;;
+      smoke_profile_diagnostic)
+        [ "$value" = "invalid_security_profile_material" ] || die "generated container receipt profile smoke diagnostic mismatch"
+        ;;
+      rootfs_inventory_scope)
+        [ "$value" = "merged_image_filesystem_tar_inventory_not_security_scan" ] || die "generated container receipt rootfs inventory scope mismatch"
+        ;;
+      rootfs_inventory_container_removed)
+        [ "$value" = "true" ] || die "generated container receipt inventory container removal is not true"
+        ;;
+      *)
+        die "generated container receipt contains unexpected field: $key"
+        ;;
+    esac
+  done < "$file"
+  [ "$line_count" -gt 0 ] || die "generated container receipt is empty"
+  local required
+  for required in \
+    schema_version source_base_rev build_mode candidate_patch_sha256 \
+    source_manifest_sha256 source_tree_files context_manifest_sha256 context_files \
+    base_image base_image_release base_image_platform base_image_id runtime_image \
+    runtime_base_image_id build_stage_image_id runtime_image_id build_invocation_id \
+    go_toolchain go_toolchain_url go_toolchain_sha256 go_module_proxy go_sumdb \
+    go_env go_work go_flags go_private goos goarch cgo_enabled buildvcs docker_pull \
+    docker_platform concurrency_scope docker_context docker_client_version \
+    docker_server_version docker_buildx_version docker_builder_name \
+    docker_builder_driver docker_builder_endpoint docker_builder_buildkit_version \
+    docker_backend_model image_tag image_id published_tag_id image_platform image_user \
+    image_entrypoint image_exposed_ports smoke_negative_expected_exit smoke_negative_exit \
+    smoke_negative_diagnostic smoke_config_expected_exit smoke_config_exit \
+    smoke_config_diagnostic smoke_profile_expected_exit smoke_profile_exit \
+    smoke_profile_diagnostic smoke_image_id_after image_config_sha256 \
+    image_inspect_sha256 image_history_sha256 rootfs_inventory_scope \
+    rootfs_inventory_source_image_id rootfs_inventory_container_id \
+    rootfs_inventory_container_removed rootfs_inventory_sha256 rootfs_inventory_entries \
+    build_stage_log_sha256 runtime_stage_log_sha256 build_repositories_sha256 \
+    runtime_repositories_sha256 build_packages_sha256 runtime_packages_sha256 \
+    smoke_log_sha256 smoke_failclosed_log_sha256 smoke_config_failclosed_log_sha256 \
+    smoke_profile_failclosed_log_sha256 include_package_lock_sha256; do
+    [[ "$seen_fields" == *" $required "* ]] || die "generated container receipt is missing required field: $required"
+  done
+  if [ "${receipt_values[build_mode]}" = "release-clean" ]; then
+    [ "${receipt_values[candidate_patch_sha256]}" = "none" ] || die "generated release-clean receipt has a candidate patch digest"
+  else
+    [[ "${receipt_values[candidate_patch_sha256]}" =~ ^[0-9a-f]{64}$ ]] || die "generated candidate-snapshot receipt is missing its candidate patch digest"
+  fi
+  local same_id_key
+  for same_id_key in image_id published_tag_id smoke_image_id_after rootfs_inventory_source_image_id; do
+    [ "${receipt_values[$same_id_key]}" = "${receipt_values[runtime_image_id]}" ] || die "generated container receipt $same_id_key does not match runtime_image_id"
+  done
+  [ "${receipt_values[build_stage_image_id]}" != "${receipt_values[runtime_image_id]}" ] || die "generated container receipt has identical build-stage and runtime image IDs"
+}
+
 cleanup() {
   local rc=$?
   set +e
@@ -185,14 +446,19 @@ snapshot_dir="$RBEE_SNAPSHOT_DIR"
 source_manifest="$RBEE_SNAPSHOT_MANIFEST"
 build_mode="$RBEE_SNAPSHOT_BUILD_MODE"
 patch_sha="$RBEE_SNAPSHOT_PATCH_SHA"
-source_manifest_sha="$(sha256sum "$source_manifest" | awk '{print $1}')"
-source_file_count="$(awk 'NR > 1 { n++ } END { print n + 0 }' "$source_manifest")"
+[[ "$patch_sha" =~ ^(none|[0-9a-f]{64})$ ]] || die "source snapshot candidate patch digest is malformed"
+receipt_digest_file "source manifest" "$source_manifest"
+source_manifest_sha="$RECEIPT_DIGEST"
+receipt_manifest_count "source manifest" "$source_manifest"
+source_file_count="$RECEIPT_COUNT"
 
 context_dir="$work_dir/context"
 context_manifest="$work_dir/context-manifest.txt"
 snapshot_copy_context "$snapshot_dir" "$context_dir" "$context_manifest"
-context_manifest_sha="$(sha256sum "$context_manifest" | awk '{print $1}')"
-context_file_count="$(awk 'NR > 1 { n++ } END { print n + 0 }' "$context_manifest")"
+receipt_digest_file "context manifest" "$context_manifest"
+context_manifest_sha="$RECEIPT_DIGEST"
+receipt_manifest_count "context manifest" "$context_manifest"
+context_file_count="$RECEIPT_COUNT"
 
 lock_file="$snapshot_dir/deploy/container-package-lock.txt"
 if [ ! -f "$lock_file" ] || [ -L "$lock_file" ]; then
@@ -502,15 +768,67 @@ docker rm "$inspect_container_id" >/dev/null || die "failed to remove disposable
 inspect_container_created=0
 inspect_container_id=""
 
-check_tag_absent " during pre-publication check"
-if ! docker tag "$runtime_id" "$image_tag"; then
-  die "failed to publish image tag $image_tag"
-fi
-tag_publish_attempted=1
-published_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to inspect published image tag"
-validate_image_id "$published_id" "published tag inspection"
-[ "$published_id" = "$runtime_id" ] || die "published image tag resolves to an unexpected image ID"
+# Compute, check and re-verify every required receipt digest/count before the
+# final tag or any success receipt is published. Omitted or malformed hash
+# output must fail closed rather than being interpolated into a heredoc.
+receipt_digest_file "image config" "$output_dir/image-config.json"
+image_config_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "image inspect" "$output_dir/image-inspect.json"
+image_inspect_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "image history" "$output_dir/image-history.json"
+image_history_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "rootfs inventory" "$output_dir/rootfs-inventory.txt"
+rootfs_inventory_sha256="$RECEIPT_DIGEST"
+receipt_count_file "rootfs inventory" "$output_dir/rootfs-inventory.txt"
+rootfs_inventory_entries="$RECEIPT_COUNT"
+receipt_digest_file "build stage log" "$output_dir/build-stage.log"
+build_stage_log_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "runtime stage log" "$output_dir/runtime-stage.log"
+runtime_stage_log_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "build repositories" "$output_dir/build-repositories.txt"
+build_repositories_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "runtime repositories" "$output_dir/runtime-repositories.txt"
+runtime_repositories_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "build packages" "$output_dir/build-packages.txt"
+build_packages_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "runtime packages" "$output_dir/runtime-packages.txt"
+runtime_packages_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "smoke log" "$output_dir/smoke.log"
+smoke_log_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "smoke failclosed log" "$output_dir/smoke-failclosed.log"
+smoke_failclosed_log_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "smoke config failclosed log" "$output_dir/smoke-config-failclosed.log"
+smoke_config_failclosed_log_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "smoke profile failclosed log" "$output_dir/smoke-profile-failclosed.log"
+smoke_profile_failclosed_log_sha256="$RECEIPT_DIGEST"
+receipt_digest_file "package lock" "$lock_file"
+include_package_lock_sha256="$RECEIPT_DIGEST"
 
+# Re-verify hashes/counts immediately before receipt generation so a vanished
+# or changed evidence file cannot be covered by a stale computed digest.
+verify_receipt_digest_file "source manifest" "$source_manifest" "$source_manifest_sha"
+verify_receipt_manifest_count_file "source manifest" "$source_manifest" "$source_file_count"
+verify_receipt_digest_file "context manifest" "$context_manifest" "$context_manifest_sha"
+verify_receipt_manifest_count_file "context manifest" "$context_manifest" "$context_file_count"
+verify_receipt_digest_file "image config" "$output_dir/image-config.json" "$image_config_sha256"
+verify_receipt_digest_file "image inspect" "$output_dir/image-inspect.json" "$image_inspect_sha256"
+verify_receipt_digest_file "image history" "$output_dir/image-history.json" "$image_history_sha256"
+verify_receipt_digest_file "rootfs inventory" "$output_dir/rootfs-inventory.txt" "$rootfs_inventory_sha256"
+verify_receipt_count_file "rootfs inventory" "$output_dir/rootfs-inventory.txt" "$rootfs_inventory_entries"
+verify_receipt_digest_file "build stage log" "$output_dir/build-stage.log" "$build_stage_log_sha256"
+verify_receipt_digest_file "runtime stage log" "$output_dir/runtime-stage.log" "$runtime_stage_log_sha256"
+verify_receipt_digest_file "build repositories" "$output_dir/build-repositories.txt" "$build_repositories_sha256"
+verify_receipt_digest_file "runtime repositories" "$output_dir/runtime-repositories.txt" "$runtime_repositories_sha256"
+verify_receipt_digest_file "build packages" "$output_dir/build-packages.txt" "$build_packages_sha256"
+verify_receipt_digest_file "runtime packages" "$output_dir/runtime-packages.txt" "$runtime_packages_sha256"
+verify_receipt_digest_file "smoke log" "$output_dir/smoke.log" "$smoke_log_sha256"
+verify_receipt_digest_file "smoke failclosed log" "$output_dir/smoke-failclosed.log" "$smoke_failclosed_log_sha256"
+verify_receipt_digest_file "smoke config failclosed log" "$output_dir/smoke-config-failclosed.log" "$smoke_config_failclosed_log_sha256"
+verify_receipt_digest_file "smoke profile failclosed log" "$output_dir/smoke-profile-failclosed.log" "$smoke_profile_failclosed_log_sha256"
+verify_receipt_digest_file "package lock" "$lock_file" "$include_package_lock_sha256"
+
+# This receipt uses only checked, validated variables; no command substitution
+# or unchecked producer output is evaluated inside the heredoc.
 manifest_tmp="$work_dir/container-manifest.txt"
 cat > "$manifest_tmp" <<EOF
 schema_version=5
@@ -557,7 +875,7 @@ docker_builder_buildkit_version=$docker_builder_buildkit_version
 docker_backend_model=default-local-docker-driver
 image_tag=$image_tag
 image_id=$runtime_id
-published_tag_id=$published_id
+published_tag_id=$runtime_id
 image_platform=$image_arch
 image_user=$user_value
 image_entrypoint=$entrypoint
@@ -571,28 +889,38 @@ smoke_config_diagnostic=config_open_failed
 smoke_profile_expected_exit=1
 smoke_profile_exit=$profile_negative_rc
 smoke_profile_diagnostic=invalid_security_profile_material
-smoke_image_id_after=$published_id
-image_config_sha256=$(sha256sum "$output_dir/image-config.json" | awk '{print $1}')
-image_inspect_sha256=$(sha256sum "$output_dir/image-inspect.json" | awk '{print $1}')
-image_history_sha256=$(sha256sum "$output_dir/image-history.json" | awk '{print $1}')
+smoke_image_id_after=$runtime_id
+image_config_sha256=$image_config_sha256
+image_inspect_sha256=$image_inspect_sha256
+image_history_sha256=$image_history_sha256
 rootfs_inventory_scope=merged_image_filesystem_tar_inventory_not_security_scan
 rootfs_inventory_source_image_id=$runtime_id
 rootfs_inventory_container_id=$rootfs_container_record
 rootfs_inventory_container_removed=true
-rootfs_inventory_sha256=$(sha256sum "$output_dir/rootfs-inventory.txt" | awk '{print $1}')
-rootfs_inventory_entries=$(wc -l < "$output_dir/rootfs-inventory.txt" | tr -d ' ')
-build_stage_log_sha256=$(sha256sum "$output_dir/build-stage.log" | awk '{print $1}')
-runtime_stage_log_sha256=$(sha256sum "$output_dir/runtime-stage.log" | awk '{print $1}')
-build_repositories_sha256=$(sha256sum "$output_dir/build-repositories.txt" | awk '{print $1}')
-runtime_repositories_sha256=$(sha256sum "$output_dir/runtime-repositories.txt" | awk '{print $1}')
-build_packages_sha256=$(sha256sum "$output_dir/build-packages.txt" | awk '{print $1}')
-runtime_packages_sha256=$(sha256sum "$output_dir/runtime-packages.txt" | awk '{print $1}')
-smoke_log_sha256=$(sha256sum "$output_dir/smoke.log" | awk '{print $1}')
-smoke_failclosed_log_sha256=$(sha256sum "$output_dir/smoke-failclosed.log" | awk '{print $1}')
-smoke_config_failclosed_log_sha256=$(sha256sum "$output_dir/smoke-config-failclosed.log" | awk '{print $1}')
-smoke_profile_failclosed_log_sha256=$(sha256sum "$output_dir/smoke-profile-failclosed.log" | awk '{print $1}')
-include_package_lock_sha256=$(sha256sum "$lock_file" | awk '{print $1}')
+rootfs_inventory_sha256=$rootfs_inventory_sha256
+rootfs_inventory_entries=$rootfs_inventory_entries
+build_stage_log_sha256=$build_stage_log_sha256
+runtime_stage_log_sha256=$runtime_stage_log_sha256
+build_repositories_sha256=$build_repositories_sha256
+runtime_repositories_sha256=$runtime_repositories_sha256
+build_packages_sha256=$build_packages_sha256
+runtime_packages_sha256=$runtime_packages_sha256
+smoke_log_sha256=$smoke_log_sha256
+smoke_failclosed_log_sha256=$smoke_failclosed_log_sha256
+smoke_config_failclosed_log_sha256=$smoke_config_failclosed_log_sha256
+smoke_profile_failclosed_log_sha256=$smoke_profile_failclosed_log_sha256
+include_package_lock_sha256=$include_package_lock_sha256
 EOF
+validate_container_receipt_file "$manifest_tmp"
+
+check_tag_absent " during pre-publication check"
+if ! docker tag "$runtime_id" "$image_tag"; then
+  die "failed to publish image tag $image_tag"
+fi
+tag_publish_attempted=1
+published_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to inspect published image tag"
+validate_image_id "$published_id" "published tag inspection"
+[ "$published_id" = "$runtime_id" ] || die "published image tag resolves to an unexpected image ID"
 
 final_tag_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to re-verify published image tag"
 validate_image_id "$final_tag_id" "published tag re-verification"
