@@ -31,8 +31,8 @@ func requireBuildGo(t *testing.T) string {
 	}
 	versionCmd := exec.Command(goPath, "env", "GOVERSION")
 	versionOut, err := versionCmd.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(versionOut)) != "go1.26.11" {
-		t.Skipf("build fixture requires Go 1.26.11 on PATH (got %q, %v)", strings.TrimSpace(string(versionOut)), err)
+	if err != nil || strings.TrimSpace(string(versionOut)) != "go1.26.12" {
+		t.Skipf("build fixture requires Go 1.26.12 on PATH (got %q, %v)", strings.TrimSpace(string(versionOut)), err)
 	}
 	return goPath
 }
@@ -129,7 +129,7 @@ exec %q "$@"
 		wants := map[string]string{
 			"build_mode":                    "release-clean",
 			"source_base_rev":               fixture.rev,
-			"go_version":                    "go1.26.11",
+			"go_version":                    "go1.26.12",
 			"gotoolchain":                   "local",
 			"goos":                          "linux",
 			"goarch":                        "amd64",
@@ -180,7 +180,7 @@ exec %q "$@"
 			"\tbuild\tGOARCH=amd64\n",
 			"\tbuild\tGOOS=linux\n",
 			"\tbuild\tGOAMD64=v1\n",
-			"go1.26.11",
+			"go1.26.12",
 		} {
 			if !strings.Contains(string(buildInfo), want) {
 				t.Fatalf("build info missing %q:\n%s", want, buildInfo)

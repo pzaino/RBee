@@ -79,6 +79,16 @@ type fakeLabDocker struct {
 	retagDerivedAfterBuild bool
 	failRemoveContainers   bool
 	preexistingLabTag      bool
+	contextName            string
+	contextCode            int
+	versionCode            int
+	clientVersion          string
+	serverVersion          string
+	buildxVersionCode      int
+	buildxVersionRaw       string
+	builderInspectCode     int
+	builderInspectRaw      string
+	lastBuildArgs          []string
 }
 
 func newFakeLabDocker() *fakeLabDocker {
@@ -135,6 +145,61 @@ func (f *fakeLabDocker) Run(args ...string) (string, string, int, error) {
 		return "", "empty docker command", 1, nil
 	}
 	switch args[0] {
+	case "context":
+		if len(args) >= 2 && args[1] == "show" {
+			if f.contextCode != 0 {
+				return "", "fake context failure\n", f.contextCode, nil
+			}
+			name := f.contextName
+			if name == "" {
+				name = "default"
+			}
+			return name + "\n", "", 0, nil
+		}
+		return "", "unsupported context command", 1, nil
+	case "version":
+		if f.versionCode != 0 {
+			return "", "fake version failure\n", f.versionCode, nil
+		}
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "Server.Version") {
+			version := f.serverVersion
+			if version == "" {
+				version = "29.9.2-ce"
+			}
+			return version + "\n", "", 0, nil
+		}
+		version := f.clientVersion
+		if version == "" {
+			version = "29.9.2-ce"
+		}
+		return version + "\n", "", 0, nil
+	case "buildx":
+		if len(args) < 2 {
+			return "", "unsupported buildx command", 1, nil
+		}
+		switch args[1] {
+		case "version":
+			if f.buildxVersionCode != 0 {
+				return "", "fake buildx version failure\n", f.buildxVersionCode, nil
+			}
+			raw := f.buildxVersionRaw
+			if raw == "" {
+				raw = "github.com/docker/buildx 0.38.1 v0.38.1"
+			}
+			return raw + "\n", "", 0, nil
+		case "inspect":
+			if f.builderInspectCode != 0 {
+				return "", "fake builder inspect failure\n", f.builderInspectCode, nil
+			}
+			raw := f.builderInspectRaw
+			if raw == "" {
+				raw = "Name:          default\nDriver:        docker\n\nNodes:\nName:             default\nEndpoint:         default\nStatus:           running\nBuildKit version: v0.34.0\n"
+			}
+			return raw, "", 0, nil
+		default:
+			return "", "unsupported buildx command", 1, nil
+		}
 	case "image":
 		if len(args) < 2 || args[1] != "inspect" {
 			return "", "unsupported image command", 1, nil
@@ -196,6 +261,7 @@ func (f *fakeLabDocker) Run(args ...string) (string, string, int, error) {
 		iidFile := ""
 		dockerfile := ""
 		contextDir := args[len(args)-1]
+		f.lastBuildArgs = append([]string(nil), args...)
 		var labels []map[string]string
 		for i := 1; i < len(args); i++ {
 			switch args[i] {
@@ -219,7 +285,7 @@ func (f *fakeLabDocker) Run(args ...string) (string, string, int, error) {
 					dockerfile = args[i+1]
 					i++
 				}
-			case "--platform", "--pull":
+			case "--platform", "--pull", "--builder":
 				i++
 			}
 		}

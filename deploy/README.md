@@ -15,9 +15,10 @@ metrics contracts are in [../docs/api.md](../docs/api.md) and
 
 | File | Purpose |
 |---|---|
-| `build.sh` | Release/candidate native build of the complete source tree from an exact verified Git snapshot, with pinned Go/module verification and build manifest/checksum output. |
-| `build-container.sh` | Builds and smokes the linux/amd64 container recipe from that exact verified snapshot, with an allowlisted context, immutable base digests, exclusive per-tag locking, classified negative smokes, image-ID verification and a checked package lock. |
+| `build.sh` | Release/candidate native build of the complete source tree from an exact verified Git snapshot, with pinned Go/module verification, atomic private output ownership and build manifest/checksum output. |
+| `build-container.sh` | Builds and smokes the linux/amd64 container recipe from that exact verified snapshot, with an allowlisted context, immutable base digests, exclusive per-tag locking, validated default-local Docker backend/builder enforcement, atomic private output ownership, classified negative smokes, image-ID verification and a checked package lock. |
 | `snapshot.sh` | Shared snapshot helper: materialises the exact expected commit directly from canonical Git objects into a private directory with an isolated Git environment (replace refs, attributes and filters disabled), validates tree entries/paths/modes, validates and applies an optional candidate patch once against an exact temporary tree, and records file modes/hashes. |
+| `output.sh` | Shared output ownership/publication helper: fixed per-UID path-keyed lock, atomic exclusive directory claim or owner-only empty-directory claim, symlink/canonical/late-path refusal, ownership marker, private modes, final-manifest-last atomic no-replace publication and owned failure cleanup. |
 | `Dockerfile`, `Dockerfile.dockerignore` | Multi-stage linux/amd64 build and minimal unprivileged runtime stage. |
 | `container-package-lock.txt` | Exact APK package versions for the build and runtime stages. |
 | `provision-lab.sh` | Lab-only ephemeral generator for protected tokens or short-lived TLS/mTLS material and runnable loopback configuration. |
@@ -53,15 +54,15 @@ a new management service or API.
   must be executed on arm64 before any arm64 claim; real native arm64
   execution remains BLOCKED/unqualified in D07 (only a separate CGO-free
   cross-build may be recorded).
-- Toolchain pin: Go 1.26.11 with `GOTOOLCHAIN=local`, `CGO_ENABLED=1`,
+- Toolchain pin: approved D09 Go 1.26.12 with `GOTOOLCHAIN=local`, `CGO_ENABLED=1`,
   `-mod=readonly` and `-trimpath`. Keep the existing RobotGo v0.110.8, XGB
   v0.10.0 and x/image v0.38.0 pins unchanged.
 
 The official Go release metadata for this pin lists:
 
 ```text
-go1.26.11.linux-amd64.tar.gz  sha256 9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
-go1.26.11.linux-arm64.tar.gz  sha256 6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+go1.26.12.linux-amd64.tar.gz  sha256 625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
+go1.26.12.linux-arm64.tar.gz  sha256 f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428
 ```
 
 The container recipe uses only the linux/amd64 archive and verifies the SHA-256
@@ -73,7 +74,7 @@ and does not fetch a floating default branch.
 ### Host build
 
 ```sh
-export PATH="/path/to/go1.26.11/bin:$PATH"
+export PATH="/path/to/go1.26.12/bin:$PATH"
 export GOTOOLCHAIN=local
 
 deploy/build.sh \
@@ -117,12 +118,26 @@ and cache-program overrides, then sets `GOTOOLCHAIN=local`, `GOWORK=off`,
 `GOENV=off` (environment file disabled), empty `GOFLAGS`, `GO111MODULE=on`,
 `GOPROXY=off`, `GOSUMDB=sum.golang.org`, empty private proxy overrides,
 `CGO_ENABLED=1`, `GOOS=linux`, `GOARCH=amd64`, `GOAMD64=v1`, `CC=gcc`, a
-private `GOTMPDIR` inside the build work directory and the verified Go 1.26.11
+private `GOTMPDIR` inside the build work directory and the verified Go 1.26.12
 toolchain. They verify effective `go env` values, tool identity/hashes and
 module pins, run `go mod verify`, build the whole tree with
 `-mod=readonly -buildvcs=false`, optionally `-trimpath`, and refuse an output
 directory inside the source tree, a symlink output path or a non-empty output
-directory. They verify each ELF artifact with `file`, `readelf` and `ldd`
+directory. Output ownership is atomic and shared with the container recipe:
+the final path is claimed under the fixed per-UID path-keyed lock directory
+`/tmp/rbee-output-locks-<uid>` independent of `TMPDIR`, either by exclusive
+`mkdir` for a new path or, for the retained host empty-directory contract, by
+claiming an existing empty owner-only (`0700`) directory owned by the invoking
+user; existing non-empty, non-owner-only, symlink, alias-traversing, late or
+untrusted-parent paths are refused without modifying them. The claimed
+directory is `0700`, carries a `0600` `.rbee-output-owner` marker, and all
+files are published without replacing existing entries with the completed
+manifest last (`build-manifest.txt` schema 3 remains compatible). Failures
+before claim leave the path untouched; failures after claim remove only this
+invocation's published files and leave `FAILED` with no success manifest.
+These guarantees cover cooperating operator jobs using a trustworthy local
+parent filesystem; they are not protection against arbitrary malicious code
+running as the same UID or a separate mount namespace. They verify each ELF artifact with `file`, `readelf` and `ldd`
 (rejecting unresolved dynamic libraries while distinguishing static or dynamic
 closure), and check `go version -m` build info for the expected module/tool and
 `GOAMD64=v1` flags. They write:
@@ -167,24 +182,42 @@ Requirements:
   floating tag or `--pull` fallback). The same digest is used for both stages.
 - Host `flock`, `readelf`, `ldd`, `file` and `tar` utilities. Supported
   coordination boundary: one trusted operator UID using the default local
-  Docker daemon/context. Each invocation holds an exclusive non-blocking
-  `flock` for its chosen final tag in the fixed per-operator directory
-  `/tmp/rbee-container-build-locks-<uid>` independent of caller `TMPDIR`
-  (validating owner, mode, directory/file type and symlinks). `DOCKER_HOST`,
-  `DOCKER_CONTEXT` and non-default contexts are refused; multiple users
-  sharing a daemon or multiple hosts require isolated daemons. No predictable
-  `<tag>-build` image tag is created or touched. Ambiguous tag inspection/
-  permission/daemon failures are rejected rather than treated as absence, and
-  existing final tags are refused before output creation.
-- Outbound HTTPS during the build stage to the official Go 1.26.11 archive URL
-  `https://go.dev/dl/go1.26.11.linux-amd64.tar.gz` (SHA-256 verified before
+  Docker daemon/context and the default local builder. Each invocation holds an
+  exclusive non-blocking `flock` for its chosen final tag in the fixed
+  per-operator directory `/tmp/rbee-container-build-locks-<uid>` independent of
+  caller `TMPDIR` (validating owner, mode, directory/file type and symlinks).
+  `DOCKER_HOST`, `DOCKER_CONTEXT`, `BUILDX_BUILDER`, `BUILDKIT_HOST`,
+  `BUILDX_CONFIG`, `DOCKER_CONFIG` and `DOCKER_BUILDKIT` are refused when set;
+  `docker context show`, client/server version, `docker buildx version` and
+  `docker buildx inspect` must resolve to the default local context and the
+  single-node `default` builder with `docker` driver, `default` endpoint and
+  `running` status before any source context reaches Docker. Both build stages
+  explicitly bind `--builder default` and record non-secret
+  context/client/server/buildx/builder/driver/endpoint/BuildKit provenance in
+  the schema 5 manifest. Supported/tested behaviour is Docker 29.9.2-ce,
+  buildx 0.38.1 (v0.38.1), BuildKit v0.34.0; inspection/version errors or
+  alternate/remote builders fail closed. Multiple users sharing a daemon or
+  multiple hosts require isolated daemons. No predictable `<tag>-build` image
+  tag is created or touched. Ambiguous tag inspection/permission/daemon
+  failures are rejected rather than treated as absence, and existing final
+  tags are refused before output creation. The new `--output-dir` path must not
+  exist: ownership is atomically claimed under the shared fixed per-UID
+  path-keyed output lock (`/tmp/rbee-output-locks-<uid>`) with canonical
+  alias/symlink/late-path refusal, private `0700` directory and `0600`
+  `.rbee-output-owner` marker. A refused competing build never modifies the
+  winner's directory, tag, receipt or `FAILED` record; a failed claimed build
+  removes only its own partial success files, records cleanup/uncertainty
+  status in `FAILED` without claiming unconfirmed removal, and retains created
+  immutable IDs for operator review.
+- Outbound HTTPS during the build stage to the official Go 1.26.12 archive URL
+  `https://go.dev/dl/go1.26.12.linux-amd64.tar.gz` (SHA-256 verified before
   extraction) and to the explicit Go module proxy
   `https://proxy.golang.org` with `GOSUMDB=sum.golang.org` (checked against
   `go.sum`). There is no network access, package install or build toolchain in
   the runtime stage. The Dockerfile sets `GOWORK=off`, `GOENV=off`, empty
   `GOFLAGS`/private proxy overrides, `GOPROXY`, `GOSUMDB`, `CGO_ENABLED=1`,
   `GOOS=linux`, `GOARCH=amd64`, `CC=gcc`, and checks these values plus
-  `go1.26.11` before building.
+  `go1.26.12` before building.
 - The source context is materialised from the same exact verified snapshot
   through `snapshot_copy_context` and an explicit allowlist (`go.mod`,
   `go.sum`, `LICENSE`, `README.md`, `autobuild.sh`, `cmd/`, `internal/`,
@@ -220,12 +253,15 @@ build-stage/runtime IDs, invocation/provenance labels, IDs for every operation,
 package/repository evidence, full image inspect/config/history, and the
 disposable-container `docker export` rootfs inventory (including `/root`,
 explicitly labelled `merged_image_filesystem_tar_inventory_not_security_scan`).
-On failure it writes `FAILED` with any created immutable IDs for explicit
-operator review, writes no validated manifest, never force-removes unverified
-images or unrelated tags, removes only its recorded inspection container, and
-un-tags the final tag only while it still resolves to this invocation's
-immutable runtime ID. Historical schema 4 receipts remain historical evidence;
-schema 5 is the D08 output. Runtime contract:
+On failure it writes `FAILED` with any created immutable IDs and cleanup
+outcome for explicit operator review, writes no validated manifest, never
+force-removes unverified images or unrelated tags, removes only its recorded
+inspection container, and un-tags the final tag only while it still resolves to
+this invocation's immutable runtime ID; failed cleanup removal is recorded as
+uncertain rather than claimed removed. Historical schema 4 receipts remain
+historical evidence; schema 5 remains the compatible D09 output with added
+`docker_context`, client/server/buildx/builder/driver/endpoint/BuildKit and
+`docker_backend_model` fields. Runtime contract:
 
 - runs as UID/GID `10001:10001`, with no build toolchain, source tree or Go
   compiler in the runtime stage;
@@ -251,14 +287,29 @@ schema 5 is the D08 output. Runtime contract:
   secret scanner. The opt-in D07 container-native Xvfb event smoke
   (`RBEE_CONTAINER_NATIVE_X11_TEST=1` with
   `RBEE_D07_CONTAINER_RUNTIME_IMAGE=<owned runtime image>` and optional
-  `RBEE_CONTAINER_LAB_EVIDENCE_DIR`) resolves and binds a verified full
-  runtime image ID through a unique temporary base alias, validates immutable
-  runtime/derived IDs/labels, compares runtime package versions against the
-  derived fixture while recording pinned fixture-only additions, verifies
-  binary hashes separately, runs the shipped binaries with an owned Xvfb under
-  `--network none`, read-only rootfs, unprivileged user, dropped capabilities
-  and bounded tmpfs, and cleans only recorded owned containers/tags/images with
-  retag/ownership guards. It verifies authenticated SDK input,
+  `RBEE_CONTAINER_LAB_EVIDENCE_DIR`, optional
+  `RBEE_CONTAINER_LAB_SOURCE_MANIFEST=<schema 5 container-manifest.txt>` and
+  `RBEE_CONTAINER_LAB_RUNTIME_IMAGE_ID=<expected full immutable ID>` for
+  release-qualified mode) validates the default local Docker builder/backend,
+  resolves and binds a verified full runtime image ID through a unique temporary
+  base alias, validates immutable runtime/derived IDs/labels, compares runtime
+  package versions against the derived fixture while recording pinned
+  fixture-only additions, verifies binary hashes separately, runs the shipped
+  binaries with an owned Xvfb under `--network none`, read-only rootfs,
+  unprivileged user, dropped capabilities and bounded tmpfs, and cleans only
+  recorded owned containers/tags/images with retag/ownership guards. Docker
+  commands and generated driver builds have bounded durations/output and an
+  independent bounded cleanup budget; timeout/signal/cancellation/engine errors
+  are distinct from expected refusal, and ambiguous cleanup preserves known
+  IDs rather than claiming removal. When a source receipt is supplied,
+  release-qualified mode requires the exact schema 5 manifest, source HEAD,
+  source/context/patch identity, expected runtime ID, evidence file hashes,
+  package/repository inventories, image metadata and labels; ad hoc runs remain
+  available only with an explicit `ad_hoc_not_release_qualified` label. An
+  evidence directory must be a new private path with a trustworthy parent; the
+  exclusive claimed directory retains `FAILED` without a success manifest on
+  failure and writes the success summary only after complete verification and
+  confirmed cleanup. It verifies authenticated SDK input,
   replay/refusal/outcome semantics, sandbox policy and redacted logs. It is
   local container-lab evidence, not a production deployment or approved
   scanner result. Opt-in Chromium and Firefox local fixture qualification
@@ -783,7 +834,7 @@ deployment capacity from the actual configured values, not only rate limits.
 Before any VDI deployment is approved:
 
 - [ ] verified source revision/patch SHA-256 and snapshot source/context
-      manifests; Go 1.26.11, `GOTOOLCHAIN=local`, `GOAMD64=v1`, controlled
+      manifests; Go 1.26.12, `GOTOOLCHAIN=local`, `GOAMD64=v1`, controlled
       cleared inherited compiler/CGO environment, `GOWORK=off`/`GOENV=off`/
       empty `GOFLAGS` and unchanged module/tool pins; native build ELF/ldd/
       build-info closure verified on matching runtime (or Alpine 3.24.4
@@ -814,32 +865,35 @@ Before any VDI deployment is approved:
       overwrite, no revoked credential resurrection;
 - [ ] capacity/outcome/rate/connection budgets sized for workload, dedicated
       metrics scraper, backoff and fleet bandwidth planned;
-- [ ] known risk review: Go 1.26.11 deferred advisories GO-2026-7052/7051/7049
-      (fixed in Go 1.26.12; report govulncheck exit 3, not a clean scan; D08
-      upgrade decision remains blocked pending explicit maintainer approval),
-      RobotGo mid-CGO display loss can terminate the process and requires
-      supervisor reset, X11 shared-display trust limitation, no native arm64
-      qualification, and controlled local browser fixtures are not a production
-      target VDI/browser qualification. Real isolated Supervisor 4.2.5
-      parse/start/stop policy tests and container-native/browser fixtures are
-      available opt-in and recorded in release-validation; target VDI
-      Supervisor/account/browser policy remains an operator/external gate.
-      Approved vulnerability/image-secret scanners and external CodeQL remain
-      explicitly BLOCKED where tooling/databases are unavailable (CodeQL
-      workflow is disabled_inactivity with no exact-SHA runs); built-in
-      path/allowlist checks are not a scanner guarantee;
+- [ ] known risk review: D09 implemented the explicitly maintained-approved Go
+      1.26.12 patch upgrade; `govulncheck` on final source/toolchain/current DB
+      exits 0 with no reachable vulnerabilities (not a clean claim for
+      unavailable external scanners/CodeQL), RobotGo mid-CGO display loss can
+      terminate the process and requires supervisor reset, X11 shared-display
+      trust limitation, no native arm64 qualification, and controlled local
+      browser fixtures are not a production target VDI/browser qualification.
+      The D05 T27 request-ID audit policy remains an explicit OPEN/PARTIAL
+      decision. Real isolated Supervisor 4.2.5 parse/start/stop policy tests and
+      container-native/browser fixtures are available opt-in and recorded in
+      release-validation; target VDI Supervisor/account/browser policy remains
+      an operator/external gate. Approved vulnerability/image-secret scanners
+      and external CodeQL remain explicitly BLOCKED where tooling/databases are
+      unavailable (CodeQL workflow is disabled_inactivity with no exact-SHA
+      runs); built-in path/allowlist checks are not a scanner guarantee;
 - [ ] maintainer review of the published increment and successor CI on the
-      published SHA before D09; baseline CI is not candidate CI; no commit/
-      push/merge/tag or production deployment is performed by this repository
-      task.
+      published SHA before D09; published D08 baseline CI failed the CGO-free
+      test and remains a red starting state; no commit/push/merge/tag,
+      CI rerun or production deployment is performed by this repository task.
 
-Current D08 delivery status is **local safety/qualification evidence only;
-publication, Go-patch and target/security gates pending**. Controlled local
-Chromium/Firefox fixtures, container ownership/immutable-ID regression and
-container-native Xvfb smoke passed on local owned displays/namespaces;
-real target VDI/browser qualification, real native arm64 CGO execution,
-Go 1.26.12 upgrade approval, approved OS/image-secret scanners and external
-CodeQL remain BLOCKED/external; read-only CROWler review identified
-incompatible browser-visible/legacy transport and launch policy assumptions
-without any CROWler change; production remote activation remains disabled and
-requires explicit future approval.
+Current D09 delivery status is **local safety/qualification evidence only;
+publication, successor CI and external assurance gates pending**. Controlled
+local Chromium/Firefox fixtures, container ownership/immutable-ID regression,
+default-local-builder enforcement and container-native release-qualified smoke
+passed on local owned displays/namespaces; Go 1.26.12 upgrade and
+output/receipt/lifecycle fixes are implemented and locally verified, while
+D05 T27 audit policy remains OPEN/PARTIAL, approved OS/image-secret scanners
+and external CodeQL remain BLOCKED/external, native arm64/target VDI/browser
+remain unqualified, and production remote activation remains disabled and
+requires explicit future approval. The D08 read-only CROWler assessment remains
+historical source evidence only; no CROWler implementation or downstream
+integration was performed.

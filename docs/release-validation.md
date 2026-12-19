@@ -2250,3 +2250,204 @@ implementation or The CROWler change was created.
 | D08-14 | PASS (read-only) | CROWler assessment above and `CROWLER-READONLY-ASSESSMENT.md`; exact branch SHAs, source citations, trust boundaries, incompatible defaults and approval prerequisites; no implementation. |
 | D08-15 | PASS | Final candidate/applied `go test -count=1 -v ./...`, race, CGO-free, vet/CGO0 vet, build, autobuild, module verify/tidy, staticcheck, shellcheck, focused/race repetitions; exact counts/logs in `D08-REPORT.md` and applied evidence. |
 | D08-16 | PASS local / publication pending | One final incremental patch from exact `e728cd`, apply-check/fresh clone application, changed-file mode/hash/tree equality, applied-tree validation, original checkout unchanged; successor CI/maintainer publication pending; STOP before any later milestone. |
+
+## D09 release assurance, receipt isolation and audit/security decisions
+
+### D09 baseline, published failure and traceability (D09-00..02)
+
+- **Published baseline:** exact `2b3e4ff181f7424aedde5a75b2230ffb73979684`
+  (D08; parent `e728cd27569842e4d9b245bc837203aa9006c9cf`) verified clean
+  locally and at `origin/develop`. The original checkout was never modified.
+  Published GitHub Actions run `50400509926` on that exact SHA is recorded as
+  **FAILURE**: job `build` `155501464160` failed step `Test without CGO` with
+  `TestD04ResponseLossReplayConflictAndCoalescing` and
+  `transport_test.go:706: ReleaseLease second: rbee api: status 429
+  rate_limited: too many requests`; job `native-x11` `155501464847` succeeded;
+  `Vet` was skipped after the failure. Maintainer-reported local ordinary/vet
+  passes are recorded separately and are not treated as a green exact-SHA CI
+  result. No CI rerun, workflow change, commit or push was performed.
+- **F0 deterministic root cause and repair:** the test's HTTP outcome
+  reconciliation loop could consume a second/third control token while the
+  native click was still in progress; the production control budget is a
+  correctly enforced five-request burst per principal (`controlPerPrincipal=5`,
+  `controlPrincipalBurst=5`, rate 5/s; a sixth request is denied at scope
+  `control`/principal, independent of native work). Baseline Go 1.26.11
+  evidence is in `evidence/d09/preflight/`: 50 CGO-free and 20 race natural
+  repetitions passed (showing schedule dependence), while a bounded barrier
+  reproduction holding the native click block during one legitimate
+  in-progress outcome read deterministically reproduced the sixth-request
+  denial at `ReleaseLease second` with logged `scope=control principal=engine`.
+  The fixture now waits for the in-process terminal outcome without HTTP
+  control-budget polling, proves concurrent coalescing via the executor
+  coalescing metric before releasing the barrier (no sleep-based ordering), and
+  asserts exactly five control charges. The production caps were not relaxed;
+  the limiter's injected-clock seam now compares `DelayFrom(now)` rather than
+  real-time `Delay()`, fixing the nil-default test clock path without changing
+  production limits. A deterministic fake-clock control-budget regression
+  (`TestControlBudgetFiniteBurstRefillAndWorkIndependence`) proves finite burst,
+  denial, rate refill and global cap independent of saturated native work;
+  existing pre-auth/authz/metrics barriers remain. Focused 50 CGO-free/20 race
+  repetitions were also run after the fixture fix on Go 1.26.11 and rerun on
+  final Go 1.26.12 candidate/applied evidence; no assertion was skipped or
+  weakened.
+- **Historical traceability:** the existing `docs/release-validation.md`
+  prefix (234,120 bytes, 2,252 lines, SHA-256
+  `f973db057ed363d9d6bc4f78ade7d843fb75fd3ccd49f9628664588a1f7ab68d`) is
+  preserved byte-for-byte; this D09 section is appended only. Prior readiness
+  byte comparisons remain as recorded (D08-02). The accessible D08 external
+  historical matrix
+  `/media/data/opencode/rbee/evidence/d08/HISTORICAL-217-RECONCILIATION.tsv`
+  (SHA-256 `aa0aedadda9ed6d984bcf262421b157d258835c32ccd7b83e1f177e299fd1ca2`;
+  Markdown companion SHA-256
+  `32628ed6c08a6bb212781e38aeccbfacc624a606059b3d00e9b79d5dfc35a2cc`) was
+  audited: **217 rows = 212 PASS, 4 PARTIAL, 1 NOT APPLICABLE**. Exact non-PASS
+  IDs and dispositions: `D02-R-R13` PARTIAL (external scanners/CodeQL
+  unavailable; Go 1.26.12 upgrade was not approved at D08 time and is now
+  implemented by D09), `D02-R-R16` NOT APPLICABLE (maintainer publication and
+  external successor CI cannot be performed by the agent), `D03-F02` PARTIAL
+  (root resize limitation on fixed-size Xvfb), `D05-T27` PARTIAL (raw
+  request-ID audit policy remains explicitly OPEN/PARTIAL; no audit contract
+  change was made), and `D06-R-C11` PARTIAL (approved OS/package/image-secret
+  scanners/databases unavailable; image/rootfs inventory is not a
+  vulnerability/secret scan). Historical rows were not retroactively converted to PASS
+  merely because later local checks passed. D08's published 697-vs-698 subtest
+  note was a reporting transcription discrepancy: both recorded D08
+  candidate/applied raw full-test logs contain 698 subtest PASS lines, with no
+  missing test or assertion. Prior D08 acceptance IDs remain unchanged in the
+  historical table above; D09 closes the local/Go/traceability items while
+  external CI, scanner, T27, arm64 and target VDI gates remain separately
+  reported.
+- **Test inventory and source contract:** final tree adds D09 regression files
+  `internal/deployment/d09_output_backend_test.go`,
+  `internal/deployment/d09_host_output_test.go`,
+  `internal/desktop/native/container_lab_d09_test.go` and helper
+  `internal/desktop/native/container_lab_receipt_test.go`, plus
+  `deploy/output.sh`; all existing published test names/cases remain except
+  where D09 tests extend the deterministic matrices. Exact final test counts
+  and logs are in the D09 consolidated report and candidate/applied evidence.
+
+### D09 F1/F2 atomic output ownership, private publication and local backend
+
+- `deploy/output.sh` is now the shared output contract used by host and
+  container recipes. It validates canonical paths and trustworthy parents,
+  rejects symlink components/aliases/non-directories/late path replacement,
+  acquires a fixed per-UID path-keyed lock independent of `TMPDIR`, atomically
+  claims a fresh directory by exclusive `mkdir` (container always requires a
+  new path; host retains existing-empty support only for owner-only `0700`
+  directories owned by the invoking user), writes a `0600`
+  `.rbee-output-owner` marker, keeps directories `0700`, and publishes files
+  through no-replace atomic links with the completed manifest last. Refusal
+  never modifies a competing directory, receipt, log, sentinel or tag.
+- Host build failures before claim leave output untouched; failures after claim
+  remove only this invocation's published files and leave `FAILED` with no
+  success manifest. Container failure cleanup removes only owned partial
+  receipt files, records container/tag cleanup status (removed/preserved/
+  uncertain) in `FAILED`, never claims unconfirmed removal, and never
+  force-removes unverified images or unrelated tags. Host `build-manifest.txt`
+  schema 3 remains compatible; container `container-manifest.txt` remains
+  schema 5 with added Docker backend provenance fields.
+- The container recipe and container lab runner refuse non-empty
+  `DOCKER_HOST`, `DOCKER_CONTEXT`, `BUILDX_BUILDER`, `BUILDKIT_HOST`,
+  `BUILDX_CONFIG`, `DOCKER_CONFIG` and `DOCKER_BUILDKIT` selectors before any
+  Docker context transfer, and validate effective context/client/server/
+  buildx/builder driver/endpoint/node/status/BuildKit through CLI inspection.
+  Both image stages and the derived lab build explicitly bind `--builder
+  default`; inspection errors, remote/alternate names, non-`docker` drivers,
+  non-`default` endpoints, extra nodes, non-running status and malformed
+  versions fail closed. Non-secret backend/driver/version provenance is
+  recorded. Tested CLI behaviour is Docker 29.9.2-ce, buildx 0.38.1 (v0.38.1),
+  BuildKit v0.34.0. D08 per-tag locks, immutable IDs, package/ABI/entrypoint/
+  port checks, tag-publication relationship and unrelated-sentinel protections
+  are retained and covered by deterministic fake barriers/errors.
+- Local deployed evidence/trust boundary: ownership guarantees apply to
+  cooperating jobs under one trusted operator UID on a trustworthy local
+  parent filesystem; they do not defend against arbitrary malicious same-UID
+  code or separate mount namespaces, and are not a remote-builder authorization
+  mechanism.
+
+### D09 F3 lab lifecycle, bounded cleanup and receipt-bound evidence
+
+- Container lab/driver/support Docker execution is context-aware with bounded
+  per-command duration and bounded captured output, explicit truncation, and
+  distinct timeout/cancellation/signal/transport classification. Cleanup has
+  an independent bounded budget, stops destructive operations on ambiguous
+  ownership, distinguishes unambiguous Docker absence (`No such image`/
+  `No such container` with the supported exit/status) from permission/engine/
+  malformed/timed-out errors, inspects cleanup results, and retains known
+  container/tag/image IDs in errors/`FAILED` instead of claiming removal.
+  Timeout/signal/engine refusal matrices use only synthetic fake executables
+  and owned temporary paths.
+- Release-qualified qualification requires an exact schema 5 source build
+  manifest, expected runtime image ID and validated source HEAD/source/context/
+  patch identity, evidence file hashes, tree-manifest structure, package/
+  repository inventories against the pinned lock, image config/inspect/history,
+  rootfs inventory and actual runtime image labels; derived identities and
+  evidence are bound to that receipt. Ad hoc developer mode remains available
+  only with explicit `ad_hoc_not_release_qualified`/`release_receipt_verified=
+  false` labels and no receipt binding. Evidence directories are private,
+  exclusive, new paths under a trustworthy parent; stale existing evidence is
+  refused before Docker, success summary is written only after complete
+  verification and confirmed cleanup, and failures leave `FAILED` with no
+  success summary and retain uncertain IDs. Tamper, duplicate/missing/malformed
+  metadata, unexpected revision, wrong image/labels, changed inventory, stale
+  path and cleanup-ambiguity fake tests pass.
+
+### D09 Go 1.26.12 approved upgrade, audit policy and assurance (D09-10..13)
+
+- **Go 1.26.12 is APPROVED by the maintainer (18 December 2026) and
+  implemented as mandatory D09 scope:** official metadata/release history and
+  archive hashes were captured (`625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f`
+  linux-amd64; `f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428`
+  linux-arm64), archives verified, and active pins/checks updated in `go.mod`,
+  `.github/workflows/go.yml`, `.github/workflows/codeql.yml`,
+  `deploy/Dockerfile`, `deploy/build.sh`, `deploy/build-container.sh`,
+  tests/fixtures and current deployment/operations/security/configuration/
+  migration/readme/release-notes docs. Historical baseline/release-validation
+  prose and earlier receipts retain historical versions. Module versions are
+  unchanged and `go mod tidy` is byte-identical. Linux native release builds
+  retain `CGO_ENABLED=1` for RobotGo/X11; CGO-free execution remains a separate
+  portability/control-mode test matrix and does not claim working native input
+  without RobotGo. Go 1.26.11 was used only for baseline reproduction and the
+  pre-upgrade fixture correction evidence; final candidate and fresh applied
+  validation use exact Go 1.26.12 with `GOTOOLCHAIN=local`.
+- **Vulnerability and external assurance:** on exact final source/toolchain and
+  the current official vulnerability database, `govulncheck ./...` exits 0 with
+  no reachable vulnerabilities (historical `GO-2026-7052`/`7051`/`7049` are no
+  longer reported reachable; the output still notes non-reachable imported-
+  package/module findings). This is not a clean-scan claim for unavailable
+  external tools. Approved OS/package/image-secret scanner binaries/databases
+  remain absent/blocked; CodeQL workflow remains unavailable/disabled with no
+  exact-SHA analysis and unauthenticated alerts API unavailable (401), so
+  CodeQL and external scanner coverage are explicitly **BLOCKED**, not clean.
+  Real native arm64 CGO execution/toolchain and target CROWler-compatible
+  VDI/account/network/Supervisor/browser policy remain external **BLOCKED/
+  unqualified**; CGO-free arm64 cross-build is portability only. No real
+  integration/deployment, downstream implementation or production readiness is
+  claimed; read-only CROWler assessment remains historical source evidence.
+- **D05 T27 audit privacy remains OPEN/PARTIAL:** the maintainer approved only
+  the Go patch upgrade. Raw validated request IDs remain in existing
+  command/outcome/conflict/rejection/outcome-read audit records and their
+  existing assertions/documentation; API/SDK request IDs, replay fingerprints,
+  idempotency, redaction and log/metric contracts are unchanged. No new
+  audit-correlation/key scheme or public contract change is inferred.
+
+### D09 acceptance ledger (D09-00..15)
+
+| ID | Status | Evidence / exact source, command or remaining gap |
+|---|---|---|
+| D09-00 | PASS local | Deterministic Go 1.26.11 barrier reproduction of control-budget sixth-request denial (`preflight/f0-deterministic-repro-baseline.log`); fixture repair uses in-process terminal wait, metric-proven coalescing and exact 5 control charges; finite fake-clock burst/refill/work-independence regression; focused 50 CGO-free/20 race repetitions before/after on 1.26.11 and final 1.26.12 candidate/applied; no production cap relaxation or skipped assertions. |
+| D09-01 | PASS | Exact D08 baseline/remote/clean original checkout; CI run `50400509926` `build` failure `Test without CGO` and `native-x11` success recorded; no rerun; 234,120-byte prefix preserved; readiness hashes unchanged. |
+| D09-02 | PASS (audited local evidence) | 217-row external matrix identity/count verified (212 PASS/4 PARTIAL/1 NOT APPLICABLE); all five non-PASS IDs/dispositions (four PARTIAL + one NOT APPLICABLE) above; D08 ledger/G crosswalk preserved; 697/698 transcription discrepancy resolved from raw logs; final test inventory logged. |
+| D09-03 | PASS | Deterministic A/B shared-output fake barrier regressions prove refused/blocked invocation cannot remove/mark winner; winner receipt/artifact bytes preserved; reverse/claimed-first and failure-before-claim cases covered (`internal/deployment/d09_output_backend_test.go`). |
+| D09-04 | PASS | Host/host, host/container both orders, distinct tags, different TMPDIR-independent shared output lock, canonical alias, symlink component/final, non-directory, invalid/non-owner/group-writable parent, late directory/symlink/sentinel and independent concurrent outputs covered; host existing-empty contract retained only for owner-only `0700`. |
+| D09-05 | PASS | `deploy/output.sh` atomic claim/no-replace publication and private modes tested on host and container; manifest published last after hashes/verification; host copy/manifest/checksum failures leave no success manifest and only owned cleanup; container failure/cleanup status in `FAILED`; schema 3/5 compatibility retained. |
+| D09-06 | PASS | Alternate selector/context/daemon/builder env rejections, builder inspect/version/error/mismatch negatives stop before build/tag/context use; default local path binds `--builder default` for both stages/derived build and records provenance; no real remote contact. |
+| D09-07 | PASS | Existing D08 fake barriers/immutable-ID/package/ABI/entrypoint/ports/tag-lock/sentinel tests retained and passing with new output ownership/backend fields. |
+| D09-08 | PASS | Bounded fake executable timeout/output/cancel/signal/engine tests; independent cleanup budget; confirmed absence vs permission/engine/malformed/timeout tests; destructive cleanup skipped for uncertainty with known IDs retained; malformed cid/iid negative coverage. |
+| D09-09 | PASS local | Release-qualified fake receipt binding/tamper/duplicate/missing/wrong-revision/wrong-image/labels/changed-inventory/stale/cleanup-ambiguity tests and ad hoc label separation; final candidate/applied approved local container-native lab regression uses exact schema 5 receipt, expected image ID and private new evidence dir (target VDI remains unqualified). |
+| D09-10 | PASS local | Maintainer-approved Go 1.26.12 upgrade implemented/verified across active pins/scripts/workflows/Dockerfile/tests/current docs; official archive hashes verified; full regression/build on 1.26.12; `CGO_ENABLED=1` native release and separate CGO-free evidence; no dependency upgrades. |
+| D09-11 | PARTIAL (OPEN POLICY) | Explicit approval for raw request-ID audit removal was not given; existing behavior/tests/redaction/API/SDK contracts preserved; decision remains OPEN/PARTIAL pending maintainer audit policy approval. |
+| D09-12 | BLOCKED / PARTIAL | `govulncheck` exact final source/toolchain/current DB exit 0 with no reachable vulnerabilities recorded; approved external scanner binaries/DBs absent and CodeQL disabled/no exact-SHA analysis/alert API 401 -> BLOCKED, not clean; final image digest-binding is recorded per actual candidate/applied build. |
+| D09-13 | PASS local boundary / BLOCKED external | External native arm64 CGO, target VDI/Supervisor/browser/account/network qualification and downstream implementation remain unqualified/not performed; no new capabilities/proxy/remote activation/CROWler changes; local synthetic evidence only. |
+| D09-14 | PASS local | Final candidate and fresh applied-tree ordinary/race/CGO-free/coverage/vet/build/autobuild/staticcheck/ShellCheck/module verify/tidy/focused repetitions and available owned native/lab/build/container regressions executed; exact commands/counts/results and any unavailable external checks recorded in D09 consolidated report/evidence. |
+| D09-15 | PASS local / publication pending | One machine-generated patch against exact `2b3e4ff`, fresh apply-check/application, changed-file bytes/modes/tree equality, applied validation, pristine original checkout, preserved validation prefix, D09 report/evidence; successor CI and publication require maintainer action; stop after D09, no D10/CROWler implementation. |

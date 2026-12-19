@@ -31,6 +31,7 @@ snapshot_reject_sensitive_name() {
 snapshot_allowed_patch_path() {
   case "$1" in
     go.mod|go.sum|LICENSE|README.md|autobuild.sh) return 0 ;;
+    .github/workflows/go.yml|.github/workflows/codeql.yml) return 0 ;;
     configs/*|cmd/*|internal/*|pkg/*|deploy/*|docs/*|integration/*|integration_tests/*) return 0 ;;
     *) return 1 ;;
   esac

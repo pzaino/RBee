@@ -606,17 +606,14 @@ func TestD04ResponseLossReplayConflictAndCoalescing(t *testing.T) {
 	}
 	_ = raw.Close()
 	block.Release()
-	var outcome api.RequestOutcome
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		outcome, err = leased.Outcome(ctx, "d04-loss-1")
-		if err == nil && outcome.Status != string(api.OutcomeStatusInProgress) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("outcome not terminal: %#v, %v", outcome, err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Wait for the in-process terminal record before spending one HTTP
+	// control token on outcome reconciliation. The true control budget is a
+	// five-request burst per principal; polling over HTTP here conflates
+	// replay/coalescing coverage with control-budget timing.
+	d04WaitExecutorOutcomeTerminal(t, server.exec, "engine", "d04-loss-1")
+	outcome, err := leased.Outcome(ctx, "d04-loss-1")
+	if err != nil {
+		t.Fatalf("Outcome: %v", err)
 	}
 	if outcome.Status != string(api.OutcomeStatusCompleted) || outcome.Completed != 1 || outcome.Total != 1 {
 		t.Fatalf("reconciled outcome = %#v", outcome)
@@ -668,7 +665,9 @@ func TestD04ResponseLossReplayConflictAndCoalescing(t *testing.T) {
 		_, err := leased.ExecuteV2WithRequestID(ctx, api.Command{Action: api.ActionClick}, "d04-concurrent-1")
 		results <- err
 	}()
-	time.Sleep(80 * time.Millisecond)
+	// Deterministically prove the duplicate joined the in-flight request before
+	// releasing native execution; no sleep-based ordering is used.
+	d04WaitExecutorMetric(t, server.exec, "rbee_request_replay_coalescing_total", "1")
 	block.Release()
 	for i := 0; i < 2; i++ {
 		if err := <-results; err != nil {
@@ -704,6 +703,9 @@ func TestD04ResponseLossReplayConflictAndCoalescing(t *testing.T) {
 	}
 	if _, err := leased2.ReleaseLease(ctx, lease2.LeaseID); err != nil {
 		t.Fatalf("ReleaseLease second: %v", err)
+	}
+	if got := recorder.controlCount(); got != 5 {
+		t.Fatalf("control charges = %d, want exactly the finite burst of 5", got)
 	}
 }
 

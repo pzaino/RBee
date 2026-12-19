@@ -285,6 +285,60 @@ published artifact associated with this workspace.
   native arm64 CGO execution remain BLOCKED/external; local fixtures and
   container smoke are not production deployment approval.
 
+### D09 release assurance, receipt isolation and security decisions
+
+- The D08 CI CGO-free failure `TestD04ResponseLossReplayConflictAndCoalescing`
+  was traced to the test fixture polling outcome reconciliation over HTTP while
+  the finite control budget is five requests per principal; the test now waits
+  on in-process state/metrics with a deterministic coalescing assertion and
+  spends exactly the finite five-token burst, with a separate fake-clock test
+  proving burst, denial and refill independence from native work. Production
+  rate limits/bursts were not relaxed; the limiter's injected clock check now
+  uses `DelayFrom(now)` so the existing nil-default seam behaves consistently.
+- Output ownership is atomic and cross-recipe: both `deploy/build.sh` and
+  `deploy/build-container.sh` share a fixed per-UID path-keyed lock and
+  exclusive `mkdir`/owner-marker claim, reject aliases/symlinks/late paths and
+  publish a final manifest last without replacing existing entries. Host builds
+  retain existing empty output-directory support only for owner-only `0700`
+  directories and create new paths otherwise; output/evidence directories are
+  `0700` with private file modes and explicit `FAILED` records without a valid
+  success receipt. Manifest publication failures clean only this invocation's
+  files. Historical container schema 5 remains schema 5 with new backend
+  provenance fields; host schema 3 is preserved.
+- Container and lab Docker usage now explicitly enforces the default local
+  daemon/builder: `DOCKER_HOST`, `DOCKER_CONTEXT`, `BUILDX_BUILDER`,
+  `BUILDKIT_HOST`, `BUILDX_CONFIG`, `DOCKER_CONFIG` and `DOCKER_BUILDKIT` are
+  refused when set, effective context/version/buildx/builder driver/endpoint/
+  node/status/BuildKit are inspected and bound (`--builder default` for both
+  build stages and the derived lab fixture), and non-secret provenance is
+  recorded. Tested supported CLI/buildx behaviour is Docker 29.9.2-ce, buildx
+  0.38.1 (v0.38.1), BuildKit v0.34.0; inspection errors fail closed. Lab Docker
+  commands/driver builds have bounded duration/output and independent bounded
+  teardown; cleanup distinguishes unambiguous absence from permission/engine/
+  malformed/timed-out states, stops destructive cleanup for uncertain ownership
+  and retains known IDs for review.
+- Release-qualified lab evidence requires an exact schema 5 source build
+  receipt and expected runtime image ID, validates source/context/patch
+  identity, source HEAD, evidence hashes, package/repository inventory, image
+  metadata/labels, and binds derived results to that receipt. Ad hoc mode
+  remains available but is explicitly labelled
+  `ad_hoc_not_release_qualified`. Evidence directories are private, exclusive
+  and never reused; success summary is written only after complete verification
+  and confirmed cleanup, while failures leave `FAILED` and no success manifest.
+- **Go patch upgrade:** maintainer approval for Go 1.26.12 was explicitly
+  recorded and is implemented across `go.mod`, workflows, Dockerfile, build
+  scripts/tests and current docs with verified official archive hashes
+  (`625e6b...` amd64, `f9d17b...` arm64). Release native builds retain
+  `CGO_ENABLED=1` for RobotGo/X11; CGO-free execution remains a separate
+  portability/control-mode check. `govulncheck ./...` on exact source/toolchain
+  exits 0 with no reachable vulnerabilities; external scanners/CodeQL and native
+  arm64/target VDI remain BLOCKED/unqualified.
+- **D05 T27 audit privacy decision remains OPEN/PARTIAL:** the maintainer
+  approved only the Go patch upgrade; raw request-ID audit logging/tests and
+  API/SDK identifiers/redaction contracts are unchanged pending explicit audit
+  policy approval. No production readiness or downstream integration is
+  claimed.
+
 ### D08 release-safety closure and downstream read-only review
 
 - Container builds now use a fixed per-operator lock domain independent of
@@ -432,11 +486,12 @@ and credential parsing, secret-file permission checks, duplicate headers,
 work-admission rollback and keyed-limiter fail-closed behavior were hardened.
 
 See [release-validation.md](release-validation.md) for the finding table,
-regression matrix and unresolved conditions. In particular, the pinned Go
-1.26.11 standard library still carries three `net/http` findings fixed in Go
-1.26.12; the toolchain migration is CLOSED at 1.26.11 and the 1.26.12 security
-upgrade is deferred until The CROWler is migrated. The risk is documented and
-deferred, not an implementation blocker for the loopback core.
+regression matrix and unresolved conditions. Historically, the earlier
+D07/D08 gate remained on Go 1.26.11 with three `net/http` findings fixed in Go
+1.26.12. D09 subsequently completed the explicitly approved coordinated Go
+1.26.12 patch upgrade; `govulncheck` on the final source/toolchain/current
+database exits 0 with no reachable vulnerabilities, while unavailable external
+scanners/CodeQL remain explicitly BLOCKED rather than clean.
 
 ## Final gate hardening
 
@@ -466,10 +521,11 @@ findings:
 - control routes have a bounded handler-concurrency budget independent of
   native command slots.
 
-The pins remain on Go 1.26.11. The toolchain migration is CLOSED; the 1.26.12
-security upgrade is deferred until coordinated CROWler migration. `staticcheck`
-and `shellcheck` are clean; `govulncheck` reports the three standard-library
-`net/http` findings fixed only in Go 1.26.12. The outcome registry is a hard
+D09 supersedes the historical 1.26.11 pin with the approved Go 1.26.12 patch
+upgrade on the active source/toolchain; prior `govulncheck` 1.26.11 findings
+are no longer reachable in the current scan (exit 0, no reachable
+vulnerabilities; external scanner/CodeQL status remains BLOCKED). `staticcheck`
+and `shellcheck` remain clean. The outcome registry is a hard
 bound: live-lease records are never
 evicted, and the default 4096 records cover roughly 410 seconds at 10 unique
 admitted jobs per second. Long leases must be rotated and capacity sized; full
@@ -503,7 +559,7 @@ capacity is backpressure, not permission to disable deduplication.
   or persistent window identities. They are cleared by restart or fault and are
   not valid across processes or instances.
 - The TLS listener negotiates HTTP/1.1 on this revision (no HTTP/2 ALPN
-  advertisement); connection-handshake bounds rely on Go 1.26.11's
+  advertisement); connection-handshake bounds rely on Go 1.26.12's
   `ReadHeaderTimeout`/`ReadTimeout`/`WriteTimeout` minimum.
 - Non-Linux platforms fail closed for security-sensitive secret-file opens;
   the supported runtime remains Linux X11. Bounded accepted sockets and private
@@ -535,10 +591,11 @@ capacity is backpressure, not permission to disable deduplication.
   command.
 - `staticcheck` and `shellcheck` are clean (`staticcheck 2026.2.2/0.8.2` and
   ShellCheck 0.10.0 were invoked from their explicit local tool paths because
-  they were not on the default PATH); `govulncheck` reports three
-  standard-library findings fixed only in Go 1.26.12, deferred until
-  coordinated CROWler migration. The scanner result is exit 3 with only
-  `GO-2026-7052`/`GO-2026-7051`/`GO-2026-7049`, not a clean-scan claim.
+  they were not on the default PATH). The historical Go 1.26.11 `govulncheck`
+  exit 3 findings `GO-2026-7052`/`GO-2026-7051`/`GO-2026-7049` were superseded
+  by the D09 approved Go 1.26.12 upgrade; the final source/toolchain/current DB
+  scan exits 0 with no reachable vulnerabilities and is not a clean-scan claim
+  for unavailable external scanners/CodeQL.
 - GitHub CI as a published-tree check, real native arm64 CGO input, target
   VDI/browser qualification, external CodeQL and approved OS/image-secret
   scanner databases remain BLOCKED/external and are not inferred from local

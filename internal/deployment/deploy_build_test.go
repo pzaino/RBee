@@ -94,7 +94,7 @@ func newSnapshotFixture(t *testing.T) snapshotFixture {
 	}{
 		".gitignore":                        {content: "go.work\nignored-marker*\n", mode: 0o644},
 		"autobuild.sh":                      {content: "#!/usr/bin/env bash\nset -euo pipefail\necho fixture-autobuild\n", mode: 0o755},
-		"go.mod":                            {content: "module example.invalid/d06rfixture\n\ngo 1.26.11\n\n// github.com/go-vgo/robotgo v0.110.8\n// github.com/robotn/xgb v0.10.0\n// golang.org/x/image v0.38.0\n", mode: 0o644},
+		"go.mod":                            {content: "module example.invalid/d06rfixture\n\ngo 1.26.12\n\n// github.com/go-vgo/robotgo v0.110.8\n// github.com/robotn/xgb v0.10.0\n// golang.org/x/image v0.38.0\n", mode: 0o644},
 		"go.sum":                            {content: "", mode: 0o644},
 		"LICENSE":                           {content: "fixture license\n", mode: 0o644},
 		"README.md":                         {content: "# Fixture\n", mode: 0o644},
@@ -108,15 +108,19 @@ func newSnapshotFixture(t *testing.T) snapshotFixture {
 		"deploy/container-package-lock.txt": {content: "# build-packages\nfixture-build-1\n# runtime-packages\nfixture-runtime-1\n", mode: 0o644},
 		"deploy/configs/example.json":       {content: "{}\n", mode: 0o644},
 	}
-	for _, script := range []string{"build.sh", "build-container.sh", "snapshot.sh"} {
+	for _, script := range []string{"build.sh", "build-container.sh", "snapshot.sh", "output.sh"} {
 		data, err := os.ReadFile(filepath.Join(root, "deploy", script))
 		if err != nil {
 			t.Fatalf("read real deploy/%s: %v", script, err)
 		}
+		mode := os.FileMode(0o755)
+		if script == "output.sh" {
+			mode = 0o644
+		}
 		files["deploy/"+script] = struct {
 			content string
 			mode    os.FileMode
-		}{content: string(data), mode: 0o755}
+		}{content: string(data), mode: mode}
 	}
 	names := make([]string, 0, len(files))
 	for name, spec := range files {
@@ -232,7 +236,7 @@ func treePaths(t *testing.T, root string) []string {
 func TestD06RSnapshotExactIsolationAndRejections(t *testing.T) {
 	t.Run("clean snapshot ignores worktree only ignored workspace and records modes", func(t *testing.T) {
 		fixture := newSnapshotFixture(t)
-		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.11\nuse ./nonexistent\n// IGNORED-WORKSPACE-MARKER\n", 0o644)
+		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.12\nuse ./nonexistent\n// IGNORED-WORKSPACE-MARKER\n", 0o644)
 		writeFixtureFile(t, filepath.Join(fixture.repo, "ignored-marker-secret.txt"), "IGNORED-SECRET-MARKER\n", 0o600)
 		res, err := runSnapshotPrepare(t, fixture, "")
 		if err != nil {
@@ -297,7 +301,7 @@ func TestD06RSnapshotExactIsolationAndRejections(t *testing.T) {
 		// mode must consume only base commit plus the explicit patch.
 		writeFixtureFile(t, filepath.Join(fixture.repo, "cmd/rbee/main.go"), "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"DIRTY-WORKTREE\") }\n", 0o644)
 		writeFixtureFile(t, filepath.Join(fixture.repo, "internal/example/untracked.go"), "package example\nfunc Broken( {\n", 0o644)
-		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.11\nuse ./missing\n", 0o644)
+		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.12\nuse ./missing\n", 0o644)
 		res, err := runSnapshotPrepare(t, fixture, patchPath)
 		if err != nil {
 			t.Fatalf("candidate snapshot failed: %v\n%s", err, res.output)
@@ -427,7 +431,7 @@ func TestD06RSnapshotContextAllowlistAndMarkerIsolation(t *testing.T) {
 	writeFixtureFile(t, filepath.Join(fixture.repo, "deploy", "ignored-marker-credentials.json"), marker+"\n", 0o600)
 	writeFixtureFile(t, filepath.Join(fixture.repo, "ignored-marker.env"), marker+"\n", 0o600)
 	writeFixtureFile(t, filepath.Join(fixture.repo, "internal", "ignored-marker.txt"), marker+"\n", 0o600)
-	writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.11\nuse ./nonexistent\n", 0o644)
+	writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.12\nuse ./nonexistent\n", 0o644)
 
 	root := deploymentTestRepoRoot(t)
 	work := filepath.Join(t.TempDir(), "work")
@@ -590,16 +594,16 @@ func TestD06RBuildScriptSnapshotIsolationAndNegatives(t *testing.T) {
 	}
 	versionCmd := exec.Command(goPath, "env", "GOVERSION")
 	versionOut, err := versionCmd.CombinedOutput()
-	if err != nil || strings.TrimSpace(string(versionOut)) != "go1.26.11" {
-		t.Skipf("build fixture requires Go 1.26.11 on PATH (got %q, %v)", strings.TrimSpace(string(versionOut)), err)
+	if err != nil || strings.TrimSpace(string(versionOut)) != "go1.26.12" {
+		t.Skipf("build fixture requires Go 1.26.12 on PATH (got %q, %v)", strings.TrimSpace(string(versionOut)), err)
 	}
 
 	t.Run("clean release isolates caller env ignored and ancestor workspaces", func(t *testing.T) {
 		fixture := newSnapshotFixture(t)
-		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.11\nuse ./missing-caller-workspace\n", 0o644)
+		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.12\nuse ./missing-caller-workspace\n", 0o644)
 		writeFixtureFile(t, filepath.Join(fixture.repo, "ignored-marker-extra.txt"), "IGNORED\n", 0o600)
 		ancestorTmp := t.TempDir()
-		writeFixtureFile(t, filepath.Join(ancestorTmp, "go.work"), "go 1.26.11\nuse ./missing-ancestor-workspace\n", 0o644)
+		writeFixtureFile(t, filepath.Join(ancestorTmp, "go.work"), "go 1.26.12\nuse ./missing-ancestor-workspace\n", 0o644)
 		writeFixtureFile(t, filepath.Join(ancestorTmp, "bad-go-env"), "GOFLAGS=-tags=hostile\n", 0o600)
 		outDir := filepath.Join(t.TempDir(), "release-out")
 		output, err := runFixtureBuild(t, fixture, outDir, nil,
@@ -669,7 +673,7 @@ func TestD06RBuildScriptSnapshotIsolationAndNegatives(t *testing.T) {
 		patchHash := sha256.Sum256(patchBytes)
 		writeFixtureFile(t, filepath.Join(fixture.repo, "cmd/rbee/main.go"), "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"DIRTY\") }\n", 0o644)
 		writeFixtureFile(t, filepath.Join(fixture.repo, "internal/example/untracked.go"), "package example\nfunc Broken( {\n", 0o644)
-		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.11\nuse ./missing\n", 0o644)
+		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.12\nuse ./missing\n", 0o644)
 		outDir := filepath.Join(t.TempDir(), "candidate-out")
 		output, err := runFixtureBuild(t, fixture, outDir, []string{"--candidate-patch", patchPath})
 		if err != nil {
@@ -722,7 +726,7 @@ func TestD06RBuildScriptSnapshotIsolationAndNegatives(t *testing.T) {
 		writeFixtureFile(t, filepath.Join(binDir, "go"), wrapper, 0o755)
 		outDir = filepath.Join(t.TempDir(), "wrong-go-out")
 		output, err := runFixtureBuild(t, fixture, outDir, nil, "PATH="+binDir+":"+os.Getenv("PATH"))
-		if err == nil || !strings.Contains(output, "expected go1.26.11") {
+		if err == nil || !strings.Contains(output, "expected go1.26.12") {
 			t.Fatalf("wrong toolchain result = %v\n%s", err, output)
 		}
 		if _, statErr := os.Lstat(outDir); !os.IsNotExist(statErr) {
@@ -772,6 +776,24 @@ case "$cmd" in
   context)
     [ "${1:-}" = "show" ] || exit 1
     echo "default"
+    exit 0
+    ;;
+  version)
+    case "$*" in
+      *Client.Version*) echo "29.9.2-ce" ;;
+      *Server.Version*) echo "29.9.2-ce" ;;
+      *) echo "29.9.2-ce" ;;
+    esac
+    exit 0
+    ;;
+  buildx)
+    case "${1:-}" in
+      version) echo "github.com/docker/buildx 0.38.1 v0.38.1" ;;
+      inspect)
+        printf 'Name:          default\nDriver:        docker\n\nNodes:\nName:             default\nEndpoint:         default\nStatus:           running\nBuildKit version: v0.34.0\n'
+        ;;
+      *) exit 1 ;;
+    esac
     exit 0
     ;;
   image)
@@ -872,7 +894,7 @@ func TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt(t *testing.T) {
 		fixture := newSnapshotFixture(t)
 		const marker = "D06R-CONTEXT-FAKE-MARKER-NOT-REAL"
 		writeFixtureFile(t, filepath.Join(fixture.repo, "deploy", "ignored-marker-credentials.json"), marker+"\n", 0o600)
-		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.11\nuse ./missing\n", 0o644)
+		writeFixtureFile(t, filepath.Join(fixture.repo, "go.work"), "go 1.26.12\nuse ./missing\n", 0o644)
 		fakeBin := t.TempDir()
 		writeFakeDocker(t, fakeBin)
 		dockerLog := filepath.Join(t.TempDir(), "docker.log")
@@ -931,7 +953,7 @@ func TestD06RBuildContainerRejectsBeforeDockerAndFailureReceipt(t *testing.T) {
 		fakeBin := t.TempDir()
 		// Fake docker answers image inspect for every query, simulating an
 		// already-owned tag and base images being present.
-		script := "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\nif [ \"${1:-}\" = context ]; then echo default; fi\nexit 0\n"
+		script := "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FAKE_DOCKER_LOG\"\ncase \"${1:-}\" in\n  context) echo default ;;\n  version) echo 29.9.2-ce ;;\n  buildx) if [ \"${2:-}\" = version ]; then echo \"github.com/docker/buildx 0.38.1 v0.38.1\"; else printf 'Name: default\\nDriver: docker\\n\\nNodes:\\nName: default\\nEndpoint: default\\nStatus: running\\nBuildKit version: v0.34.0\\n'; fi ;;\nesac\nexit 0\n"
 		writeFixtureFile(t, filepath.Join(fakeBin, "docker"), script, 0o755)
 		dockerLog := filepath.Join(t.TempDir(), "docker.log")
 		outDir := filepath.Join(t.TempDir(), "container-out")

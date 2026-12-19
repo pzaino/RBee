@@ -341,7 +341,7 @@ integration. Legacy clients do not need focus guards to remain compatible on v1;
 The downstream checklist is:
 
 - pin the RBee revision instead of cloning an unpinned branch;
-- build with Go 1.26.11 and verified archives using the complete source tree
+- build with Go 1.26.12 and verified archives using the complete source tree
   (including `internal/`, `pkg/`, `cmd/`, `deploy/`, `docs/` and module files)
   or the pinned `deploy/build.sh`/container recipe;
 - install both `rbee` and `rbee-deploy`, invoke RBee through the trusted

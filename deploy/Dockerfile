@@ -8,8 +8,8 @@ ARG BASE_IMAGE=alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1
 ARG RUNTIME_IMAGE=alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b
 
 FROM ${BASE_IMAGE} AS build
-ARG GO_TARBALL_URL=https://go.dev/dl/go1.26.11.linux-amd64.tar.gz
-ARG GO_TARBALL_SHA256=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+ARG GO_TARBALL_URL=https://go.dev/dl/go1.26.12.linux-amd64.tar.gz
+ARG GO_TARBALL_SHA256=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
 
 RUN set -eux; \
     apk add --no-cache \
@@ -39,7 +39,7 @@ ENV PATH=/usr/local/go/bin:${PATH} \
     GOARCH=amd64 \
     CC=gcc
 
-RUN go version && test "$(go env GOVERSION)" = "go1.26.11" && \
+RUN go version && test "$(go env GOVERSION)" = "go1.26.12" && \
     test "$(go env GOTOOLCHAIN)" = "local" && \
     test "$(go env GOWORK)" = "off" && \
     test -z "$(go env GOENV)" && \

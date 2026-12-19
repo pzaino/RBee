@@ -1,35 +1,40 @@
 #!/usr/bin/env bash
-# D06-R/D07/D08 build and smoke the standalone linux/amd64 RBee runtime image
+# D06-R/D07/D08/D09 build and smoke the standalone linux/amd64 RBee runtime image
 # from an exact verified source snapshot. Uses the pinned supported Alpine 3.24
 # amd64 base digest and a bounded source context assembled only from that
 # snapshot. Builds consume immutable image IDs written by --iidfile; the
 # caller-chosen final tag is published only after all checks pass.
 set -euo pipefail
+umask 077
 
 BASE_IMAGE="alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"
 RUNTIME_IMAGE="alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"
 BASE_IMAGE_RELEASE="3.24.4"
-GO_TARBALL_URL_DEFAULT="https://go.dev/dl/go1.26.11.linux-amd64.tar.gz"
-GO_TARBALL_SHA256_DEFAULT="9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec"
+GO_TARBALL_URL_DEFAULT="https://go.dev/dl/go1.26.12.linux-amd64.tar.gz"
+GO_TARBALL_SHA256_DEFAULT="625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
 
 usage() {
   cat <<'EOF'
 usage: deploy/build-container.sh --expected-rev SHA --image-tag NAME --output-dir DIR [--candidate-patch FILE]
 
 Builds and smokes the linux/amd64 RBee container image from an exact verified
-source snapshot. Requires Docker (default local context), flock, tar, the
-immutable Alpine 3.24.4 amd64 base image digest present locally, and outbound
-HTTPS to fetch the checksum-verified official Go 1.26.11 archive during the
-build stage. --candidate-patch is applied once to the clean expected revision
-snapshot; caller worktree changes are never used.
+source snapshot. Requires Docker (default local context and default local
+builder), flock, tar, the immutable Alpine 3.24.4 amd64 base image digest
+present locally, and outbound HTTPS to fetch the checksum-verified official Go
+1.26.12 archive during the build stage. --candidate-patch is applied once to
+the clean expected revision snapshot; caller worktree changes are never used.
 
 Coordination model: one trusted operator UID using the default local Docker
-daemon. Image-tag locks are advisory cooperative flock locks in a fixed
-per-UID directory independent of TMPDIR. DOCKER_HOST, DOCKER_CONTEXT and
-non-default Docker contexts are refused; multiple users sharing one daemon or
-multiple hosts require an isolated daemon per operator. A failed build never
-force-removes unverified image objects; it records created immutable IDs in
-FAILED for operator review.
+daemon and builder. Image-tag locks and output-directory claims are advisory
+cooperative flock locks in fixed per-UID directories independent of TMPDIR;
+the output directory is a new path claimed atomically and published with
+private modes. DOCKER_HOST, DOCKER_CONTEXT, BUILDX_BUILDER, BUILDKIT_HOST,
+BUILDX_CONFIG, DOCKER_CONFIG, DOCKER_BUILDKIT and non-default contexts or
+effective builders are refused; multiple users sharing one daemon or multiple
+hosts require an isolated daemon per operator. A failed build never
+force-removes unverified image objects; it records created immutable IDs and
+cleanup uncertainty in FAILED for operator review and never modifies a
+competing successful output.
 EOF
 }
 
@@ -39,6 +44,8 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 repo_root="$(cd "${script_dir}/.." && pwd)" || exit 1
 # shellcheck source=deploy/snapshot.sh
 source "${script_dir}/snapshot.sh"
+# shellcheck source=deploy/output.sh
+source "${script_dir}/output.sh"
 
 expected_rev=""
 image_tag=""
@@ -65,34 +72,33 @@ command -v docker >/dev/null 2>&1 || die "docker is required"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 command -v flock >/dev/null 2>&1 || die "flock is required for exclusive image-tag ownership"
 command -v tar >/dev/null 2>&1 || die "tar is required for rootfs inventory"
-raw_output_dir="$output_dir"
-[ ! -L "$raw_output_dir" ] || die "output directory must not be a symlink"
-output_dir="$(realpath -m -- "$raw_output_dir")"
-case "${output_dir}/" in
-  "${repo_root}/"*) die "output directory must be outside the source tree" ;;
-esac
-if [ -e "$output_dir" ] || [ -L "$output_dir" ]; then
-  die "output directory must not exist"
-fi
+output_init "build-container.sh" "$repo_root" "$output_dir" 0
+output_precheck
 [ "$go_tarball_sha256" = "$GO_TARBALL_SHA256_DEFAULT" ] || die "Go archive hash override is not permitted without updating and reviewing the recipe"
 [ "$go_tarball_url" = "$GO_TARBALL_URL_DEFAULT" ] || die "Go archive URL override is not permitted without updating and reviewing the recipe"
 
-# Only the default local Docker daemon participates in the per-tag advisory
-# lock namespace. Refuse remote/alternate daemon selection explicitly rather
-# than pretending that a local flock coordinates another host or daemon.
-if [ -n "${DOCKER_HOST:-}" ]; then
-  die "DOCKER_HOST is not supported by the cooperative local-daemon lock model"
-fi
-if [ -n "${DOCKER_CONTEXT:-}" ]; then
-  die "DOCKER_CONTEXT is not supported by the cooperative local-daemon lock model"
-fi
+# Only the default local Docker daemon/builder participates in the per-tag
+# advisory lock namespace. Refuse remote/alternate daemon, context and builder
+# selectors explicitly before any source context is sent to Docker.
+for selector in DOCKER_HOST DOCKER_CONTEXT BUILDX_BUILDER BUILDKIT_HOST BUILDX_CONFIG DOCKER_CONFIG DOCKER_BUILDKIT; do
+  selector_value="$(printenv "$selector" 2>/dev/null || true)"
+  if [ -n "$selector_value" ]; then
+    case "$selector" in
+      DOCKER_HOST|DOCKER_CONTEXT)
+        die "$selector is not supported by the cooperative local-daemon lock model"
+        ;;
+      *)
+        die "$selector is not supported: the build requires the default local Docker daemon and builder"
+        ;;
+    esac
+  fi
+done
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/rbee-container.XXXXXX")"
 chmod 700 -- "$work_dir"
 invocation_id="d08-$$-${work_dir##*.}"
 [[ "$invocation_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid generated invocation identifier"
 
-output_created=0
 success=0
 build_stage_id=""
 runtime_id=""
@@ -100,6 +106,8 @@ tag_publish_attempted=0
 inspect_container_id=""
 inspect_container_created=0
 rootfs_container_record=""
+cleanup_container_status=""
+cleanup_tag_status=""
 
 validate_image_id() {
   local value="$1" label="$2"
@@ -119,8 +127,12 @@ cleanup() {
   local rc=$?
   set +e
   if [ -n "${inspect_container_id:-}" ] && [ "${inspect_container_created:-0}" -eq 1 ]; then
-    docker rm -f "$inspect_container_id" >/dev/null 2>&1
-    inspect_container_created=0
+    if docker rm -f "$inspect_container_id" >/dev/null 2>&1; then
+      inspect_container_created=0
+      cleanup_container_status="removed_verified_container_id"
+    else
+      cleanup_container_status="uncertain_remove_failed_retained_for_review"
+    fi
   fi
   if [ "$success" -ne 1 ]; then
     if [ "${tag_publish_attempted:-0}" -eq 1 ] && [ -n "${runtime_id:-}" ] && [ -n "${image_tag:-}" ]; then
@@ -130,18 +142,33 @@ cleanup() {
         # The final tag was verified absent before publication. Remove only
         # this tag when it still resolves to our immutable runtime image; never
         # force-remove the underlying image or any retagged/unrelated target.
-        docker rmi "$image_tag" >/dev/null 2>&1
+        if docker rmi "$image_tag" >/dev/null 2>&1; then
+          cleanup_tag_status="removed_owned_tag"
+        else
+          cleanup_tag_status="uncertain_tag_remove_failed_retained_for_review"
+        fi
+      elif [ -n "$current_tag_id" ]; then
+        cleanup_tag_status="preserved_retagged_or_unrelated_tag"
+      else
+        cleanup_tag_status="tag_absent_or_inspection_unconfirmed"
       fi
     fi
-    if [ "${output_created:-0}" -eq 1 ] && [ -d "${output_dir:-}" ]; then
-      rm -f -- "$output_dir/container-manifest.txt" "$output_dir/container-manifest.txt.tmp"
-      {
-        echo "failed"
-        echo "invocation_id=$invocation_id"
-        [ -n "${build_stage_id:-}" ] && echo "build_stage_image_id=$build_stage_id"
-        [ -n "${runtime_id:-}" ] && echo "runtime_image_id=$runtime_id"
-        [ -n "${inspect_container_id:-}" ] && echo "inspection_container_id=$inspect_container_id"
-      } >> "$output_dir/FAILED" 2>/dev/null
+    if [ "${output_claimed:-0}" -eq 1 ]; then
+      if output_verify_owned; then
+        output_remove_owned_file "container-manifest.txt" || true
+        output_remove_owned_file "container-manifest.txt.tmp" || true
+        output_remove_owned_file "source-manifest.txt" || true
+        output_remove_owned_file "context-manifest.txt" || true
+        failed_lines=("failed" "invocation_id=$invocation_id")
+        [ -n "${build_stage_id:-}" ] && failed_lines+=("build_stage_image_id=$build_stage_id")
+        [ -n "${runtime_id:-}" ] && failed_lines+=("runtime_image_id=$runtime_id")
+        [ -n "${inspect_container_id:-}" ] && failed_lines+=("inspection_container_id=$inspect_container_id")
+        [ -n "${cleanup_container_status:-}" ] && failed_lines+=("inspection_container_cleanup=$cleanup_container_status")
+        [ -n "${cleanup_tag_status:-}" ] && failed_lines+=("tag_cleanup=$cleanup_tag_status")
+        output_write_failed "${failed_lines[@]}" || true
+      else
+        echo "build-container.sh: output ownership changed; leaving ${output_dir:-unknown} for operator review" >&2
+      fi
     fi
   fi
   if [ -n "${work_dir:-}" ] && [ -d "$work_dir" ]; then
@@ -209,8 +236,55 @@ if ! flock -n 9; then
   die "image tag is already locked by another build invocation: $image_tag"
 fi
 
-context_name="$(docker context show 2>/dev/null)" || die "failed to verify active Docker context"
-[ "$context_name" = "default" ] || die "unsupported Docker context '$context_name': use the default local Docker daemon"
+validate_backend_value() {
+  local value="$1" label="$2" pattern="$3"
+  [[ "$value" =~ $pattern ]] || die "invalid $label reported by local Docker CLI"
+}
+
+# Verify the effective local Docker daemon and builder rather than trusting a
+# single environment variable. The supported model is the default local Docker
+# context with the default builder using the local docker driver and endpoint.
+verify_docker_backend() {
+  local context_name client_version server_version buildx_raw buildx_version builder_out
+  local builder_name builder_driver builder_endpoint builder_status builder_buildkit node_count
+  context_name="$(docker context show 2>/dev/null)" || die "failed to verify active Docker context"
+  [ "$context_name" = "default" ] || die "unsupported Docker context '$context_name': use the default local Docker daemon"
+  docker_context="$context_name"
+
+  client_version="$(docker version --format '{{.Client.Version}}' 2>/dev/null)" || die "failed to inspect Docker client version"
+  validate_backend_value "$client_version" "Docker client version" '^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+  server_version="$(docker version --format '{{.Server.Version}}' 2>/dev/null)" || die "failed to inspect local Docker server version"
+  validate_backend_value "$server_version" "Docker server version" '^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+  docker_client_version="$client_version"
+  docker_server_version="$server_version"
+
+  buildx_raw="$(docker buildx version 2>/dev/null)" || die "failed to inspect Docker buildx version"
+  buildx_version="$(printf '%s\n' "$buildx_raw" | awk 'NF { print $NF; exit }')"
+  validate_backend_value "$buildx_version" "Docker buildx version" '^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+  docker_buildx_version="$buildx_version"
+
+  builder_out="$(docker buildx inspect 2>/dev/null)" || die "failed to inspect effective Docker builder"
+  builder_name="$(printf '%s\n' "$builder_out" | awk '$1=="Name:" && !found { print $2; found=1 }')"
+  builder_driver="$(printf '%s\n' "$builder_out" | awk '$1=="Driver:" && !found { print $2; found=1 }')"
+  builder_endpoint="$(printf '%s\n' "$builder_out" | awk '$1=="Endpoint:" && !found { print $2; found=1 }')"
+  builder_status="$(printf '%s\n' "$builder_out" | awk '$1=="Status:" && !found { print $2; found=1 }')"
+  builder_buildkit="$(printf '%s\n' "$builder_out" | awk '$1=="BuildKit" && $2=="version:" && !found { print $3; found=1 }')"
+  node_count="$(printf '%s\n' "$builder_out" | awk '
+    /^[[:space:]]*Nodes:/ { in_nodes=1; next }
+    in_nodes && /^[[:space:]]*Name:/ { count++ }
+    END { print count + 0 }
+  ')"
+  [ "$builder_name" = "default" ] || die "unsupported effective Docker builder '$builder_name': use the default local builder"
+  [ "$builder_driver" = "docker" ] || die "unsupported Docker builder driver '$builder_driver': only the local docker driver is supported"
+  [ "$builder_endpoint" = "default" ] || die "unsupported Docker builder endpoint '$builder_endpoint': only the default local endpoint is supported"
+  [ "$node_count" = "1" ] || die "unsupported Docker builder node count '$node_count': expected one local node"
+  [ "$builder_status" = "running" ] || die "Docker builder status '$builder_status' is not running"
+  [[ "$builder_buildkit" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([._+-][A-Za-z0-9]+)*$ ]] || die "invalid Docker builder BuildKit version"
+  docker_builder_name="$builder_name"
+  docker_builder_driver="$builder_driver"
+  docker_builder_endpoint="$builder_endpoint"
+  docker_builder_buildkit_version="$builder_buildkit"
+}
 
 check_tag_absent() {
   local phase="$1"
@@ -229,6 +303,7 @@ check_tag_absent() {
   die "unable to determine whether image tag exists${phase} (inspect exit $rc)"
 }
 
+verify_docker_backend
 check_tag_absent "; use a new owned tag"
 
 image_id_ref=""
@@ -245,8 +320,10 @@ runtime_base_id="$(docker image inspect --format '{{.Id}}' "$RUNTIME_IMAGE")" ||
 validate_image_id "$base_id" "base image"
 validate_image_id "$runtime_base_id" "runtime base image"
 
-mkdir -p -- "$output_dir"
-output_created=1
+# Claim output ownership atomically only after read-only preflight checks and
+# before any build artefact or Docker build stage is created. A competing
+# invocation using this path is refused without modifying its directory.
+output_claim "$invocation_id"
 
 build_labels=(
   --label "rbee.container.invocation=$invocation_id"
@@ -264,7 +341,7 @@ build_args=(
 
 build_stage_idfile="$work_dir/build-stage.iid"
 runtime_idfile="$work_dir/runtime.iid"
-if ! docker build --pull=false --platform linux/amd64 --iidfile "$build_stage_idfile" "${build_labels[@]}" "${build_args[@]}" --target build -f "$context_dir/deploy/Dockerfile" "$context_dir" > "$output_dir/build-stage.log" 2>&1; then
+if ! docker build --builder "$docker_builder_name" --pull=false --platform linux/amd64 --iidfile "$build_stage_idfile" "${build_labels[@]}" "${build_args[@]}" --target build -f "$context_dir/deploy/Dockerfile" "$context_dir" > "$output_dir/build-stage.log" 2>&1; then
   echo "container build stage failed" >&2
   tail -80 "$output_dir/build-stage.log" >&2
   exit 1
@@ -275,7 +352,7 @@ fi
 build_stage_id="$(tr -d '\r\n' < "$build_stage_idfile")"
 validate_image_id "$build_stage_id" "build stage"
 
-if ! docker build --pull=false --platform linux/amd64 --iidfile "$runtime_idfile" "${build_labels[@]}" "${build_args[@]}" --target runtime -f "$context_dir/deploy/Dockerfile" "$context_dir" > "$output_dir/runtime-stage.log" 2>&1; then
+if ! docker build --builder "$docker_builder_name" --pull=false --platform linux/amd64 --iidfile "$runtime_idfile" "${build_labels[@]}" "${build_args[@]}" --target runtime -f "$context_dir/deploy/Dockerfile" "$context_dir" > "$output_dir/runtime-stage.log" 2>&1; then
   echo "container runtime stage failed" >&2
   tail -80 "$output_dir/runtime-stage.log" >&2
   exit 1
@@ -434,9 +511,7 @@ published_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "f
 validate_image_id "$published_id" "published tag inspection"
 [ "$published_id" = "$runtime_id" ] || die "published image tag resolves to an unexpected image ID"
 
-cp -- "$source_manifest" "$output_dir/source-manifest.txt"
-cp -- "$context_manifest" "$output_dir/context-manifest.txt"
-manifest_tmp="$output_dir/container-manifest.txt.tmp"
+manifest_tmp="$work_dir/container-manifest.txt"
 cat > "$manifest_tmp" <<EOF
 schema_version=5
 source_base_rev=$expected_rev
@@ -455,7 +530,7 @@ runtime_base_image_id=$runtime_base_id
 build_stage_image_id=$build_stage_id
 runtime_image_id=$runtime_id
 build_invocation_id=$invocation_id
-go_toolchain=go1.26.11
+go_toolchain=go1.26.12
 go_toolchain_url=$go_tarball_url
 go_toolchain_sha256=$go_tarball_sha256
 go_module_proxy=https://proxy.golang.org
@@ -471,6 +546,15 @@ buildvcs=false
 docker_pull=false
 docker_platform=linux/amd64
 concurrency_scope=single-operator-uid-default-local-docker-context-cooperative-flock
+docker_context=$docker_context
+docker_client_version=$docker_client_version
+docker_server_version=$docker_server_version
+docker_buildx_version=$docker_buildx_version
+docker_builder_name=$docker_builder_name
+docker_builder_driver=$docker_builder_driver
+docker_builder_endpoint=$docker_builder_endpoint
+docker_builder_buildkit_version=$docker_builder_buildkit_version
+docker_backend_model=default-local-docker-driver
 image_tag=$image_tag
 image_id=$runtime_id
 published_tag_id=$published_id
@@ -513,7 +597,9 @@ EOF
 final_tag_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to re-verify published image tag"
 validate_image_id "$final_tag_id" "published tag re-verification"
 [ "$final_tag_id" = "$runtime_id" ] || die "published image tag changed before receipt finalization"
-mv -f -- "$manifest_tmp" "$output_dir/container-manifest.txt"
+output_publish_file "$source_manifest" "source-manifest.txt"
+output_publish_file "$context_manifest" "context-manifest.txt"
+output_publish_file "$manifest_tmp" "container-manifest.txt"
 success=1
 trap - EXIT
 rm -rf -- "$work_dir"

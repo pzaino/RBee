@@ -51,13 +51,13 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@cdcb36043654635271a94b9a6d1392de5bb323a7 # v5.0.1
       with:
-        go-version: "1.26.11"
+        go-version: "1.26.12"
         check-latest: false
 
     - name: Verify Go toolchain
       run: |
         go version
-        test "$(go env GOVERSION)" = "go1.26.11"
+        test "$(go env GOVERSION)" = "go1.26.12"
 
     - name: Verify modules
       run: go mod verify
@@ -99,13 +99,13 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@cdcb36043654635271a94b9a6d1392de5bb323a7 # v5.0.1
       with:
-        go-version: "1.26.11"
+        go-version: "1.26.12"
         check-latest: false
 
     - name: Verify Go toolchain
       run: |
         go version
-        test "$(go env GOVERSION)" = "go1.26.11"
+        test "$(go env GOVERSION)" = "go1.26.12"
 
     - name: Native X11 fixture
       run: xvfb-run -a -s "-screen 0 800x600x24 -noreset -nolisten tcp" go test -count=1 -tags nativex11 -run '^TestNativeX11(Focus)?Fixture$' -v ./internal/desktop/native

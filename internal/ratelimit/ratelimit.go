@@ -136,14 +136,14 @@ func (s *Set) AllowPreAuth(source string) bool {
 	}
 	now := s.now()
 	sourceReservation := s.preAuth.reserveN(source, 1, now)
-	if sourceReservation == nil || !sourceReservation.OK() || sourceReservation.Delay() > 0 {
+	if sourceReservation == nil || !sourceReservation.OK() || sourceReservation.DelayFrom(now) > 0 {
 		if sourceReservation != nil && sourceReservation.OK() {
 			sourceReservation.CancelAt(now)
 		}
 		return false
 	}
 	globalReservation := s.preAuthGlobal.ReserveN(now, 1)
-	if !globalReservation.OK() || globalReservation.Delay() > 0 {
+	if !globalReservation.OK() || globalReservation.DelayFrom(now) > 0 {
 		sourceReservation.CancelAt(now)
 		if globalReservation.OK() {
 			globalReservation.CancelAt(now)
@@ -182,14 +182,14 @@ func (s *Set) ReserveWork(principalID string, work int) (func(), func(), bool, s
 	}
 	now := s.now()
 	principalReservation := s.principals.reserveN(principalID, work, now)
-	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
+	if principalReservation == nil || !principalReservation.OK() || principalReservation.DelayFrom(now) > 0 {
 		if principalReservation != nil && principalReservation.OK() {
 			principalReservation.CancelAt(now)
 		}
 		return nil, nil, false, "principal"
 	}
 	globalReservation := s.global.ReserveN(now, work)
-	if !globalReservation.OK() || globalReservation.Delay() > 0 {
+	if !globalReservation.OK() || globalReservation.DelayFrom(now) > 0 {
 		principalReservation.CancelAt(now)
 		if globalReservation.OK() {
 			globalReservation.CancelAt(now)
@@ -219,14 +219,14 @@ func (s *Set) AllowControl(principalID string) bool {
 	}
 	now := s.now()
 	principalReservation := s.controlPrincipals.reserveN(principalID, 1, now)
-	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
+	if principalReservation == nil || !principalReservation.OK() || principalReservation.DelayFrom(now) > 0 {
 		if principalReservation != nil && principalReservation.OK() {
 			principalReservation.CancelAt(now)
 		}
 		return false
 	}
 	globalReservation := s.controlGlobal.ReserveN(now, 1)
-	if !globalReservation.OK() || globalReservation.Delay() > 0 {
+	if !globalReservation.OK() || globalReservation.DelayFrom(now) > 0 {
 		principalReservation.CancelAt(now)
 		if globalReservation.OK() {
 			globalReservation.CancelAt(now)
@@ -245,14 +245,14 @@ func (s *Set) AllowMetrics(principalID string) bool {
 	}
 	now := s.now()
 	principalReservation := s.metricsPrincipals.reserveN(principalID, 1, now)
-	if principalReservation == nil || !principalReservation.OK() || principalReservation.Delay() > 0 {
+	if principalReservation == nil || !principalReservation.OK() || principalReservation.DelayFrom(now) > 0 {
 		if principalReservation != nil && principalReservation.OK() {
 			principalReservation.CancelAt(now)
 		}
 		return false
 	}
 	globalReservation := s.metricsGlobal.ReserveN(now, 1)
-	if !globalReservation.OK() || globalReservation.Delay() > 0 {
+	if !globalReservation.OK() || globalReservation.DelayFrom(now) > 0 {
 		principalReservation.CancelAt(now)
 		if globalReservation != nil && globalReservation.OK() {
 			globalReservation.CancelAt(now)

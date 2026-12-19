@@ -198,7 +198,7 @@ server shutdown and repeated Close). The OS backlog size is kernel-dependent
 and is not a second application queue.
 
 Go HTTP/1.1 is the negotiated protocol for this `tls.NewListener` + `Serve`
-path because the server does not advertise HTTP/2 ALPN. Go 1.26.11 applies a
+path because the server does not advertise HTTP/2 ALPN. Go 1.26.12 applies a
 TLS handshake deadline equal to the minimum positive of `read_header_timeout`,
 `read_timeout` and `write_timeout`; all three are required to be positive, so
 stalled handshakes are bounded without a separate setting. Request headers are

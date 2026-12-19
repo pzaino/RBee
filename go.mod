@@ -1,6 +1,6 @@
 module github.com/pzaino/RBee
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/go-vgo/robotgo v0.110.8

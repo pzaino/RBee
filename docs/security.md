@@ -281,7 +281,7 @@ connections before TLS wrapping and before HTTP handler goroutines. Excess
 clients remain in the OS accept backlog rather than allocating server
 goroutines; the OS backlog is not an application queue. A connection holds one
 slot across TLS handshake, keepalive, requests and closure, and closure is
-idempotent. Go 1.26.11 bounds TLS handshakes by the minimum positive of
+idempotent. Go 1.26.12 bounds TLS handshakes by the minimum positive of
 `read_header_timeout`, `read_timeout` and `write_timeout`; slow headers,
 oversized headers/body, slow bodies and idle keepalives are bounded by the
 existing timeouts and limits. Shutdown closes new/idle/handshaking sockets,
@@ -696,8 +696,14 @@ cancellation retains its typed outcome.
   Validated opaque request IDs are intentionally retained in command audit log
   records as an explicit open policy decision relative to D05 T27 wording; no
   credential, payload, lease ID, focus token or raw backend error is logged.
-  Known Go 1.26.11 standard-library advisories `GO-2026-7052`, `GO-2026-7051`
-  and `GO-2026-7049` remain deferred until coordinated Go 1.26.12/CROWler
-  migration; the scanner is not a clean-scan claim. RobotGo mid-CGO display
-  loss can still terminate the process and requires supervisor reset; no
-  in-process recovery or native retry exists.
+  The D09 approved Go 1.26.12 patch upgrade resolves the known Go 1.26.11
+  standard-library advisory risk; current source/toolchain `govulncheck` exits
+  0 with no reachable vulnerabilities and is not a clean-scan claim for
+  unavailable external scanners/CodeQL. The D05 T27 audit request-ID policy
+  remains explicitly OPEN/PARTIAL; no raw-ID audit contract change is made
+  without maintainer approval. RobotGo mid-CGO display loss can still terminate
+  the process and requires supervisor reset; no in-process recovery or native
+  retry exists. Container builds now require the default local Docker
+  context/builder (rejecting environment/config selectors and non-default
+  effective driver/endpoint) and qualification evidence is bound to a validated
+  schema 5 receipt when release-qualified, with ad hoc runs labelled separately.

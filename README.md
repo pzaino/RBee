@@ -50,14 +50,14 @@ input are not supported.
 
 Requirements:
 
-- Go 1.26.11.
+- Go 1.26.12.
 - CGO enabled.
 - X11 and XTest development libraries (`libx11-dev`, `libxtst-dev`,
   `libxext-dev` on Debian-like systems).
 - A Linux X11 display for runtime.
 
 ```sh
-GOTOOLCHAIN=go1.26.11 ./autobuild.sh rb
+GOTOOLCHAIN=go1.26.12 ./autobuild.sh rb
 ```
 
 The binary is written to `./bin/rbee`. For a pinned complete-tree build with
@@ -98,7 +98,7 @@ Create a restricted credentials file and a configuration file:
 
 ```sh
 chmod 600 /etc/rbee/credentials.json
-DISPLAY=:0 GOTOOLCHAIN=go1.26.11 ./bin/rbee -config /etc/rbee/config.json
+DISPLAY=:0 GOTOOLCHAIN=go1.26.12 ./bin/rbee -config /etc/rbee/config.json
 ```
 
 For isolated per-VDI deployments prefer the validated examples in
@@ -178,17 +178,17 @@ Raw HTTP examples and the complete error contract are in
 ## Development
 
 ```sh
-GOTOOLCHAIN=go1.26.11 go test ./...
-GOTOOLCHAIN=go1.26.11 go test -race ./...
-GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 go test ./...
-GOTOOLCHAIN=go1.26.11 go vet ./...
+GOTOOLCHAIN=go1.26.12 go test ./...
+GOTOOLCHAIN=go1.26.12 go test -race ./...
+GOTOOLCHAIN=go1.26.12 CGO_ENABLED=0 go test ./...
+GOTOOLCHAIN=go1.26.12 go vet ./...
 ```
 
 Native X11 tests are opt-in and require an isolated display:
 
 ```sh
 xvfb-run -a -s '-screen 0 800x600x24 -noreset -nolisten tcp' \
-  env RBEE_NATIVE_X11_TEST=1 GOTOOLCHAIN=go1.26.11 \
+  env RBEE_NATIVE_X11_TEST=1 GOTOOLCHAIN=go1.26.12 \
   go test -count=1 -tags nativex11 \
   -run '^TestNativeX11(Focus)?Fixture$' -v ./internal/desktop/native
 ```
@@ -202,8 +202,11 @@ trusted per-display launcher/Supervisor example and read
 [deploy/README.md](deploy/README.md) for per-VDI credential isolation, secret
 lifecycle, trust boundaries, same-X11-display limitations, network separation,
 capability/capacity sizing and safe sequential rotation/rollback. Known
-limitations and deferred gates include Go 1.26.11 advisories
-`GO-2026-7052`/`GO-2026-7051`/`GO-2026-7049` (fixed in Go 1.26.12; scanner is
-not a clean-scan claim), native arm64 CGO execution, real browser/VDI and
-external CodeQL qualification, and RobotGo mid-CGO crash requiring supervisor
-reset. Do not expose the management port to an untrusted network.
+limitations and deferred gates include native arm64 CGO execution, real
+browser/VDI qualification, approved OS/package/image-secret scanners, external
+CodeQL, and RobotGo mid-CGO crash requiring supervisor reset. D09 completed the
+approved Go 1.26.12 patch upgrade; `govulncheck ./...` on that toolchain/current
+vulnerability database exits 0 with no reachable vulnerabilities (this is not a
+clean claim for unavailable external scanners/CodeQL). The D05 T27 audit
+request-ID policy remains an explicit open policy decision. Do not expose the
+management port to an untrusted network.

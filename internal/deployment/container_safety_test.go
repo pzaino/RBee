@@ -58,6 +58,58 @@ case "$cmd" in
     printf '%s\n' "${FAKE_DOCKER_CONTEXT:-default}"
     exit 0
     ;;
+  version)
+    fmt=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --format) fmt="${2:-}"; shift 2 ;;
+        --format=*) fmt="${1#--format=}"; shift ;;
+        *) shift ;;
+      esac
+    done
+    [ "${FAKE_DOCKER_VERSION_ERROR:-0}" = "1" ] && exit 1
+    case "$fmt" in
+      *Client.Version*) printf '%s\n' "${FAKE_DOCKER_CLIENT_VERSION:-29.9.2-ce}" ;;
+      *Server.Version*) printf '%s\n' "${FAKE_DOCKER_SERVER_VERSION:-29.9.2-ce}" ;;
+      *) printf '%s\n' "${FAKE_DOCKER_CLIENT_VERSION:-29.9.2-ce}" ;;
+    esac
+    exit 0
+    ;;
+  buildx)
+    sub="${1:-}"
+    shift || true
+    case "$sub" in
+      version)
+        [ "${FAKE_DOCKER_BUILDX_VERSION_ERROR:-0}" = "1" ] && exit 1
+        printf '%s\n' "${FAKE_DOCKER_BUILDX_VERSION_LINE:-github.com/docker/buildx 0.38.1 v0.38.1}"
+        exit 0
+        ;;
+      inspect)
+        maybe_barrier buildx_inspect
+        [ "${FAKE_DOCKER_BUILDX_INSPECT_ERROR:-0}" = "1" ] && exit 1
+        [ "${FAKE_DOCKER_BUILDER_OUTPUT_EMPTY:-0}" = "1" ] && exit 0
+        if [ -n "${FAKE_DOCKER_BUILDER_OUTPUT:-}" ]; then
+          printf '%s\n' "$FAKE_DOCKER_BUILDER_OUTPUT"
+          exit 0
+        fi
+        printf 'Name:          %s\n' "${FAKE_DOCKER_BUILDER_NAME:-default}"
+        printf 'Driver:        %s\n' "${FAKE_DOCKER_BUILDER_DRIVER:-docker}"
+        printf '\nNodes:\n'
+        printf 'Name:             %s\n' "${FAKE_DOCKER_BUILDER_NODE_NAME:-default}"
+        printf 'Endpoint:         %s\n' "${FAKE_DOCKER_BUILDER_ENDPOINT:-default}"
+        printf 'Status:           %s\n' "${FAKE_DOCKER_BUILDER_STATUS:-running}"
+        printf 'BuildKit version: %s\n' "${FAKE_DOCKER_BUILDER_BUILDKIT:-v0.34.0}"
+        if [ "${FAKE_DOCKER_BUILDER_SECOND_NODE:-0}" = "1" ]; then
+          printf 'Name:             remote-node\n'
+          printf 'Endpoint:         remote-endpoint\n'
+          printf 'Status:           running\n'
+          printf 'BuildKit version: v0.34.0\n'
+        fi
+        exit 0
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
   image)
     sub="${1:-}"
     shift || true
@@ -159,7 +211,7 @@ case "$cmd" in
         --iidfile) iid="${2:-}"; shift 2 ;;
         --target) target="${2:-}"; shift 2 ;;
         --label) label_lines="${label_lines}${2:-}"$'\n'; shift 2 ;;
-        --build-arg|--platform|-f|--file) shift 2 ;;
+        --build-arg|--platform|-f|--file|--builder) shift 2 ;;
         --*) shift ;;
         *) shift ;;
       esac
@@ -558,6 +610,15 @@ func TestD08BuildContainerOwnershipImmutableIDsAndReceipts(t *testing.T) {
 			"smoke_image_id_after":               runtimeID,
 			"rootfs_inventory_source_image_id":   runtimeID,
 			"rootfs_inventory_container_removed": "true",
+			"docker_context":                     "default",
+			"docker_client_version":              "29.9.2-ce",
+			"docker_server_version":              "29.9.2-ce",
+			"docker_buildx_version":              "v0.38.1",
+			"docker_builder_name":                "default",
+			"docker_builder_driver":              "docker",
+			"docker_builder_endpoint":            "default",
+			"docker_builder_buildkit_version":    "v0.34.0",
+			"docker_backend_model":               "default-local-docker-driver",
 		}
 		for key, want := range checks {
 			if got := manifestField(t, manifest, key); got != want {
@@ -568,7 +629,23 @@ func TestD08BuildContainerOwnershipImmutableIDsAndReceipts(t *testing.T) {
 		if len(containerID) != 64 {
 			t.Fatalf("manifest container ID %q is not a full container ID", containerID)
 		}
+		assertPrivateTree(t, outDir)
+		if marker, err := os.Lstat(filepath.Join(outDir, ".rbee-output-owner")); err != nil || marker.Mode().Perm() != 0o600 {
+			t.Fatalf("output ownership marker = %v, %v", marker, err)
+		}
 		log := dockerLogOf(output)
+		for _, stage := range []string{"--target build ", "--target runtime "} {
+			foundBuilder := false
+			for _, line := range strings.Split(log, "\n") {
+				if strings.HasPrefix(line, "build --builder default ") && strings.Contains(line, stage) {
+					foundBuilder = true
+					break
+				}
+			}
+			if !foundBuilder {
+				t.Fatalf("stage %q did not bind validated builder default:\n%s", stage, log)
+			}
+		}
 		if !strings.Contains(log, "tag "+runtimeID+" "+tag) {
 			t.Fatalf("final tag was not published from immutable runtime ID:\n%s", log)
 		}

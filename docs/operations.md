@@ -11,13 +11,13 @@ in [supervisor-runbook.md](supervisor-runbook.md).
 
 Requirements:
 
-- Go 1.26.11.
+- Go 1.26.12.
 - CGO and a C toolchain.
 - X11/XTest development libraries.
 - At runtime, an X11 display and the X11/XTest shared libraries.
 
 ```sh
-GOTOOLCHAIN=go1.26.11 ./autobuild.sh rb
+GOTOOLCHAIN=go1.26.12 ./autobuild.sh rb
 install -m 0755 bin/rbee /opt/rbee/bin/rbee
 ```
 
@@ -65,7 +65,7 @@ locally. The script materialises the same exact snapshot and an allowlisted
 context, rejects sensitive/symlink inputs before Docker access, verifies the
 Go archive SHA-256 and explicit Go module proxy/sumdb checks in the build
 stage, and records source/context/image manifests (container manifest schema
-4). Build invocations are serialised per image tag with an owner-only `flock`;
+5, including validated default-local Docker backend/driver/version provenance). Build invocations are serialised per image tag with an owner-only `flock`; output directories are atomically claimed under a shared path-keyed lock and published privately with the manifest last; alternate Docker daemon/builder selectors and non-default effective builders are refused before any source context is sent to Docker.
 negative smokes require exact RBee exit 1 and bounded expected diagnostics so
 Docker engine statuses such as 125/126/127 or signals cannot be mistaken for
 expected refusal; and the image ID is re-inspected unchanged after smoke. The
@@ -79,23 +79,23 @@ authoring environment and are recorded as BLOCKED, not clean. See
 unprivileged execution, image-inspection/scanning status and safety
 preconditions.
 
-For reproducible image builds, install exactly Go 1.26.11, set
+For reproducible image builds, install exactly Go 1.26.12, set
 `GOTOOLCHAIN=local` and verify the toolchain:
 
 ```sh
 export GOTOOLCHAIN=local
-go env GOVERSION   # must be go1.26.11
+go env GOVERSION   # must be go1.26.12
 ```
 
-The official Go release metadata for this pin lists the archive checksums
-below (verified against the official release metadata for D06):
+The official Go release metadata for this approved D09 pin lists the archive
+checksums below:
 
 ```text
-go1.26.11.linux-amd64.tar.gz
-9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
+go1.26.12.linux-amd64.tar.gz
+625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
 
-go1.26.11.linux-arm64.tar.gz
-6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+go1.26.12.linux-arm64.tar.gz
+f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428
 ```
 
 Download the archive for the target architecture from the official Go release
@@ -410,7 +410,7 @@ keepalive, active and slow) separately from `server.max_concurrent_requests`
 handlers and native queue slots. Excess clients stay in the kernel backlog;
 there is no goroutine per waiting client and no per-IP connection map. Existing
 `read_header_timeout`/`read_timeout`/`write_timeout`/`idle_timeout` bound slow
-headers/bodies and idle keepalives; on Go 1.26.11 the TLS handshake deadline is
+headers/bodies and idle keepalives; on Go 1.26.12 the TLS handshake deadline is
 the minimum positive of `read_header_timeout`, `read_timeout` and
 `write_timeout` (default 5s). Connection saturation can block new TCP
 connections, while control operations remain usable on an existing

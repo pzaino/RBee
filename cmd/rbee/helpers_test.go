@@ -369,9 +369,10 @@ func d04TLSConfig(cfg *config.Config, pki *d04PKI, mode string, credentialsFile 
 }
 
 type recordingAdmission struct {
-	inner *ratelimit.Set
-	mu    sync.Mutex
-	works []int
+	inner    *ratelimit.Set
+	mu       sync.Mutex
+	works    []int
+	controls int
 }
 
 func newRecordingAdmission(t *testing.T) *recordingAdmission {
@@ -403,6 +404,9 @@ func (a *recordingAdmission) ReserveWork(principalID string, work int) (func(), 
 }
 
 func (a *recordingAdmission) AllowControl(principalID string) bool {
+	a.mu.Lock()
+	a.controls++
+	a.mu.Unlock()
 	return a.inner.AllowControl(principalID)
 }
 
@@ -420,6 +424,47 @@ func (a *recordingAdmission) reset() {
 	a.mu.Lock()
 	a.works = nil
 	a.mu.Unlock()
+}
+
+func (a *recordingAdmission) controlCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.controls
+}
+
+func d04WaitExecutorOutcomeTerminal(t *testing.T, exec *executor.Executor, principalID, requestID string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if record, found := exec.RequestOutcome(principalID, requestID); found && record.Terminal {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("executor outcome %q did not become terminal", requestID)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func d04WaitExecutorMetric(t *testing.T, exec *executor.Executor, sample, want string) {
+	t.Helper()
+	prefix := sample + " "
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		payload, err := metrics.Render(exec.MetricsSnapshot())
+		if err != nil {
+			t.Fatalf("render metrics: %v", err)
+		}
+		for _, line := range strings.Split(string(payload), "\n") {
+			if strings.HasPrefix(line, prefix) && strings.TrimPrefix(line, prefix) == want {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("executor metric %s did not become %s", sample, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 type d04ServerOptions struct {

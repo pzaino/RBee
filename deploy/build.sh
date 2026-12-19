@@ -3,6 +3,7 @@
 # source snapshot materialised from the pinned Git commit, with an optional
 # candidate patch applied once to that clean base.
 set -euo pipefail
+umask 077
 
 usage() {
   cat <<'EOF'
@@ -28,6 +29,8 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 repo_root="$(cd "${script_dir}/.." && pwd)" || exit 1
 # shellcheck source=deploy/snapshot.sh
 source "${script_dir}/snapshot.sh"
+# shellcheck source=deploy/output.sh
+source "${script_dir}/output.sh"
 
 expected_rev=""
 output_dir=""
@@ -54,24 +57,31 @@ done
 [ -n "$output_dir" ] || die "--output is required"
 [ -d "$repo_root/.git" ] || die "source tree must be a Git checkout with verified history"
 
-raw_output_dir="$output_dir"
-[ ! -L "$raw_output_dir" ] || die "output path must not be a symlink"
-output_dir="$(realpath -m -- "$raw_output_dir")"
-case "${output_dir}/" in
-  "${repo_root}/"*) die "output directory must be outside the source tree" ;;
-esac
-if [ -e "$output_dir" ] || [ -L "$output_dir" ]; then
-  [ ! -e "$output_dir" ] || [ -d "$output_dir" ] || die "output path exists and is not a directory"
-  [ ! -L "$output_dir" ] || die "output directory must not be a symlink"
-  [ -z "$(find "$output_dir" -mindepth 1 -maxdepth 1 -print -quit)" ] || die "output directory must be empty"
-fi
+output_init "build.sh" "$repo_root" "$output_dir" 1
+output_precheck
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/rbee-build.XXXXXX")"
 chmod 700 -- "$work_dir"
+invocation_id="d09-$$-${work_dir##*.}"
+[[ "$invocation_id" =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid generated invocation identifier"
+success=0
 cleanup_work() {
+  local rc=$?
+  set +e
+  if [ "$success" -ne 1 ] && [ "${output_claimed:-0}" -eq 1 ]; then
+    if output_verify_owned; then
+      for artifact in rbee rbee-deploy build-info.txt build-manifest.txt source-manifest.txt SHA256SUMS; do
+        output_remove_owned_file "$artifact" || true
+      done
+      output_write_failed "failed" "invocation_id=${invocation_id}" || true
+    else
+      echo "build.sh: output ownership changed; leaving ${output_dir:-unknown} for operator review" >&2
+    fi
+  fi
   if [ -n "${work_dir:-}" ] && [ -d "$work_dir" ]; then
     rm -rf -- "$work_dir"
   fi
+  return "$rc"
 }
 trap cleanup_work EXIT
 
@@ -81,7 +91,7 @@ source_manifest="$RBEE_SNAPSHOT_MANIFEST"
 build_mode="$RBEE_SNAPSHOT_BUILD_MODE"
 patch_sha="$RBEE_SNAPSHOT_PATCH_SHA"
 
-grep -q '^go 1\.26\.11$' "$snapshot_dir/go.mod" || die "go.mod does not pin Go 1.26.11"
+grep -q '^go 1\.26\.12$' "$snapshot_dir/go.mod" || die "go.mod does not pin Go 1.26.12"
 grep -q 'github.com/go-vgo/robotgo v0\.110\.8' "$snapshot_dir/go.mod" || die "RobotGo pin mismatch"
 grep -q 'github.com/robotn/xgb v0\.10\.0' "$snapshot_dir/go.mod" || die "XGB pin mismatch"
 grep -q 'golang.org/x/image v0\.38\.0' "$snapshot_dir/go.mod" || die "x/image pin mismatch"
@@ -133,7 +143,7 @@ go_bin_real="$(readlink -f -- "$go_bin")"
 [ -x "$go_bin_real" ] || die "resolved go binary is not executable"
 go_bin_sha="$(sha256sum -- "$go_bin_real" | awk '{print $1}')"
 go_version="$(go env GOVERSION)"
-[ "$go_version" = "go1.26.11" ] || die "Go toolchain is $go_version, expected go1.26.11"
+[ "$go_version" = "go1.26.12" ] || die "Go toolchain is $go_version, expected go1.26.12"
 go_cmd_version="$(go version)"
 go_toolchain="$(go env GOTOOLCHAIN)"
 [ "$go_toolchain" = "local" ] || die "GOTOOLCHAIN must be local"
@@ -215,7 +225,7 @@ cc_version="$(gcc --version | head -1)"
 
 verify_build_info() {
   local info_file="$1" label="$2"
-  grep -q ' go1\.26\.11$' "$info_file" || die "$label build info does not record Go 1.26.11"
+  grep -q ' go1\.26\.12$' "$info_file" || die "$label build info does not record Go 1.26.12"
   grep -Eq '^[[:space:]]+build[[:space:]]+CGO_ENABLED=1$' "$info_file" || die "$label build info does not record CGO_ENABLED=1"
   grep -Eq '^[[:space:]]+build[[:space:]]+GOARCH=amd64$' "$info_file" || die "$label build info does not record GOARCH=amd64"
   grep -Eq '^[[:space:]]+build[[:space:]]+GOOS=linux$' "$info_file" || die "$label build info does not record GOOS=linux"
@@ -273,7 +283,7 @@ go mod verify >/dev/null || die "go mod verify failed"
 go build -mod=readonly -buildvcs=false ./... || die "complete source build failed"
 
 out_dir="$work_dir/publish"
-mkdir -m 755 "$out_dir"
+mkdir -m 700 "$out_dir"
 rbee_path="$out_dir/rbee"
 helper_path="$out_dir/rbee-deploy"
 go build -mod=readonly -buildvcs=false -trimpath -o "$rbee_path" ./cmd/rbee || die "rbee build failed"
@@ -384,12 +394,16 @@ EOF
   printf '%s  %s\n' "$(sha256sum "$out_dir/build-info.txt" | awk '{print $1}')" "build-info.txt"
 } > "$out_dir/SHA256SUMS"
 
-if [ ! -e "$output_dir" ]; then
-  mkdir -p -- "$output_dir"
-fi
-for artifact in rbee rbee-deploy build-info.txt build-manifest.txt source-manifest.txt SHA256SUMS; do
-  cp --preserve=mode -- "$out_dir/$artifact" "$output_dir/$artifact"
+( cd "$out_dir" && sha256sum -c -- SHA256SUMS >/dev/null ) || die "generated artifact checksum verification failed"
+
+# Claim the final output directory atomically under the shared path-keyed lock
+# and publish the complete receipt last. A competing build or late path
+# appearance is refused without modifying its directory or files.
+output_claim "$invocation_id"
+for artifact in rbee rbee-deploy build-info.txt source-manifest.txt SHA256SUMS build-manifest.txt; do
+  output_publish_file "$out_dir/$artifact" "$artifact"
 done
+success=1
 
 echo "build mode=$build_mode base=$expected_rev tree=$tree_manifest_sha"
 echo "artifacts: $output_dir/rbee $output_dir/rbee-deploy"

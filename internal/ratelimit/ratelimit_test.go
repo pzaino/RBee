@@ -378,3 +378,78 @@ func TestPreAuthGlobalCapBoundsSourceChurn(t *testing.T) {
 		t.Fatal("pre-auth global cap did not bound source churn")
 	}
 }
+
+func TestControlBudgetFiniteBurstRefillAndWorkIndependence(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	cfg := validConfig()
+	cfg.PerPrincipalPerSecond = rate.Limit(0.000001)
+	cfg.PerPrincipalBurst = 1
+	cfg.GlobalPerSecond = rate.Limit(0.000001)
+	cfg.GlobalBurst = 1
+	cfg.Now = func() time.Time { return now }
+	set, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Saturate native work completely; control capacity must remain independent.
+	if allowed, stage := set.AllowWork("engine-1", 1); !allowed || stage != "" {
+		t.Fatalf("first work reservation = %v %q", allowed, stage)
+	}
+	if allowed, stage := set.AllowWork("engine-1", 1); allowed || stage != "principal" {
+		t.Fatalf("second work reservation = %v %q, want principal denial", allowed, stage)
+	}
+
+	// The documented finite control burst is five requests per principal.
+	for i := 0; i < controlPrincipalBurst; i++ {
+		if !set.AllowControl("engine-1") {
+			t.Fatalf("control request %d within the finite burst was denied", i+1)
+		}
+	}
+	if set.AllowControl("engine-1") {
+		t.Fatal("control request beyond the finite burst was admitted")
+	}
+	if !set.AllowControl("engine-2") {
+		t.Fatal("another principal was denied by engine-1 control saturation")
+	}
+
+	// Refill at controlPerPrincipal (5/s): 200ms restores exactly one token,
+	// and a second immediate request remains denied until the next interval.
+	now = now.Add(200 * time.Millisecond)
+	if !set.AllowControl("engine-1") {
+		t.Fatal("control budget did not refill after one rate interval")
+	}
+	if set.AllowControl("engine-1") {
+		t.Fatal("control budget admitted more than one refilled token")
+	}
+	now = now.Add(200 * time.Millisecond)
+	if !set.AllowControl("engine-1") {
+		t.Fatal("control budget did not refill on the next interval")
+	}
+
+	// Global control capacity is finite (50/s burst 50 across principals).
+	globalCfg := validConfig()
+	globalCfg.Now = func() time.Time { return now }
+	globalSet, err := New(globalCfg)
+	if err != nil {
+		t.Fatalf("New global: %v", err)
+	}
+	for principal := 0; principal < 10; principal++ {
+		id := "principal-" + strconv.Itoa(principal)
+		for i := 0; i < controlPrincipalBurst; i++ {
+			if !globalSet.AllowControl(id) {
+				t.Fatalf("global control request %s/%d within the finite burst was denied", id, i+1)
+			}
+		}
+	}
+	if globalSet.AllowControl("principal-10") {
+		t.Fatal("control request beyond the global finite burst was admitted")
+	}
+	now = now.Add(25 * time.Millisecond)
+	if !globalSet.AllowControl("principal-10") {
+		t.Fatal("global control budget did not refill after the rate interval")
+	}
+	if globalSet.AllowControl("principal-10") {
+		t.Fatal("global control budget admitted more than one refilled token")
+	}
+}
