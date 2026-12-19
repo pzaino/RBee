@@ -262,15 +262,23 @@ records build-stage/runtime IDs, invocation/provenance labels, IDs for every
 operation, package/repository evidence, full image inspect/config/history, and
 the disposable-container `docker export` rootfs inventory (including `/root`,
 explicitly labelled `merged_image_filesystem_tar_inventory_not_security_scan`).
-On failure it writes `FAILED` with any created immutable IDs and cleanup
-outcome for explicit operator review, writes no validated manifest or final
-tag, never force-removes unverified images or unrelated tags, removes only its
-recorded inspection container, and un-tags the final tag only while it still
-resolves to this invocation's immutable runtime ID; failed cleanup removal is
-recorded as uncertain rather than claimed removed. Historical schema 4 receipts
-remain historical evidence; schema 5 remains the compatible D09/D10 output with
-added `docker_context`, client/server/buildx/builder/driver/endpoint/BuildKit
-and `docker_backend_model` fields. Runtime contract:
+The side-effecting final-tag publication attempt is recorded before invoking
+`docker tag`, after the pre-publication absence check, while the per-tag lock is
+held. On failure the cleanup handler reconciles that attempt by inspecting the
+actual tag reference: it distinguishes confirmed absence, the invocation's own
+verified runtime-image tag, another/retagged target and unconfirmed state
+(permission/engine/timeout errors or malformed IDs). Only a confirmed own tag
+is untagged, and only after a post-removal inspection confirms absence;
+unrelated/retagged targets are preserved and any unconfirmed state is retained
+without destructive action. `FAILED` records the image tag name,
+`tag_publication_attempted=true`, the precise `tag_cleanup` disposition and any
+observed canonical image ID together with stage/runtime IDs, writes no validated
+success manifest, never force-removes an immutable image, removes only its
+recorded inspection container, and never claims absence on an inspection error.
+Historical schema 4 receipts remain historical evidence; schema 5 remains the
+compatible D09/D10/D11 output with added `docker_context`,
+client/server/buildx/builder/driver/endpoint/BuildKit and
+`docker_backend_model` fields. Runtime contract:
 
 - runs as UID/GID `10001:10001`, with no build toolchain, source tree or Go
   compiler in the runtime stage;
@@ -297,9 +305,11 @@ and `docker_backend_model` fields. Runtime contract:
   (`RBEE_CONTAINER_NATIVE_X11_TEST=1` with
   `RBEE_D07_CONTAINER_RUNTIME_IMAGE=<owned runtime image>` and optional
   `RBEE_CONTAINER_LAB_EVIDENCE_DIR`, optional
-  `RBEE_CONTAINER_LAB_SOURCE_MANIFEST=<schema 5 container-manifest.txt>` and
-  `RBEE_CONTAINER_LAB_RUNTIME_IMAGE_ID=<expected full immutable ID>` for
-  release-qualified mode) validates the default local Docker builder/backend,
+  `RBEE_CONTAINER_LAB_SOURCE_MANIFEST=<schema 5 container-manifest.txt>`,
+  optional `RBEE_CONTAINER_LAB_RUNTIME_IMAGE_ID=<expected full immutable ID>`
+  and, for a `candidate-snapshot` receipt, the required exact
+  `RBEE_CONTAINER_LAB_CANDIDATE_PATCH=<path to the exact candidate patch bytes>`
+  for release-qualified mode) validates the default local Docker builder/backend,
   resolves and binds a verified full runtime image ID through a unique temporary
   base alias, validates immutable runtime/derived IDs/labels, compares runtime
   package versions against the derived fixture while recording pinned
@@ -335,7 +345,48 @@ and `docker_backend_model` fields. Runtime contract:
   summary only after complete verification and confirmed cleanup. It verifies
   authenticated SDK input, replay/refusal/outcome semantics, sandbox policy and
   redacted logs. It is local container-lab evidence, not a production
-  deployment or approved scanner result. Opt-in Chromium and Firefox local fixture qualification
+  deployment or approved scanner result.
+- **Release-qualified container-native lab invocation and provenance scope:**
+  run from the byte-verified isolated source tree with pinned Go `1.26.12`
+  (see the deployment environment setup above) and use the actual supported
+  test entry point and environment variables:
+  ```sh
+  env -i \
+    PATH="/path/to/go1.26.12/bin:/path/to/verified/bin:/usr/bin:/bin" \
+    HOME=/nonexistent \
+    GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS= \
+    GOCACHE="/path/outside/repo/gocache" \
+    GOMODCACHE="/path/to/verified/gomodcache" GOPATH="/path/to/gopath" \
+    GOTMPDIR="/path/outside/repo/tmp" TMPDIR="/path/outside/repo/tmp" \
+    CGO_ENABLED=1 GOOS=linux GOARCH=amd64 GOAMD64=v1 \
+    GOPROXY=off GOSUMDB=sum.golang.org \
+    RBEE_CONTAINER_NATIVE_X11_TEST=1 \
+    RBEE_D07_CONTAINER_RUNTIME_IMAGE="<receipt image_tag or immutable ID>" \
+    RBEE_CONTAINER_LAB_EVIDENCE_DIR="/path/to/new-private-evidence" \
+    RBEE_CONTAINER_LAB_SOURCE_MANIFEST="/path/to/container-manifest.txt" \
+    RBEE_CONTAINER_LAB_RUNTIME_IMAGE_ID="sha256:<expected runtime image ID>" \
+    RBEE_CONTAINER_LAB_CANDIDATE_PATCH="/path/to/exact-candidate.patch" \
+    go test -count=1 -tags nativex11 \
+      -run '^TestD07ContainerNativeX11Smoke$' -v -timeout 12m \
+      ./internal/desktop/native
+  ```
+  For a `release-clean` receipt, omit `RBEE_CONTAINER_LAB_CANDIDATE_PATCH` and
+  run against a clean committed tree at the receipt's `source_base_rev`; for a
+  `candidate-snapshot` receipt the patch file must contain the exact bytes
+  whose SHA-256 equals the receipt's `candidate_patch_sha256` (the outer test
+  applies/validates that exact patch through `deploy/snapshot.sh`). The outer
+  test must be compiled and run in place from that isolated source; do not use
+  a precompiled test binary from another checkout (`labRepoRoot` resolves the
+  source tree with `runtime.Caller`) and do not override the verified Go pin,
+  module inputs or controlled environment. The qualification binds the verified
+  source/context manifests, working-tree files/modes/hashes, controlled fixture
+  driver build and immutable runtime image, and records the invocation in
+  evidence. The outer `go test` binary itself is compiled by the Go toolchain
+  before tests run; these checks do not claim standalone cryptographic
+  attestation of the already-running test executable or protection against an
+  arbitrary malicious toolchain/host. Ad hoc mode remains
+  `ad_hoc_not_release_qualified` and is not release or production
+  qualification. Opt-in Chromium and Firefox local fixture qualification
   (`RBEE_BROWSER_LAB_TEST=1`, optional `RBEE_BROWSER_LAB_EVIDENCE_DIR`) uses
   owned Xvfb and private bubblewrap namespaces with a cleared helper
   environment, explicit sanctioned environment allowlist for helper and browser
@@ -889,38 +940,40 @@ Before any VDI deployment is approved:
 - [ ] capacity/outcome/rate/connection budgets sized for workload, dedicated
       metrics scraper, backoff and fleet bandwidth planned;
 - [ ] known risk review: D09 implemented the explicitly maintained-approved Go
-      1.26.12 patch upgrade; `govulncheck` on final source/toolchain/current DB
-      exits 0 with no reachable vulnerabilities (not a clean claim for
-      unavailable external scanners/CodeQL), RobotGo mid-CGO display loss can
-      terminate the process and requires supervisor reset, X11 shared-display
-      trust limitation, no native arm64 qualification, and controlled local
-      browser fixtures are not a production target VDI/browser qualification.
-      The D05 T27 request-ID audit policy remains an explicit OPEN/PARTIAL
-      decision. Real isolated Supervisor 4.2.5 parse/start/stop policy tests and
-      container-native/browser fixtures are available opt-in and recorded in
-      release-validation; target VDI Supervisor/account/browser policy remains
-      an operator/external gate. Approved vulnerability/image-secret scanners
-      and external CodeQL remain explicitly BLOCKED where tooling/databases are
-      unavailable (CodeQL workflow is disabled_inactivity with no exact-SHA
-      runs); built-in path/allowlist checks are not a scanner guarantee;
+      1.26.12 patch upgrade; D11 fresh `govulncheck` on final source/toolchain/
+      current DB exits 0 with no reachable vulnerabilities (not a clean claim
+      for unavailable external scanners/CodeQL), RobotGo mid-CGO display loss
+      can terminate the process and requires supervisor reset, X11
+      shared-display trust limitation, no native arm64 qualification, and
+      controlled local browser fixtures are not a production target
+      VDI/browser qualification. The D05 T27 request-ID audit policy remains an
+      explicit OPEN/PARTIAL decision. Real isolated Supervisor 4.2.5
+      parse/start/stop policy tests and container-native/browser fixtures are
+      available opt-in and recorded in release-validation; target VDI
+      Supervisor/account/browser policy remains an operator/external gate.
+      Approved vulnerability/image-secret scanners and external CodeQL remain
+      explicitly BLOCKED where tooling/databases are unavailable (CodeQL
+      workflow is disabled_inactivity with no exact-SHA runs); built-in
+      path/allowlist checks are not a scanner guarantee;
 - [ ] maintainer review of the published increment and successor CI on the
-      published SHA before D10; published D09 baseline `335ed1c` has a completed
-      successful CI run, while D10 publication and its successor CI remain
+      published SHA before D11; published D10 baseline `04ed3bd` has a completed
+      successful CI run, while D11 publication and its successor CI remain
       pending; no commit/push/merge/tag, CI rerun or production deployment is
       performed by this repository task.
 
-Current D10 delivery status is **local safety/qualification evidence only;
-publication, successor CI and external assurance gates pending**. The D10
-container receipt evidence hardening and release-qualified verified-source
-provenance are implemented and locally validated on the candidate and fresh
-applied trees; controlled local Chromium/Firefox fixtures, container
+Current D11 delivery status is **local safety/qualification evidence only;
+publication, successor CI and external assurance gates pending**. D11 closes
+the ambiguous final-tag publication/cleanup defect with confirmed/uncertain
+resource reconciliation and documents the precise release-qualified lab
+invocation/provenance scope; these fixes are locally validated on the candidate
+and fresh applied trees. Controlled local Chromium/Firefox fixtures, container
 ownership/immutable-ID regression, default-local-builder enforcement and
 container-native release-qualified smoke remain local owned-display/namespace
-evidence only. Go 1.26.12 pins, module versions, security defaults and output
-modes are unchanged from published D09; D05 T27 audit policy remains
-OPEN/PARTIAL, approved OS/image-secret scanners and external CodeQL remain
-BLOCKED/external, native arm64/target VDI/browser/account/network/Supervisor
-qualification remains unqualified, and production remote activation remains
-disabled and requires explicit future approval. The D08 read-only CROWler
-assessment remains historical source evidence only; no CROWler implementation
-or downstream integration was performed.
+evidence only. Go 1.26.12 pins, module versions, package locks, security
+defaults and output modes are unchanged from published D10; D05 T27 audit
+policy remains OPEN/PARTIAL, approved OS/image-secret scanners and external
+CodeQL remain BLOCKED/external, native arm64/target VDI/browser/account/network/
+Supervisor qualification remains unqualified, and production remote activation
+remains disabled and requires explicit future approval. The D08 read-only
+CROWler assessment remains historical source evidence only; no CROWler
+implementation or downstream integration was performed.

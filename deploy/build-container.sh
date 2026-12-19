@@ -108,6 +108,9 @@ inspect_container_created=0
 rootfs_container_record=""
 cleanup_container_status=""
 cleanup_tag_status=""
+cleanup_tag_observed_id=""
+TAG_STATE=""
+TAG_OBSERVED_ID=""
 
 validate_image_id() {
   local value="$1" label="$2"
@@ -384,6 +387,90 @@ validate_container_receipt_file() {
   [ "${receipt_values[build_stage_image_id]}" != "${receipt_values[runtime_image_id]}" ] || die "generated container receipt has identical build-stage and runtime image IDs"
 }
 
+# inspect_published_tag_state classifies the current final-tag reference using
+# one checked image inspection. Only an explicit Docker "No such image" is
+# treated as confirmed absence; malformed IDs, timeouts, permission and engine
+# errors remain unconfirmed so cleanup never claims absence without evidence.
+inspect_published_tag_state() {
+  local out rc err_file="$work_dir/tag-reconcile-inspect.err"
+  TAG_STATE="unconfirmed"
+  TAG_OBSERVED_ID=""
+  if out="$(docker image inspect --format '{{.Id}}' "$image_tag" 2>"$err_file")"; then
+    if [[ "$out" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      TAG_OBSERVED_ID="$out"
+      if [ "$out" = "$runtime_id" ]; then
+        TAG_STATE="own"
+      else
+        TAG_STATE="other"
+      fi
+    else
+      TAG_STATE="malformed"
+    fi
+  else
+    rc=$?
+    if [ "$rc" -eq 1 ] && grep -q '^Error response from daemon: No such image:' "$err_file"; then
+      TAG_STATE="absent"
+    else
+      TAG_STATE="unconfirmed"
+    fi
+  fi
+}
+
+# reconcile_attempted_tag runs under the held per-tag lock during cleanup of a
+# failed build after a final-tag publication attempt was recorded before docker
+# tag. It removes only the invocation's own verified tag reference, re-inspects
+# to confirm absence, and records precise confirmed/uncertain disposition for
+# FAILED. It never force-removes an immutable image or an unrelated/retagged
+# target, and never treats an inspection error as absence.
+reconcile_attempted_tag() {
+  local rmi_rc=0
+  inspect_published_tag_state
+  case "$TAG_STATE" in
+    absent)
+      cleanup_tag_status="confirmed_tag_absent_after_attempt"
+      ;;
+    own)
+      if docker rmi "$image_tag" >/dev/null 2>&1; then
+        rmi_rc=0
+      else
+        rmi_rc=$?
+      fi
+      inspect_published_tag_state
+      case "$TAG_STATE" in
+        absent)
+          if [ "$rmi_rc" -eq 0 ]; then
+            cleanup_tag_status="removed_owned_tag_confirmed_absent"
+          else
+            cleanup_tag_status="removed_owned_tag_confirmed_absent_after_remove_error"
+          fi
+          ;;
+        own)
+          cleanup_tag_status="uncertain_owned_tag_remove_failed_retained_for_review"
+          ;;
+        other)
+          cleanup_tag_status="uncertain_tag_retargeted_after_remove_retained_for_review"
+          ;;
+        malformed)
+          cleanup_tag_status="uncertain_tag_observation_malformed_after_remove_retained_for_review"
+          ;;
+        *)
+          cleanup_tag_status="uncertain_tag_inspection_failed_after_remove_retained_for_review"
+          ;;
+      esac
+      ;;
+    other)
+      cleanup_tag_status="preserved_retagged_or_unrelated_tag"
+      ;;
+    malformed)
+      cleanup_tag_status="uncertain_tag_inspection_malformed_retained_for_review"
+      ;;
+    *)
+      cleanup_tag_status="uncertain_tag_inspection_failed_retained_for_review"
+      ;;
+  esac
+  cleanup_tag_observed_id="${TAG_OBSERVED_ID:-}"
+}
+
 cleanup() {
   local rc=$?
   set +e
@@ -397,22 +484,7 @@ cleanup() {
   fi
   if [ "$success" -ne 1 ]; then
     if [ "${tag_publish_attempted:-0}" -eq 1 ] && [ -n "${runtime_id:-}" ] && [ -n "${image_tag:-}" ]; then
-      local current_tag_id
-      current_tag_id="$(docker image inspect --format '{{.Id}}' "$image_tag" 2>/dev/null)"
-      if [ "$current_tag_id" = "$runtime_id" ]; then
-        # The final tag was verified absent before publication. Remove only
-        # this tag when it still resolves to our immutable runtime image; never
-        # force-remove the underlying image or any retagged/unrelated target.
-        if docker rmi "$image_tag" >/dev/null 2>&1; then
-          cleanup_tag_status="removed_owned_tag"
-        else
-          cleanup_tag_status="uncertain_tag_remove_failed_retained_for_review"
-        fi
-      elif [ -n "$current_tag_id" ]; then
-        cleanup_tag_status="preserved_retagged_or_unrelated_tag"
-      else
-        cleanup_tag_status="tag_absent_or_inspection_unconfirmed"
-      fi
+      reconcile_attempted_tag
     fi
     if [ "${output_claimed:-0}" -eq 1 ]; then
       if output_verify_owned; then
@@ -423,9 +495,12 @@ cleanup() {
         failed_lines=("failed" "invocation_id=$invocation_id")
         [ -n "${build_stage_id:-}" ] && failed_lines+=("build_stage_image_id=$build_stage_id")
         [ -n "${runtime_id:-}" ] && failed_lines+=("runtime_image_id=$runtime_id")
+        [ -n "${image_tag:-}" ] && failed_lines+=("image_tag=$image_tag")
+        [ "${tag_publish_attempted:-0}" -eq 1 ] && failed_lines+=("tag_publication_attempted=true")
         [ -n "${inspect_container_id:-}" ] && failed_lines+=("inspection_container_id=$inspect_container_id")
         [ -n "${cleanup_container_status:-}" ] && failed_lines+=("inspection_container_cleanup=$cleanup_container_status")
         [ -n "${cleanup_tag_status:-}" ] && failed_lines+=("tag_cleanup=$cleanup_tag_status")
+        [ -n "${cleanup_tag_observed_id:-}" ] && failed_lines+=("tag_cleanup_observed_id=$cleanup_tag_observed_id")
         output_write_failed "${failed_lines[@]}" || true
       else
         echo "build-container.sh: output ownership changed; leaving ${output_dir:-unknown} for operator review" >&2
@@ -914,10 +989,12 @@ EOF
 validate_container_receipt_file "$manifest_tmp"
 
 check_tag_absent " during pre-publication check"
+# Record the side-effecting publication attempt before invoking docker tag so
+# cleanup reconciles a tag mutation even when the CLI reports an error.
+tag_publish_attempted=1
 if ! docker tag "$runtime_id" "$image_tag"; then
   die "failed to publish image tag $image_tag"
 fi
-tag_publish_attempted=1
 published_id="$(docker image inspect --format '{{.Id}}' "$image_tag")" || die "failed to inspect published image tag"
 validate_image_id "$published_id" "published tag inspection"
 [ "$published_id" = "$runtime_id" ] || die "published image tag resolves to an unexpected image ID"

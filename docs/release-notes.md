@@ -285,6 +285,51 @@ published artifact associated with this workspace.
   native arm64 CGO execution remain BLOCKED/external; local fixtures and
   container smoke are not production deployment approval.
 
+### D11 ambiguous tag reconciliation, lab invocation scope and release readiness
+
+- **Ambiguous final-tag publication is reconciled, not assumed:** the published
+  D10 container cleanup recorded the tag publication attempt only after
+  `docker tag` returned success; a daemon mutation followed by a CLI error
+  could leave the final tag behind without reconciliation or a `FAILED`
+  disposition. D11 records the attempt before the side-effecting call, keeps
+  the existing per-tag lock held through cleanup, and classifies the actual tag
+  as confirmed absent, verified own runtime ID, other/retagged target or
+  unconfirmed (permission/engine/timeout/malformed inspection). Only a verified
+  own tag is untagged, followed by an absence re-check; unconfirmed/retagged
+  targets are retained and `FAILED` records `image_tag`, attempted status,
+  precise `tag_cleanup`, observed canonical ID when applicable, and stage/runtime
+  IDs. It never force-removes an immutable image or unrelated tag and never
+  writes a success receipt on failure. The same attempt-before-tag ordering was
+  applied to the lab's temporary base alias; the lab derived-tag path already
+  recorded its attempt before the derived build. Regression
+  `TestD11AmbiguousContainerTagPublication` and `TestD11LabAliasAttemptCleanup`
+  cover mutation/error, retag preservation, inspection uncertainty, removal
+  failure/confirmation, normal success, F1 pre-tag hash failure and alias
+  cleanup.
+- **Release-qualified lab invocation and provenance scope documented:** D11
+  documents the exact outer `go test` invocation, build tags, environment
+  variables (including the required `RBEE_CONTAINER_LAB_CANDIDATE_PATCH` for
+  candidate-snapshot receipts), pinned Go 1.26.12 controls and clean-tree versus
+  exact-patch prerequisites. The procedure binds verified source/context
+  manifests, working-tree bytes/modes, controlled fixture-driver build and
+  immutable runtime image; it explicitly does not claim standalone
+  cryptographic attestation of the already-compiled outer test binary or
+  protection from an arbitrary malicious toolchain/host.
+- **Audit privacy remains OPEN/PARTIAL:** no explicit maintainer approval for
+  removing raw request IDs from audit records was supplied for D11; existing
+  raw-ID audit behavior, assertions, redaction, replay/idempotency/outcome
+  contracts, API/SDK identifiers and metrics behavior are unchanged pending a
+  separate explicit policy decision.
+- **Readiness and assurance decisions:** fresh D11 `govulncheck ./...` on exact
+  source/toolchain/current DB exits 0 with no reachable vulnerabilities (not a
+  general security clearance; scanner binaries/databases and CodeQL remain
+  absent/disabled/401-blocked). The bounded scanner plan is recorded as a
+  maintainer approval checklist (no unapproved installation, database fetch or
+  third-party upload). Local standalone readiness is accepted only for the
+  measured local validation; exact published CI, privacy policy, external
+  assurance, native arm64/target VDI and production authorization remain
+  separately owned/pending or blocked.
+
 ### D10 receipt evidence and release-qualified source provenance
 
 - **Container receipt evidence is fail-closed:** `deploy/build-container.sh`

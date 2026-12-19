@@ -627,20 +627,28 @@ threat boundaries and Supervisor preconditions.
   evidence digest/count is checked and re-verified against the actual files,
   the complete receipt field set/fixed values/ID relationships are validated
   before any final tag publication, and the success manifest is published last
-  after the tag resolves to the immutable runtime ID. Approved
-  vulnerability/image-secret scanners remain unavailable in this environment
-  and are recorded BLOCKED, never claimed clean from grep; the opt-in
-  container-native Xvfb event smoke (`RBEE_CONTAINER_NATIVE_X11_TEST=1`)
-  provides local container-lab event evidence using an owned temporary derived
-  image under `--network none`, read-only rootfs, dropped capabilities and
-  bounded tmpfs without host socket/display/network-policy weakening;
-  release-qualified runs additionally require verified source/context/patch
-  provenance reconstructed via `deploy/snapshot.sh` and a controlled Go
-  1.26.12 driver build from that verified source, failing closed on source,
-  environment or toolchain drift. Runtime must be unprivileged, no published
-  ports, no privileged mode/Docker socket, no host display, bounded core
-  dumps/capabilities and forward `SIGTERM`/exit status via the exec entrypoint.
-  Inspect `/opt/rbee/bin` with `ldd` on matching ABI packages.
+  after the tag resolves to the immutable runtime ID. A final-tag publication
+  attempt is recorded before tagging and reconciled under the per-tag lock on
+  failure: only a verified own runtime-ID tag is removed after confirming
+  absence, retagged/unrelated targets are preserved, and unconfirmed
+  inspection/removal outcomes are retained with tag/runtime/stage IDs in
+  `FAILED`, never a success receipt. Approved vulnerability/image-secret
+  scanners remain unavailable in this environment and are recorded BLOCKED,
+  never claimed clean from grep; the opt-in container-native Xvfb event smoke
+  (`RBEE_CONTAINER_NATIVE_X11_TEST=1`) provides local container-lab event
+  evidence using an owned temporary derived image under `--network none`,
+  read-only rootfs, dropped capabilities and bounded tmpfs without host
+  socket/display/network-policy weakening; release-qualified runs additionally
+  require verified source/context/patch provenance reconstructed via
+  `deploy/snapshot.sh`, exact `RBEE_CONTAINER_LAB_CANDIDATE_PATCH` for
+  candidate-snapshot receipts (documented in `deploy/README.md`) and a
+  controlled Go 1.26.12 driver build from that verified source, failing closed
+  on source, environment or toolchain drift; the outer test invocation scope
+  does not claim attestation of the already-running test binary. Runtime must
+  be unprivileged, no published ports, no privileged mode/Docker socket, no
+  host display, bounded core dumps/capabilities and forward `SIGTERM`/exit
+  status via the exec entrypoint. Inspect `/opt/rbee/bin` with `ldd` on
+  matching ABI packages.
 - Scrape `/metrics` only with a dedicated `metrics.read` principal at a modest
   interval with bounded backoff; metrics are optional aggregates, not audit or
   delivery proof. Retain logs/outcomes for reconciliation.

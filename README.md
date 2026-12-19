@@ -210,6 +210,10 @@ vulnerability database exits 0 with no reachable vulnerabilities (this is not a
 clean claim for unavailable external scanners/CodeQL). D10 validates complete
 container receipt evidence before final tag/manifest publication and binds
 release-qualified lab qualification to verified snapshot source/context/patch
-and controlled Go 1.26.12 driver provenance. The D05 T27 audit request-ID
-policy remains an explicit open policy decision. Do not expose the management
-port to an untrusted network.
+and controlled Go 1.26.12 driver provenance. D11 reconciles ambiguous final-tag
+mutation/CLI errors with confirmed/uncertain cleanup dispositions in `FAILED`
+and documents the precise release-qualified lab invocation and provenance
+scope. The D05 T27 audit request-ID policy remains an explicit open policy
+decision. Approved external scanner/CodeQL gates and target production
+authorization remain blocked/external. Do not expose the management port to an
+untrusted network.

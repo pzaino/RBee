@@ -329,7 +329,7 @@ type labOwnedResources struct {
 	baseAlias       string
 	derivedTag      string
 	derivedID       string
-	aliasCreated    bool
+	aliasAttempted  bool
 	derivedAttempt  bool
 	containerByName map[string]string
 }
@@ -368,7 +368,7 @@ func (o *labOwnedResources) failureLines() []string {
 	if o.derivedAttempt {
 		add("owned_derived_tag", o.derivedTag)
 	}
-	if o.aliasCreated {
+	if o.aliasAttempted {
 		add("owned_base_alias", o.baseAlias)
 	}
 	names := make([]string, 0, len(o.containerByName))
@@ -557,7 +557,7 @@ func (o *labOwnedResources) cleanupOwned(ctx context.Context, runner containerLa
 		}
 	}
 
-	if !budgetExhausted && o.aliasCreated && o.baseAlias != "" {
+	if !budgetExhausted && o.aliasAttempted && o.baseAlias != "" {
 		stdout, stderr, code, runErr, budgetErr := call("image", "inspect", "--format", "{{.Id}}", o.baseAlias)
 		if budgetErr != nil {
 			addProblem("inspect base alias %s: %v; retaining", o.baseAlias, budgetErr)
@@ -954,10 +954,12 @@ func runContainerLabQualificationWithOptions(repoRoot string, opts containerLabO
 			return fmt.Errorf("create lab context: %w", err)
 		}
 
+		// Record the alias attempt before the side-effecting tag call so a
+		// mutation followed by a CLI error is inspected/reconciled by cleanup.
+		owned.aliasAttempted = true
 		if _, err := runLabDockerMust(runner, "bind runtime image alias", "tag", runtimeID, owned.baseAlias); err != nil {
 			return err
 		}
-		owned.aliasCreated = true
 		aliasID, err := runLabDockerMust(runner, "verify base alias", "image", "inspect", "--format", "{{.Id}}", owned.baseAlias)
 		if err != nil {
 			return err
