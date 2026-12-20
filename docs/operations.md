@@ -632,9 +632,16 @@ threat boundaries and Supervisor preconditions.
   failure: only a verified own runtime-ID tag is removed after confirming
   absence, retagged/unrelated targets are preserved, and unconfirmed
   inspection/removal outcomes are retained with tag/runtime/stage IDs in
-  `FAILED`, never a success receipt. Approved vulnerability/image-secret
-  scanners remain unavailable in this environment and are recorded BLOCKED,
-  never claimed clean from grep; the opt-in container-native Xvfb event smoke
+  `FAILED`, never a success receipt. The disposable rootfs-export container is
+  created only for an absent invocation-specific name with an ownership label,
+  private CID file, `--network none` and verified immutable runtime image; its
+  full canonical ID/name/label/image/never-started state must verify together
+  before export by full ID, ordinary non-forced removal and confirmed absence
+  before `rootfs_inventory_container_removed=true` or success receipt. Only
+  verified owned containers are removed once; unverified/unrelated/uncertain
+  objects are retained with name/attempt/ID/disposition/review evidence in
+  `FAILED`. Approved vulnerability/image-secret scanners remain unavailable in
+  this environment and are recorded BLOCKED, never claimed clean from grep; the opt-in container-native Xvfb event smoke
   (`RBEE_CONTAINER_NATIVE_X11_TEST=1`) provides local container-lab event
   evidence using an owned temporary derived image under `--network none`,
   read-only rootfs, dropped capabilities and bounded tmpfs without host

@@ -710,12 +710,14 @@ cancellation retains its typed outcome.
   records as an explicit open policy decision relative to D05 T27 wording; no
   credential, payload, lease ID, focus token or raw backend error is logged.
   The D09 approved Go 1.26.12 patch upgrade resolves the known Go 1.26.11
-  standard-library advisory risk; D11 fresh source/toolchain `govulncheck`
+  standard-library advisory risk; D12 fresh source/toolchain `govulncheck`
   exits 0 with no reachable vulnerabilities and is not a clean-scan claim for
   unavailable external scanners/CodeQL (approved external scanner prerequisites
   and CodeQL remain BLOCKED/pending maintainer ownership). The D05 T27 audit
   request-ID policy remains explicitly OPEN/PARTIAL; no raw-ID audit contract
-  change is made without maintainer approval. RobotGo mid-CGO display loss can
+  change is made without maintainer approval. D12's inventory container
+  ownership checks preserve verified own state before ordinary removal and
+  retain unverified/uncertain targets for review with `FAILED` evidence. RobotGo mid-CGO display loss can
   still terminate the process and requires supervisor reset; no in-process
   recovery or native retry exists. Container builds require the default local
   Docker context/builder (rejecting environment/config selectors and non-default
@@ -723,8 +725,14 @@ cancellation retains its typed outcome.
   and re-verified before final tag/manifest publication and the complete schema
   5 receipt is validated before tagging. Ambiguous tag mutation/errors are
   reconciled under the per-tag lock with precise confirmed/uncertain state in
-  `FAILED`; no success receipt or unverified removal is claimed. Release-qualified
-  qualification evidence is bound to a verified snapshot-derived source/context/
-  patch and controlled driver build, with ad hoc runs labelled separately;
-  source or environment drift fails before Docker/cleanup, and the documented
-  invocation does not attest the already-running outer test binary.
+  `FAILED`; no success receipt or unverified removal is claimed. D12 verifies
+  the disposable inventory container's exact full ID, invocation-specific name,
+  ownership label, immutable runtime image and never-started state together
+  before export or ordinary non-forced removal, confirms absence before success
+  claims, and retains unverified/mismatched/uncertain targets with identifying
+  failure evidence rather than deleting by canonical syntax/name/image alone.
+  Release-qualified qualification evidence is bound to a verified
+  snapshot-derived source/context/patch and controlled driver build, with ad
+  hoc runs labelled separately; source or environment drift fails before
+  Docker/cleanup, and the documented invocation does not attest the
+  already-running outer test binary.

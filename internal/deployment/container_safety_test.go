@@ -45,6 +45,7 @@ base_id="sha256:3ea06e4cb95e726ea6c6cc4377570ac4c4050d78710004cbd631ca809daf7e8e
 base_digest="alpine@sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b"
 sentinel_zero="sha256:$(printf 'rbee-d08-sentinel' | sha256sum | awk '{print $1}')"
 sentinel_retag="sha256:$(printf 'rbee-d08-retag-sentinel' | sha256sum | awk '{print $1}')"
+container_sentinel_zero="$(printf 'rbee-d12-container-sentinel' | sha256sum | awk '{print $1}')"
 
 cmd="${1:-}"
 shift || true
@@ -302,16 +303,27 @@ case "$cmd" in
   create)
     name=""
     image=""
+    cidfile=""
+    invocation=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --name) name="${2:-}"; shift 2 ;;
+        --label)
+          label_value="${2:-}"
+          case "$label_value" in
+            rbee.container.invocation=*) invocation="${label_value#rbee.container.invocation=}" ;;
+          esac
+          shift 2
+          ;;
+        --cidfile) cidfile="${2:-}"; shift 2 ;;
         --network|--user|--entrypoint|--tmpfs|--cap-drop|--security-opt|--ulimit|--pids-limit|--memory) shift 2 ;;
         --*) shift ;;
         *) image="$1"; shift ;;
       esac
     done
     maybe_barrier create
-    if [ "${FAKE_DOCKER_CREATE_FAIL:-0}" = "1" ]; then
+    : > "$state/d12-create-attempted"
+    if [ "${FAKE_DOCKER_D12_CREATE_MODE:-success}" = "fail-no-mutation" ] || [ "${FAKE_DOCKER_CREATE_FAIL:-0}" = "1" ]; then
       echo "fake docker create failure" >&2
       exit 1
     fi
@@ -320,9 +332,41 @@ case "$cmd" in
       printf 'id=%s\n' "$cid"
       printf 'name=%s\n' "$name"
       printf 'image=%s\n' "$image"
+      printf 'invocation=%s\n' "$invocation"
+      printf 'status=%s\n' "${FAKE_DOCKER_CONTAINER_STATUS:-created}"
+      printf 'running=%s\n' "${FAKE_DOCKER_CONTAINER_RUNNING:-false}"
     } > "$state/container-$cid"
-    printf '%s\n' "$cid"
-    exit 0
+    printf '%s\n' "$cid" > "$state/container-name-$name"
+    if [ "${FAKE_DOCKER_CIDFILE_OMIT:-0}" != "1" ] && [ -n "$cidfile" ]; then
+      mkdir -p "$(dirname "$cidfile")"
+      case "${FAKE_DOCKER_D12_CIDFILE_MODE:-own}" in
+        conflict) printf '%s\n' "${FAKE_DOCKER_CONFLICT_CONTAINER_ID:-$container_sentinel_zero}" > "$cidfile" ;;
+        malformed) printf 'not-a-container-id\n' > "$cidfile" ;;
+        *) printf '%s\n' "$cid" > "$cidfile" ;;
+      esac
+    fi
+    case "${FAKE_DOCKER_D12_CREATE_MODE:-success}" in
+      mutate-error-no-id)
+        printf 'simulated create client error after container state mutation\n' >&2
+        exit 37
+        ;;
+      mutate-error-with-id)
+        printf '%s\n' "$cid"
+        printf 'simulated create client error after container state mutation\n' >&2
+        exit 37
+        ;;
+      success-malformed-id)
+        printf 'sha256:not-a-container-id\n'
+        exit 0
+        ;;
+      success-missing-id)
+        exit 0
+        ;;
+      *)
+        printf '%s\n' "$cid"
+        exit 0
+        ;;
+    esac
     ;;
   container)
     sub="${1:-}"
@@ -339,23 +383,82 @@ case "$cmd" in
       esac
     done
     maybe_barrier container_inspect
-    if [ ! -f "$state/container-$target" ]; then
+    pre_mode="${FAKE_DOCKER_D12_PRECHECK_INSPECT_MODE:-}"
+    post_mode="${FAKE_DOCKER_D12_CONTAINER_INSPECT_MODE:-}"
+    post_rm_mode="${FAKE_DOCKER_D12_POST_RM_INSPECT_MODE:-}"
+    inspect_mode="success"
+    if [ ! -f "$state/d12-create-attempted" ] && [ -n "$pre_mode" ]; then
+      inspect_mode="$pre_mode"
+    elif [ -f "$state/d12-create-attempted" ] && [ -n "$post_mode" ]; then
+      inspect_mode="$post_mode"
+    fi
+    if [ -f "$state/d12-rm-attempted" ] && [ -n "$post_rm_mode" ]; then
+      inspect_mode="$post_rm_mode"
+    fi
+    case "$inspect_mode" in
+      permission)
+        printf 'Error response from daemon: permission denied\n' >&2
+        exit 1
+        ;;
+      engine)
+        printf 'Error response from daemon: simulated engine unavailable\n' >&2
+        exit 125
+        ;;
+      timeout)
+        printf 'docker container inspect timed out\n' >&2
+        exit 124
+        ;;
+      malformed)
+        printf 'not-a-container-inspect-record\n'
+        exit 0
+        ;;
+      no-such)
+        printf 'Error response from daemon: No such container: %s\n' "$target" >&2
+        exit 1
+        ;;
+    esac
+    if [ ! -f "$state/d12-create-attempted" ] && [ "${FAKE_DOCKER_D12_PRECHECK_NAME_PRESENT:-0}" = "1" ] && [[ "$target" == rbee-d08-inspect-* ]]; then
+      printf '%s\n' "${FAKE_DOCKER_D12_PRECHECK_ID:-$container_sentinel_zero}" "/$target" "$sentinel_zero" "unrelated-precheck" "running" "true"
+      exit 0
+    fi
+    cfile="$state/container-$target"
+    if [ ! -f "$cfile" ] && [ -f "$state/container-name-$target" ]; then
+      mapped_cid="$(cat "$state/container-name-$target" 2>/dev/null || true)"
+      if [ -n "$mapped_cid" ]; then
+        cfile="$state/container-$mapped_cid"
+      fi
+    fi
+    if [ ! -f "$cfile" ]; then
       echo "Error response from daemon: No such container: $target" >&2
       exit 1
     fi
-    image="$(sed -n 's/^image=//p' "$state/container-$target")"
-    if [ "${FAKE_DOCKER_CONTAINER_IMAGE_MISMATCH:-0}" = "1" ]; then
-      image="$sentinel_zero"
-    fi
+    id="$(sed -n 's/^id=//p' "$cfile" | head -n 1)"
+    name="$(sed -n 's/^name=//p' "$cfile" | head -n 1)"
+    image="$(sed -n 's/^image=//p' "$cfile" | head -n 1)"
+    invocation="$(sed -n 's/^invocation=//p' "$cfile" | head -n 1)"
+    status="$(sed -n 's/^status=//p' "$cfile" | head -n 1)"
+    running="$(sed -n 's/^running=//p' "$cfile" | head -n 1)"
+    if [ -z "$id" ]; then id="$target"; fi
+    if [ "${FAKE_DOCKER_CONTAINER_IMAGE_MISMATCH:-0}" = "1" ]; then image="$sentinel_zero"; fi
+    if [ "${FAKE_DOCKER_CONTAINER_LABEL_MISMATCH:-0}" = "1" ]; then invocation="not-$invocation"; fi
+    if [ "${FAKE_DOCKER_CONTAINER_NAME_MISMATCH:-0}" = "1" ]; then name="${name}-unrelated"; fi
     case "$fmt" in
+      *'.State.Status'*)
+        printf '%s\n' "$id" "/$name" "$image" "${invocation:-<no value>}" "$status" "$running"
+        ;;
       *'.Image'*) printf '%s\n' "$image" ;;
-      *'.Id'*) printf '%s\n' "$target" ;;
-      *) printf '%s\n' "$target" ;;
+      *'.Id'*) printf '%s\n' "$id" ;;
+      *) printf '%s\n' "$id" ;;
     esac
     exit 0
     ;;
   export)
     target="${1:-}"
+    maybe_barrier export
+    if [ "${FAKE_DOCKER_EXPORT_FAIL:-0}" = "1" ]; then
+      echo "fake docker export failure" >&2
+      exit 37
+    fi
     if [ ! -f "$state/container-$target" ]; then
       echo "Error response from daemon: No such container: $target" >&2
       exit 1
@@ -386,9 +489,39 @@ case "$cmd" in
     ;;
   rm)
     maybe_barrier rm
+    : > "$state/d12-rm-attempted"
     for target in "$@"; do
       case "$target" in -*) continue ;; esac
-      rm -f "$state/container-$target"
+      cfile="$state/container-$target"
+      if [ ! -f "$cfile" ] && [ -f "$state/container-name-$target" ]; then
+        mapped_cid="$(cat "$state/container-name-$target" 2>/dev/null || true)"
+        if [ -n "$mapped_cid" ]; then
+          cfile="$state/container-$mapped_cid"
+        fi
+      fi
+      cname=""
+      if [ -f "$cfile" ]; then
+        cname="$(sed -n 's/^name=//p' "$cfile" | head -n 1)"
+      fi
+      case "${FAKE_DOCKER_D12_RM_MODE:-success}" in
+        fail)
+          printf 'Error response from daemon: simulated container remove failure\n' >&2
+          exit 1
+          ;;
+        mutate-then-error)
+          [ -n "$cname" ] && rm -f "$state/container-name-$cname"
+          rm -f "$cfile"
+          printf 'Error response from daemon: simulated container remove client error\n' >&2
+          exit 1
+          ;;
+        success-but-remain)
+          exit 0
+          ;;
+      esac
+      if [ -f "$cfile" ]; then
+        [ -n "$cname" ] && rm -f "$state/container-name-$cname"
+        rm -f "$cfile"
+      fi
     done
     exit 0
     ;;
@@ -794,7 +927,7 @@ func TestD08BuildContainerOwnershipImmutableIDsAndReceipts(t *testing.T) {
 			want: "failed to inspect runtime image by immutable ID",
 		},
 		{
-			name: "inventory container image mismatch rejected and recorded ID removed",
+			name: "inventory container image mismatch preserved unverified without removal",
 			env:  []string{"FAKE_DOCKER_CONTAINER_IMAGE_MISMATCH=1"},
 			want: "disposable inventory container image mismatch",
 		},
@@ -833,6 +966,45 @@ func TestD08BuildContainerOwnershipImmutableIDsAndReceipts(t *testing.T) {
 			}
 			if _, statErr := os.Stat(filepath.Join(buildEnv.stateDir, "tag-d08-unrelated-sentinel")); statErr != nil {
 				t.Fatalf("failed build removed unrelated sentinel: %v", statErr)
+			}
+			if tc.name == "inventory container image mismatch preserved unverified without removal" {
+				for _, line := range strings.Split(log, "\n") {
+					trimmed := strings.TrimSpace(line)
+					if strings.HasPrefix(trimmed, "rm ") || strings.HasPrefix(trimmed, "rmi ") {
+						t.Fatalf("unverified inventory container mismatch was removed by %q:\n%s", trimmed, log)
+					}
+				}
+				failedData, readErr := os.ReadFile(filepath.Join(outDir, "FAILED"))
+				if readErr != nil {
+					t.Fatalf("read mismatch FAILED: %v", readErr)
+				}
+				failed := string(failedData)
+				for _, want := range []string{
+					"inspection_container_name=rbee-d08-inspect-",
+					"inspection_container_attempted=true",
+					"inspection_container_cleanup=preserved_unverified_or_unrelated_container_retained_for_review",
+					"inspection_container_review_required=true",
+				} {
+					if !strings.Contains(failed, want) {
+						t.Fatalf("mismatch FAILED missing %q:\n%s", want, failed)
+					}
+				}
+				fields := map[string]string{}
+				for _, line := range strings.Split(strings.TrimSuffix(failed, "\n"), "\n") {
+					if k, v, ok := strings.Cut(line, "="); ok {
+						fields[k] = v
+					}
+				}
+				id := fields["inspection_container_id"]
+				if len(id) != 64 {
+					t.Fatalf("mismatch FAILED missing canonical observed container ID %q:\n%s", id, failed)
+				}
+				if _, statErr := os.Stat(filepath.Join(buildEnv.stateDir, "container-"+id)); statErr != nil {
+					t.Fatalf("mismatch observed container %s was removed: %v", id, statErr)
+				}
+				if _, statErr := os.Stat(filepath.Join(buildEnv.stateDir, "container-name-"+fields["inspection_container_name"])); statErr != nil {
+					t.Fatalf("mismatch observed container name pointer was removed: %v", statErr)
+				}
 			}
 		})
 	}

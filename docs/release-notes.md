@@ -285,6 +285,48 @@ published artifact associated with this workspace.
   native arm64 CGO execution remain BLOCKED/external; local fixtures and
   container smoke are not production deployment approval.
 
+### D12 inventory container ownership cleanup and final local release gates
+
+- **Disposable inventory-container ownership is fail-closed:** the published
+  D11 recipe verified the runtime image and receipt but treated a syntactically
+  valid returned container ID as creation proof and force-removed it on later
+  failure; an ambiguous create mutation/error could leave a container without
+  name/attempt/disposition in `FAILED`. D12 checks the intended
+  invocation-specific name absent before create, records the attempt/name/
+  expected immutable runtime image before the side-effecting call, creates
+  only with an invocation label, private `--cidfile`, `--network none` and the
+  verified runtime ID, and verifies full canonical ID, exact name, invocation
+  label, immutable image and never-started `created`/not-running state together
+  through typed inspect before export or cleanup. Export uses the verified full
+  ID; only a verified own container is removed with ordinary non-forced `rm`,
+  and absence of that exact ID must be confirmed before
+  `rootfs_inventory_container_removed=true`, schema 5 receipt or tag
+  publication. Removal errors remain build failures; unverified/unrelated/
+  mismatched or malformed/daemon-error/timeout targets are preserved and
+  `FAILED` records intended name, attempt/expected image, safely observed IDs,
+  precise cleanup disposition and review marker. No force/image/name-guess
+  deletion, new runtime capability, schema bump or dependency change is added.
+- **Regression coverage and real smoke:** `TestD12InventoryContainerAttemptCleanup`
+  covers create mutation/error with and without returned ID, malformed/missing
+  IDs/CID evidence, conflicting CID evidence preserving unrelated containers,
+  pre-existing same-name refusal, wrong image/label/name/running state
+  preservation, pre/post/remove inspect permission/engine/timeout/malformed/
+  no-such classification, removal fail/mutate/error/unconfirmed retention,
+  export failure cleanup, normal success verified receipt, F1/D11 dispositions
+  and unrelated sentinels. `TestD12RealInventoryContainerSmoke` is an opt-in
+  normal real-Docker create/inspect/ordinary-remove/absence smoke with no
+  fault injection. The previous D08 image-mismatch expectation was corrected
+  from deletion to verified preservation.
+- **Audit policy and external gates unchanged:** D05 T27 remains
+  **OPEN/PARTIAL** (no approval supplied for removing raw caller request IDs);
+  fresh `govulncheck` exits 0 with no reachable Go vulnerabilities (not general
+  clearance). Approved external OS/package/image-secret scanner/database
+  prerequisites and CodeQL remain **BLOCKED** with the D11 bounded plan and
+  maintainer-owned sequence; native arm64 CGO and target VDI/browser/account/
+  network/Supervisor qualification remain external/unqualified. Readiness is
+  local-only for the measured scope; publication and successor CI remain
+  pending maintainer action, with no D13 or production claim.
+
 ### D11 ambiguous tag reconciliation, lab invocation scope and release readiness
 
 - **Ambiguous final-tag publication is reconciled, not assumed:** the published

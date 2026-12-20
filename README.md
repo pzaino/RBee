@@ -213,7 +213,9 @@ release-qualified lab qualification to verified snapshot source/context/patch
 and controlled Go 1.26.12 driver provenance. D11 reconciles ambiguous final-tag
 mutation/CLI errors with confirmed/uncertain cleanup dispositions in `FAILED`
 and documents the precise release-qualified lab invocation and provenance
-scope. The D05 T27 audit request-ID policy remains an explicit open policy
-decision. Approved external scanner/CodeQL gates and target production
-authorization remain blocked/external. Do not expose the management port to an
-untrusted network.
+scope. D12 verifies full inventory-container ownership/never-started state
+before export or ordinary removal and retains unverified/uncertain resources
+with precise `FAILED` evidence. The D05 T27 audit request-ID policy remains an
+explicit open policy decision. Approved external scanner/CodeQL gates and
+target production authorization remain blocked/external. Do not expose the
+management port to an untrusted network.

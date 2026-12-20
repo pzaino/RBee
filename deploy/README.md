@@ -273,10 +273,25 @@ unrelated/retagged targets are preserved and any unconfirmed state is retained
 without destructive action. `FAILED` records the image tag name,
 `tag_publication_attempted=true`, the precise `tag_cleanup` disposition and any
 observed canonical image ID together with stage/runtime IDs, writes no validated
-success manifest, never force-removes an immutable image, removes only its
-recorded inspection container, and never claims absence on an inspection error.
-Historical schema 4 receipts remain historical evidence; schema 5 remains the
-compatible D09/D10/D11 output with added `docker_context`,
+success manifest, never force-removes an immutable image, and never claims
+absence on an inspection error. The disposable inventory container is created
+only after confirming the intended invocation-specific name is absent, with an
+explicit invocation ownership label, private `--cidfile`, `--network none` and
+the verified immutable runtime ID; the attempt/name/expected image are recorded
+before the side-effecting create. Its typed inspect must verify the full
+canonical container ID, exact name, invocation label, immutable image ID and
+never-started `created`/not-running state together before export by that full
+ID or any cleanup. Only a verified own container is removed with ordinary
+`docker rm` (never by name/image guess or force flag), and absence of that exact
+ID must be confirmed before `rootfs_inventory_container_removed=true`, receipt
+generation or tag publication. A removal error remains a build failure even if
+absence is later confirmed; verified-own containers can be removed once for
+export/create failure, while already-attempted removal failures, unverified or
+unrelated/mismatched objects and malformed/daemon-error/timeout uncertainty are
+retained for review with intended name, attempt/expected image, safely observed
+IDs, precise `inspection_container_cleanup` disposition and review marker in
+`FAILED`. Historical schema 4 receipts remain historical evidence; schema 5
+remains the compatible D09/D10/D11/D12 output with added `docker_context`,
 client/server/buildx/builder/driver/endpoint/BuildKit and
 `docker_backend_model` fields. Runtime contract:
 
@@ -940,10 +955,10 @@ Before any VDI deployment is approved:
 - [ ] capacity/outcome/rate/connection budgets sized for workload, dedicated
       metrics scraper, backoff and fleet bandwidth planned;
 - [ ] known risk review: D09 implemented the explicitly maintained-approved Go
-      1.26.12 patch upgrade; D11 fresh `govulncheck` on final source/toolchain/
+      1.26.12 patch upgrade; D12 fresh `govulncheck` on final source/toolchain/
       current DB exits 0 with no reachable vulnerabilities (not a clean claim
-      for unavailable external scanners/CodeQL), RobotGo mid-CGO display loss
-      can terminate the process and requires supervisor reset, X11
+      for unavailable external scanner/CodeQL gates), RobotGo mid-CGO display
+      loss can terminate the process and requires supervisor reset, X11
       shared-display trust limitation, no native arm64 qualification, and
       controlled local browser fixtures are not a production target
       VDI/browser qualification. The D05 T27 request-ID audit policy remains an
@@ -956,24 +971,25 @@ Before any VDI deployment is approved:
       workflow is disabled_inactivity with no exact-SHA runs); built-in
       path/allowlist checks are not a scanner guarantee;
 - [ ] maintainer review of the published increment and successor CI on the
-      published SHA before D11; published D10 baseline `04ed3bd` has a completed
-      successful CI run, while D11 publication and its successor CI remain
+      published SHA before D12; published D11 baseline `3bd3e47` has a completed
+      successful CI run, while D12 publication and its successor CI remain
       pending; no commit/push/merge/tag, CI rerun or production deployment is
       performed by this repository task.
 
-Current D11 delivery status is **local safety/qualification evidence only;
-publication, successor CI and external assurance gates pending**. D11 closes
-the ambiguous final-tag publication/cleanup defect with confirmed/uncertain
-resource reconciliation and documents the precise release-qualified lab
-invocation/provenance scope; these fixes are locally validated on the candidate
-and fresh applied trees. Controlled local Chromium/Firefox fixtures, container
-ownership/immutable-ID regression, default-local-builder enforcement and
-container-native release-qualified smoke remain local owned-display/namespace
-evidence only. Go 1.26.12 pins, module versions, package locks, security
-defaults and output modes are unchanged from published D10; D05 T27 audit
-policy remains OPEN/PARTIAL, approved OS/image-secret scanners and external
-CodeQL remain BLOCKED/external, native arm64/target VDI/browser/account/network/
-Supervisor qualification remains unqualified, and production remote activation
-remains disabled and requires explicit future approval. The D08 read-only
-CROWler assessment remains historical source evidence only; no CROWler
-implementation or downstream integration was performed.
+Current D12 delivery status is **local safety/qualification evidence only;
+publication, successor CI and external assurance gates pending**. D12 closes
+the reproduced disposable inventory-container ambiguous create/ownership
+cleanup defect with verified full-ID/name/label/image/never-started ownership
+checks, ordinary confirmed removal and retained uncertainty/unrelated objects;
+these fixes are locally validated on the candidate and fresh applied trees.
+Controlled local Chromium/Firefox fixtures, container ownership/immutable-ID
+regression, default-local-builder enforcement and container-native
+release-qualified smoke remain local owned-display/namespace evidence only. Go
+1.26.12 pins, module versions, package locks, security defaults and output
+modes are unchanged from published D11; D05 T27 audit policy remains
+OPEN/PARTIAL, approved OS/image-secret scanners and external CodeQL remain
+BLOCKED/external, native arm64/target VDI/browser/account/network/Supervisor
+qualification remains unqualified, and production remote activation remains
+disabled and requires explicit future approval. The D08 read-only CROWler
+assessment remains historical source evidence only; no CROWler implementation
+or downstream integration was performed.

@@ -103,14 +103,32 @@ success=0
 build_stage_id=""
 runtime_id=""
 tag_publish_attempted=0
+inspect_container_name=""
+inspect_cidfile=""
+inspect_container_stage=0
+inspect_container_attempted=0
+inspect_container_stdout_id=""
+inspect_container_cidfile_id=""
+inspect_container_observed_id=""
 inspect_container_id=""
-inspect_container_created=0
+inspect_container_verified_own=0
+inspect_container_verified_own_id=""
+inspect_container_removal_attempted=0
+inspect_container_remove_result=""
+inspect_container_removed=0
 rootfs_container_record=""
 cleanup_container_status=""
 cleanup_tag_status=""
 cleanup_tag_observed_id=""
 TAG_STATE=""
 TAG_OBSERVED_ID=""
+INVENTORY_INSPECT_STATE=""
+INVENTORY_INSPECT_ID=""
+INVENTORY_INSPECT_NAME=""
+INVENTORY_INSPECT_IMAGE=""
+INVENTORY_INSPECT_LABEL=""
+INVENTORY_INSPECT_STATUS=""
+INVENTORY_INSPECT_RUNNING=""
 
 validate_image_id() {
   local value="$1" label="$2"
@@ -471,18 +489,184 @@ reconcile_attempted_tag() {
   cleanup_tag_observed_id="${TAG_OBSERVED_ID:-}"
 }
 
+# inspect_inventory_container_record reads the typed ownership fields of one
+# exact inventory-container target (intended name or known full container ID).
+# Only an explicit Docker "No such container" with exit 1 is confirmed absence;
+# permission/engine/timeout errors and malformed records remain unconfirmed.
+inspect_inventory_container_record() {
+  local target="$1" err_file="$work_dir/inventory-container-inspect.err"
+  local out rc line fmt
+  local -a lines=()
+  INVENTORY_INSPECT_STATE="unconfirmed"
+  INVENTORY_INSPECT_ID=""
+  INVENTORY_INSPECT_NAME=""
+  INVENTORY_INSPECT_IMAGE=""
+  INVENTORY_INSPECT_LABEL=""
+  INVENTORY_INSPECT_STATUS=""
+  INVENTORY_INSPECT_RUNNING=""
+  if [ ! -d "$work_dir" ]; then
+    return 0
+  fi
+  fmt=$'{{.Id}}\n{{.Name}}\n{{.Image}}\n{{index .Config.Labels "rbee.container.invocation"}}\n{{.State.Status}}\n{{.State.Running}}'
+  if out="$(docker container inspect --format "$fmt" "$target" 2>"$err_file")"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 1 ] && grep -q '^Error response from daemon: No such container:' "$err_file"; then
+      INVENTORY_INSPECT_STATE="absent"
+    fi
+    return 0
+  fi
+  while IFS= read -r line; do
+    lines+=("$line")
+  done <<< "$out"
+  if [ "${#lines[@]}" -ne 6 ]; then
+    INVENTORY_INSPECT_STATE="malformed"
+    return 0
+  fi
+  INVENTORY_INSPECT_ID="${lines[0]}"
+  INVENTORY_INSPECT_NAME="${lines[1]}"
+  INVENTORY_INSPECT_IMAGE="${lines[2]}"
+  INVENTORY_INSPECT_LABEL="${lines[3]}"
+  INVENTORY_INSPECT_STATUS="${lines[4]}"
+  INVENTORY_INSPECT_RUNNING="${lines[5]}"
+  INVENTORY_INSPECT_STATE="present"
+  if [[ "$INVENTORY_INSPECT_ID" =~ ^[0-9a-f]{64}$ ]] && [ -z "${inspect_container_observed_id:-}" ]; then
+    inspect_container_observed_id="$INVENTORY_INSPECT_ID"
+  fi
+  return 0
+}
+
+inventory_inspect_is_verified_own() {
+  [ "$INVENTORY_INSPECT_STATE" = "present" ] || return 1
+  [ -n "${inspect_container_name:-}" ] || return 1
+  [ -n "${runtime_id:-}" ] || return 1
+  [ -n "${invocation_id:-}" ] || return 1
+  [[ "$INVENTORY_INSPECT_ID" =~ ^[0-9a-f]{64}$ ]] || return 1
+  [ "$INVENTORY_INSPECT_NAME" = "/$inspect_container_name" ] || return 1
+  [ "$INVENTORY_INSPECT_IMAGE" = "$runtime_id" ] || return 1
+  [ "$INVENTORY_INSPECT_LABEL" = "$invocation_id" ] || return 1
+  [ "$INVENTORY_INSPECT_STATUS" = "created" ] || return 1
+  [ "$INVENTORY_INSPECT_RUNNING" = "false" ] || return 1
+  return 0
+}
+
+# One ordinary non-forced removal of an exact verified full container ID.
+remove_verified_inventory_container_once() {
+  local verified_id="$1"
+  inspect_container_removal_attempted=1
+  if docker rm "$verified_id" >/dev/null 2>&1; then
+    inspect_container_remove_result="success"
+  else
+    inspect_container_remove_result="error"
+  fi
+}
+
+# reconcile_inventory_container runs under failure cleanup. It never force-
+# removes a container, never deletes by name/image alone, and only removes one
+# verified invocation-owned never-started container when removal has not yet
+# been attempted. Already-attempted removals are only re-inspected/reconciled.
+reconcile_inventory_container() {
+  local verified_id
+  if [ "${inspect_container_removed:-0}" -eq 1 ]; then
+    return 0
+  fi
+  if [ "${inspect_container_removal_attempted:-0}" -eq 1 ] && [ -n "${inspect_container_id:-}" ]; then
+    verified_id="$inspect_container_id"
+    inspect_inventory_container_record "$verified_id"
+    case "$INVENTORY_INSPECT_STATE" in
+      absent)
+        if [ "${inspect_container_remove_result:-}" = "success" ]; then
+          cleanup_container_status="removed_verified_owned_container_confirmed_absent"
+        else
+          cleanup_container_status="confirmed_absent_after_remove_error"
+        fi
+        inspect_container_removed=1
+        ;;
+      present)
+        if inventory_inspect_is_verified_own; then
+          inspect_container_verified_own_id="$INVENTORY_INSPECT_ID"
+          if [ "${inspect_container_remove_result:-}" = "success" ]; then
+            cleanup_container_status="removal_unconfirmed_retained_for_review"
+          else
+            cleanup_container_status="remove_failed_retained_for_review"
+          fi
+        else
+          cleanup_container_status="unexpected_container_after_remove_retained_for_review"
+        fi
+        ;;
+      malformed)
+        cleanup_container_status="uncertain_removal_confirmation_malformed_retained_for_review"
+        ;;
+      *)
+        cleanup_container_status="uncertain_removal_confirmation_failed_retained_for_review"
+        ;;
+    esac
+    return 0
+  fi
+  inspect_inventory_container_record "$inspect_container_name"
+  case "$INVENTORY_INSPECT_STATE" in
+    absent)
+      cleanup_container_status="confirmed_inventory_absent_after_attempt"
+      ;;
+    present)
+      if inventory_inspect_is_verified_own; then
+        inspect_container_verified_own=1
+        inspect_container_verified_own_id="$INVENTORY_INSPECT_ID"
+        inspect_container_id="$INVENTORY_INSPECT_ID"
+        remove_verified_inventory_container_once "$INVENTORY_INSPECT_ID"
+        inspect_inventory_container_record "$INVENTORY_INSPECT_ID"
+        case "$INVENTORY_INSPECT_STATE" in
+          absent)
+            if [ "$inspect_container_remove_result" = "success" ]; then
+              cleanup_container_status="removed_verified_owned_container_confirmed_absent"
+            else
+              cleanup_container_status="confirmed_absent_after_remove_error"
+            fi
+            inspect_container_removed=1
+            ;;
+          present)
+            if inventory_inspect_is_verified_own; then
+              inspect_container_verified_own_id="$INVENTORY_INSPECT_ID"
+              if [ "$inspect_container_remove_result" = "success" ]; then
+                cleanup_container_status="removal_unconfirmed_retained_for_review"
+              else
+                cleanup_container_status="remove_failed_retained_for_review"
+              fi
+            else
+              cleanup_container_status="unexpected_container_after_remove_retained_for_review"
+            fi
+            ;;
+          malformed)
+            cleanup_container_status="uncertain_removal_confirmation_malformed_retained_for_review"
+            ;;
+          *)
+            cleanup_container_status="uncertain_removal_confirmation_failed_retained_for_review"
+            ;;
+        esac
+      else
+        cleanup_container_status="preserved_unverified_or_unrelated_container_retained_for_review"
+      fi
+      ;;
+    malformed)
+      cleanup_container_status="uncertain_inventory_inspection_malformed_retained_for_review"
+      ;;
+    *)
+      cleanup_container_status="uncertain_inventory_inspection_failed_retained_for_review"
+      ;;
+  esac
+  return 0
+}
+
 cleanup() {
   local rc=$?
   set +e
-  if [ -n "${inspect_container_id:-}" ] && [ "${inspect_container_created:-0}" -eq 1 ]; then
-    if docker rm -f "$inspect_container_id" >/dev/null 2>&1; then
-      inspect_container_created=0
-      cleanup_container_status="removed_verified_container_id"
-    else
-      cleanup_container_status="uncertain_remove_failed_retained_for_review"
-    fi
-  fi
   if [ "$success" -ne 1 ]; then
+    if [ "${inspect_container_stage:-0}" -eq 1 ] && [ "${inspect_container_attempted:-0}" -eq 1 ]; then
+      reconcile_inventory_container
+    fi
     if [ "${tag_publish_attempted:-0}" -eq 1 ] && [ -n "${runtime_id:-}" ] && [ -n "${image_tag:-}" ]; then
       reconcile_attempted_tag
     fi
@@ -497,8 +681,24 @@ cleanup() {
         [ -n "${runtime_id:-}" ] && failed_lines+=("runtime_image_id=$runtime_id")
         [ -n "${image_tag:-}" ] && failed_lines+=("image_tag=$image_tag")
         [ "${tag_publish_attempted:-0}" -eq 1 ] && failed_lines+=("tag_publication_attempted=true")
-        [ -n "${inspect_container_id:-}" ] && failed_lines+=("inspection_container_id=$inspect_container_id")
-        [ -n "${cleanup_container_status:-}" ] && failed_lines+=("inspection_container_cleanup=$cleanup_container_status")
+        if [ "${inspect_container_stage:-0}" -eq 1 ]; then
+          [ -n "${inspect_container_name:-}" ] && failed_lines+=("inspection_container_name=$inspect_container_name")
+          [ "${inspect_container_attempted:-0}" -eq 1 ] && failed_lines+=("inspection_container_attempted=true")
+          [ -n "${inspect_container_expected_image_id:-}" ] && failed_lines+=("inspection_container_expected_image_id=$inspect_container_expected_image_id")
+          [ -n "${inspect_container_observed_id:-}" ] && failed_lines+=("inspection_container_id=$inspect_container_observed_id")
+          if [ -n "${inspect_container_cidfile_id:-}" ] && [ "${inspect_container_cidfile_id}" != "${inspect_container_observed_id:-}" ]; then
+            failed_lines+=("inspection_container_cidfile_id=$inspect_container_cidfile_id")
+          fi
+          if [ -n "${inspect_container_verified_own_id:-}" ] && [ "${inspect_container_verified_own_id}" != "${inspect_container_observed_id:-}" ]; then
+            failed_lines+=("inspection_container_verified_id=$inspect_container_verified_own_id")
+          fi
+          [ "${inspect_container_verified_own:-0}" -eq 1 ] && failed_lines+=("inspection_container_verified_own=true")
+          [ "${inspect_container_removal_attempted:-0}" -eq 1 ] && failed_lines+=("inspection_container_removal_attempted=true")
+          [ -n "${cleanup_container_status:-}" ] && failed_lines+=("inspection_container_cleanup=$cleanup_container_status")
+          case "${cleanup_container_status:-}" in
+            *retained_for_review*|*uncertain*|*unconfirmed*|*precheck_name_present*) failed_lines+=("inspection_container_review_required=true") ;;
+          esac
+        fi
         [ -n "${cleanup_tag_status:-}" ] && failed_lines+=("tag_cleanup=$cleanup_tag_status")
         [ -n "${cleanup_tag_observed_id:-}" ] && failed_lines+=("tag_cleanup_observed_id=$cleanup_tag_observed_id")
         output_write_failed "${failed_lines[@]}" || true
@@ -828,20 +1028,113 @@ verify_built_image "$runtime_id" "runtime image after smoke checks"
 # owned by this invocation. This includes /root and avoids unprivileged in-image
 # traversal errors or elevated capabilities; it is a metadata inventory, not a
 # vulnerability/secret scan or host mount exposure.
-inspect_name="rbee-d08-inspect-${invocation_id}"
-inspect_container_id="$(docker create --name "$inspect_name" --network none "$runtime_id")" || die "failed to create disposable inventory container"
-validate_container_id "$inspect_container_id" "inventory container creation"
-inspect_container_created=1
-container_image="$(docker container inspect --format '{{.Image}}' "$inspect_container_id")" || die "failed to inspect disposable inventory container"
-[ "$container_image" = "$runtime_id" ] || die "disposable inventory container image mismatch"
+inspect_container_stage=1
+inspect_container_name="rbee-d08-inspect-${invocation_id}"
+[[ "$inspect_container_name" =~ ^rbee-d08-inspect-[A-Za-z0-9._-]+$ ]] || die "invalid inventory container name"
+inspect_container_expected_image_id="$runtime_id"
+
+# Refuse an already-present or ambiguous intended name before the side-effecting
+# create. The unique invocation name is checked read-only first; no cleanup or
+# ownership is claimed for a pre-existing object.
+inspect_inventory_container_record "$inspect_container_name"
+case "$INVENTORY_INSPECT_STATE" in
+  absent)
+    ;;
+  present)
+    cleanup_container_status="precheck_name_present_refused"
+    die "inventory container name already exists before creation: $inspect_container_name"
+    ;;
+  *)
+    cleanup_container_status="precheck_name_unconfirmed_refused"
+    die "unable to determine whether inventory container name exists before creation: $inspect_container_name"
+    ;;
+esac
+
+inspect_cidfile="$work_dir/inspect-container.cid"
+rm -f -- "$inspect_cidfile"
+inspect_container_attempted=1
+inspect_create_out=""
+inspect_create_rc=0
+inspect_create_err="$work_dir/inspect-container-create.err"
+if inspect_create_out="$(docker create --name "$inspect_container_name" --label "rbee.container.invocation=$invocation_id" --cidfile "$inspect_cidfile" --network none "$runtime_id" 2>"$inspect_create_err")"; then
+  inspect_create_rc=0
+else
+  inspect_create_rc=$?
+fi
+inspect_container_stdout_id=""
+inspect_container_cidfile_id=""
+if [[ "$inspect_create_out" =~ ^[0-9a-f]{64}$ ]]; then
+  inspect_container_stdout_id="$inspect_create_out"
+fi
+if [ -f "$inspect_cidfile" ] && [ ! -L "$inspect_cidfile" ]; then
+  cidfile_content="$(cat -- "$inspect_cidfile" 2>/dev/null || true)"
+  if [[ "$cidfile_content" =~ ^[0-9a-f]{64}$ ]]; then
+    inspect_container_cidfile_id="$cidfile_content"
+  fi
+fi
+if [ -n "$inspect_container_stdout_id" ]; then
+  inspect_container_observed_id="$inspect_container_stdout_id"
+elif [ -n "$inspect_container_cidfile_id" ]; then
+  inspect_container_observed_id="$inspect_container_cidfile_id"
+fi
+if [ "$inspect_create_rc" -ne 0 ]; then
+  die "failed to create disposable inventory container (exit $inspect_create_rc)"
+fi
+if [ -z "$inspect_container_stdout_id" ]; then
+  die "inventory container creation returned missing or malformed container ID"
+fi
+if [ -z "$inspect_container_cidfile_id" ]; then
+  die "inventory container creation missing or malformed CID file evidence"
+fi
+if [ "$inspect_container_stdout_id" != "$inspect_container_cidfile_id" ]; then
+  die "inventory container creation CID evidence conflicts with returned ID"
+fi
+
+inspect_inventory_container_record "$inspect_container_name"
+case "$INVENTORY_INSPECT_STATE" in
+  absent)
+    die "disposable inventory container disappeared before ownership verification"
+    ;;
+  present)
+    ;;
+  malformed)
+    die "failed to inspect disposable inventory container: malformed ownership record"
+    ;;
+  *)
+    die "failed to inspect disposable inventory container after creation"
+    ;;
+esac
+if [ "$INVENTORY_INSPECT_IMAGE" != "$runtime_id" ]; then
+  die "disposable inventory container image mismatch"
+fi
+if ! inventory_inspect_is_verified_own; then
+  die "disposable inventory container ownership verification failed"
+fi
+if [ "$INVENTORY_INSPECT_ID" != "$inspect_container_stdout_id" ] || [ "$INVENTORY_INSPECT_ID" != "$inspect_container_cidfile_id" ]; then
+  die "disposable inventory container ID conflicts with creation evidence"
+fi
+inspect_container_id="$INVENTORY_INSPECT_ID"
+inspect_container_verified_own=1
+inspect_container_verified_own_id="$inspect_container_id"
+
 if ! docker export "$inspect_container_id" | tar --numeric-owner -tvf - | LC_ALL=C sort > "$output_dir/rootfs-inventory.txt"; then
   die "failed to export built image rootfs inventory"
 fi
 [ -s "$output_dir/rootfs-inventory.txt" ] || die "built image rootfs inventory is empty"
 rootfs_container_record="$inspect_container_id"
-docker rm "$inspect_container_id" >/dev/null || die "failed to remove disposable inventory container"
-inspect_container_created=0
-inspect_container_id=""
+remove_verified_inventory_container_once "$inspect_container_id"
+inspect_inventory_container_record "$inspect_container_id"
+if [ "$INVENTORY_INSPECT_STATE" = "absent" ] && [ "$inspect_container_remove_result" = "success" ]; then
+  inspect_container_removed=1
+  cleanup_container_status="removed_verified_owned_container_confirmed_absent"
+  inspect_container_id=""
+else
+  if [ "$inspect_container_remove_result" = "success" ]; then
+    die "failed to confirm disposable inventory container absence after removal"
+  else
+    die "failed to remove disposable inventory container"
+  fi
+fi
 
 # Compute, check and re-verify every required receipt digest/count before the
 # final tag or any success receipt is published. Omitted or malformed hash

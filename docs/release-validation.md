@@ -2845,3 +2845,157 @@ implementation or The CROWler change was created.
 | D11-08 | PASS (readiness reconciled) | Compact readiness table with PASS/PARTIAL/BLOCKED/PENDING states, owners/evidence/next actions, five historical residual dispositions preserved, native arm64/target VDI/sandbox/production boundaries explicit; no further implementation task created. |
 | D11-09 | PASS local | Final candidate and fresh applied applicable targeted/full ordinary/race/CGO-free/coverage/vet/vet-CGO0/build/autobuild/static/shell/module/fresh-govulncheck/native/lab/Supervisor/private-netns/CLI/browser/host/container/release-qualified lab checks executed with exact logs/statuses; explicit external/privacy blockers recorded; no artificial green retry. |
 | D11-10 | PASS local / successor CI PENDING | One machine-generated D11 patch against exact `04ed3bd...`; fresh applied clone apply-check/application/reverse-check and equality; applied validation; D10 validation prefix preserved; original checkout clean; one consolidated report/raw evidence outside source tree; no commit/tag/push/CI rerun/workflow activation/deployment; publication and successor CI PENDING maintainer action. |
+
+## D12 inventory container ownership cleanup and final local release gates
+
+### D12 baseline, exact CI and preserved history (D12-01)
+
+- **Published D11 baseline:** exact commit
+  `3bd3e47586511b51dd6051304f2ca91ef70dc342` (parent
+  `04ed3bda5761c7fac7483b2067b50cf8731802f5`, subject
+  `fix(deploy): reconcile ambiguous tag publication and document lab invocation`)
+  was verified clean in the original checkout and at `origin/develop`;
+  published diff is 10 files (8 modified, 2 added), 1,046 insertions, 98
+  deletions, `git diff --check` clean. The D11
+  `docs/release-validation.md` prefix is **283,547 bytes / 2,847 lines**,
+  SHA-256 `3b4b3449d43a2a1c6ca7de2b59154721c4b5c0cff373dd4e7f51df99558d483a`,
+  and is preserved byte-for-byte; only this D12 section is appended. Earlier
+  D10/D09 validation prefixes remain intact inside it.
+- **Exact D11 CI read-only reconciliation:** run `50554616304`, attempt 1, on
+  exact SHA `3bd3e475...` is `completed/success` (created
+  2026-12-19T23:36:35Z, updated 2026-12-19T23:52:16Z): `native-x11` job
+  `155991108856` completed/success with 12/12 steps; `build` job `155991109053`
+  completed/success with 17/17 steps (including race, CGO-free and Vet). No CI
+  rerun, workflow change or log fabrication occurred.
+- **Unchanged pins/contracts:** Go `1.26.12` (`GOTOOLCHAIN=local`), RobotGo
+  v0.110.8, module versions, `go.mod`/`go.sum`, package locks and base image
+  are unchanged; native release retains `CGO_ENABLED=1`, CGO-free testing and
+  arm64 cross-build remain separate portability evidence. D11-01..10 and D10
+  crosswalk meanings remain unchanged.
+
+### D12 disposable inventory-container ownership and ambiguous create cleanup (D12-02, D12-03)
+
+- **Reproduced D11 defect:** D11 assumed a syntactically valid returned
+  container ID established ownership and its cleanup force-removed the
+  recorded ID; ambiguous create mutation/error with no returned ID left a
+  container with only stage/runtime/image_tag in `FAILED`. A private
+  fake-Docker create fixture writing state then returning exit 37 without an ID
+  reproduced this on published D11: exit 1/no success manifest, one fake
+  disposable container left, no `inspection_container_name`, attempted flag,
+  observed ID or cleanup disposition in `FAILED`, and no reconciliation call
+  after create (`preflight/d12-inventory-baseline-repro.log`). The fake-only
+  fault injection used no real daemon mutation.
+- **Correction:** `deploy/build-container.sh` now records the intended
+  invocation-specific name, expected immutable runtime image ID and attempt
+  before the side-effecting `docker create`; prechecks the exact intended name
+  read-only and refuses an existing or ambiguous name without claiming
+  ownership. Create passes `--name`, an invocation ownership label
+  (`rbee.container.invocation`), a private `--cidfile`, `--network none` and the
+  verified runtime ID. Full canonical returned ID, private CID-file canonical
+  ID and subsequent typed container inspect must agree; inspect verifies full
+  canonical container ID, exact `/name`, immutable image ID, invocation label
+  and never-started `created`/`false` running state together before export or
+  cleanup. Export uses only the verified full ID. Removal uses one ordinary
+  non-forced `docker rm` of that verified ID and a subsequent exact-ID inspect;
+  `rootfs_inventory_container_removed=true`, schema 5 receipt creation and tag
+  publication occur only after confirmed absence. A removal error remains a
+  build failure even if absence can later be confirmed. Unverified, mismatched,
+  malformed, ambiguous, unrelated or uncertain objects are never removed by
+  name/image guess/force flag; cleanup retains them and `FAILED` records
+  intended name, attempted flag, expected image ID, safely observed IDs
+  (including differing CID evidence), precise `inspection_container_cleanup`
+  disposition, removal-attempted marker when applicable and review requirement.
+- **Analogous/dependent paths:** D11 tag reconciliation and lab alias attempt
+  behavior, D10 receipt evidence/source provenance and existing output
+  ownership/no-replace/private modes are preserved. The existing D08
+  image-mismatch test previously expected forced removal of a syntax-only ID;
+  it was corrected to the stronger fail-closed assertion: build fails before
+  export/tag/receipt, no `rm`/`rmi` occurs, the observed container file and name
+  pointer remain, and `FAILED` records unverified retained-for-review
+  disposition plus review marker. The D12 normal path retains schema 5 exact
+  digests/counts and manifest-last publication, with additional failure-only
+  evidence fields.
+- **Tests:** `TestD12InventoryContainerAttemptCleanup` covers confirmed no
+  mutation create error; mutation-then-error with and without returned ID;
+  malformed/missing returned ID; malformed/missing/conflicting CID evidence
+  preserving unrelated seeded containers; pre-existing same-name refusal;
+  wrong image/label/name/running state preservation; precheck/post-create
+  inspection permission/engine/timeout/malformed/no-such classification; normal
+  removal failure, mutation-then-error, success-but-unconfirmed, and post-remove
+  permission/engine/timeout/malformed confirmation; export failure cleanup;
+  normal success verified schema 5 receipt; and unrelated sentinel
+  container/name-pointer/tag/file immutability. `TestD12RealInventoryContainerSmoke`
+  is an opt-in normal real-Docker smoke of exact create/ownership-inspect/
+  ordinary-rm/confirmed-absence using a full immutable image ID and no ambiguous
+  daemon fault injection.
+
+### D12 audit policy, assurance and final readiness (D12-04..07)
+
+- **D05 T27 audit privacy:** no explicit approval to remove raw caller-supplied
+  request IDs from audit records was supplied with D12; code, audit assertions,
+  redaction, API/SDK identifiers, replay/idempotency/outcome and metrics
+  behavior remain unchanged. Status remains **PARTIAL / OPEN POLICY**;
+  separate explicit maintainer decision required.
+- **D12-05 vulnerability/scanner assurance:** fresh exact-source Go `1.26.12`/
+  current official DB `govulncheck ./...` exits 0 with `No vulnerabilities
+  found.` / `Your code is affected by 0 vulnerabilities.` (non-reachable 4
+  imported-package/5 module findings noted); this is bounded Go reachability
+  evidence, not OS/package/image-secret clearance. D11's bounded single
+  version-pinned local scanner plan remains unapproved; scanner binaries/DBs
+  remain absent and **BLOCKED** with no install/fetch/upload. Maintainer action
+  is to approve exact tool/release/checksum/DB scope or supply owned scan
+  evidence for the exact image ID.
+- **D12-06 CodeQL:** read-only GitHub API at baseline `3bd3e475...` records
+  workflow `disabled_inactivity`, zero runs overall and for exact SHA, commit
+  checks only `build` and `native-x11` (both success), alerts API HTTP 401 and
+  no CodeQL CLI/analysis; **BLOCKED**. Maintainer sequence remains: check
+  Settings/code scanning for default-vs-advanced setup conflicts, independently
+  approve re-enabling the existing pinned workflow, obtain actual successful
+  exact-SHA CodeQL analysis and accessible alert triage. No configuration,
+  activation or CI run is performed.
+- **D12-07 readiness table and residuals:** local code readiness is limited to
+  measured local validation; exact published D11 CI is PASS (metadata),
+  privacy policy PARTIAL/OPEN, fresh Go reachability PASS (bounded), external
+  scanner/DB findings BLOCKED, CodeQL BLOCKED, platform/sandbox/native arm64/
+  target VDI/browser/account/network/Supervisor qualification BLOCKED/external-
+  unqualified and production authorization PENDING maintainer. Historical
+  residual meanings `D02-R-R13` PARTIAL, `D02-R-R16` NOT APPLICABLE,
+  `D03-F02` PARTIAL, `D05-T27` PARTIAL and `D06-R-C11` PARTIAL are preserved
+  without rewriting. No UI/browser/native capability, remote activation,
+  dependency/image/toolchain change, downstream implementation or D13 task is
+  created. Once local validation passes, local code is acceptable for the
+  measured standalone scope; external gates remain owned/blocked/pending.
+
+### D12 validation and delivery (D12-08, D12-09)
+
+- Final candidate and fresh applied trees were validated sequentially using
+  exact pinned Go `1.26.12` (`GOTOOLCHAIN=local`, `GOFLAGS`/`GOWORK`/`GOENV`
+  unset globally, native `CGO_ENABLED=1`) for targeted D12 inventory/tag/alias/
+  receipt regressions, D08/D09/D10/D11 preservation, ordinary/race/CGO-free/
+  coverage/vet/build/autobuild/static/shell/module checks, fresh govulncheck,
+  owned local native/lab/Supervisor/private-netns/CLI/browser regressions,
+  host/container builds, normal real-Docker inventory smoke and
+  release-qualified container lab with the documented controlled outer
+  invocation. Exact commands/statuses/logs/IDs/skips are recorded in the D12
+  consolidated report and private evidence; no artificial retry or unsupported
+  black-box Docker fault injection is claimed.
+- One machine-generated D12 patch against exact `3bd3e475...` was applied and
+  reverse-checked on a fresh clone; candidate/applied inventories, modes and
+  tree equality and the preserved D11+D10+D09 validation prefix were verified;
+  the original checkout remains clean. No commit, tag, push, PR, merge, CI
+  rerun, workflow activation, deployment or production integration was
+  performed; publication and D12 successor CI remain PENDING maintainer action.
+
+### D12 acceptance ledger (D12-01..09)
+
+| ID | Status | Evidence / exact source, command or remaining gap |
+|---|---|---|
+| D12-01 | PASS (metadata; CI logs blocked) | Exact D11 base `3bd3e475...` clean original/remote; published diff and 283,547-byte/2,847-line prefix hash `3b4b...` verified; exact D11 CI run `50554616304` attempt 1 completed/success with build 17/17 and native-x11 12/12 steps; no original/GitHub mutation or rerun. |
+| D12-02 | PASS | Published D11 inventory create mutation/error reproduced with fake-only injection; pre-create name/attempt expected image recorded, ownership label/private CID/network-none create, typed full ID/name/label/image/never-started verification, export by verified ID, ordinary non-forced removal with confirmed absence and truthful retained uncertainty/unverified evidence in FAILED; no false success or canonical-syntax deletion authority. |
+| D12-03 | PASS | `TestD12InventoryContainerAttemptCleanup` matrix and corrected stronger D08 image-mismatch preservation assertion pass with unrelated sentinels unchanged; D11 tag/alias, D10 receipt/source and existing ownership/backend tests pass; opt-in normal real-Docker inventory smoke passes on exact immutable image ID. |
+| D12-04 | PARTIAL (OPEN POLICY) | No explicit approval for raw caller request-ID audit removal; existing implementation/tests/redaction/API/SDK/replay/outcome/metrics contracts unchanged; separate maintainer decision required. |
+| D12-05 | PASS (bounded) / BLOCKED external | Fresh exact-source govulncheck exit 0/no reachable Go vulnerabilities recorded; approved external OS/package/image-secret scanner/database prerequisites absent and uninstalled; bounded plan/checklist retained, no clean clearance claimed. |
+| D12-06 | BLOCKED | Read-only CodeQL state disabled_inactivity, zero runs overall/exact SHA, checks only build/native-x11, alerts API 401, no CLI/analysis; maintainer-owned enablement/analysis/triage sequence documented; no config/activation/run. |
+| D12-07 | PASS (readiness reconciled) | Current local-vs-external readiness table with owners/actions; five historical residual dispositions preserved; native arm64/target VDI/sandbox/production boundaries and no expanded capability/D13 claims explicit. |
+| D12-08 | PASS local | Final candidate/applied targeted and full applicable checks actually executed once per tree with exact statuses/logs/skips and explicit blocked prerequisites; no fabricated tool/result or extra repetitions without cause. |
+| D12-09 | PASS local / successor CI PENDING | Machine-generated D12 patch against exact `3bd3e475...`, fresh clone apply/check/reverse and tree/mode/hash equality, preserved D11 validation prefix, one appended section/report/evidence outside source, original checkout pristine; no publication or D13 started. |
