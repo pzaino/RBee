@@ -23,7 +23,7 @@ The current API is documented in [api.md](api.md). Configuration is documented i
 | Observability | Ad-hoc logs only | Structured lifecycle/fault logs, optional fixed-schema `/metrics`, periodic idle display probe |
 | Configuration | Flags only | Strict typed JSON + environment + explicit CLI overrides |
 | Credentials | None | Restricted credentials file with token digests or certificate mappings |
-| Logging | Ad-hoc | Structured bounded audit events |
+| Logging | Ad-hoc | Structured bounded audit events; caller request IDs omitted from logs |
 
 ## Configuration migration
 
@@ -233,6 +233,13 @@ clean closed-lease retention or restart the identifier can execute again; do not
 reuse an identifier for a different logical operation, and never treat a missing
 outcome as permission to repeat ambiguous work.
 
+Audit logs deliberately omit caller-supplied request IDs in every format and
+level, including conflict/rejection and outcome-read records, while retaining
+the principal, action, effect, counts, replay flag and stable error classes.
+Do not correlate work through log fields for request IDs; use
+`GET /v2/requests/{request_id}` and typed v2 outcomes. Wire/API/SDK request-ID
+semantics are unchanged.
+
 ### 5. Use geometry
 
 `GET /v2/geometry` returns live display bounds and generation. It requires
@@ -264,7 +271,9 @@ cancellation keeps its typed unavailable/execution-timeout path.
 executing, then the terminal status/effect/completed prefix, stable error code
 and the originating instance/lease/generation. It is scoped to the owning
 principal. V2 execution responses carry the same typed outcome; inspect it
-rather than assuming a 2xx response means successful input.
+rather than assuming a 2xx response means successful input. Audit logs omit
+the request identifier itself, so this route (or your own caller-side
+correlation table) is the supported reconciliation path.
 
 ### 8. Optional metrics scrape and idle probe
 

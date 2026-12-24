@@ -34,7 +34,8 @@ input are not supported.
   bounded schema, explicit `metrics.read` scope and a separate small scrape
   budget. Metrics are disabled by default.
 - Strict configuration and credential parsing, including duplicate-key rejection.
-- Redacted structured audit and lifecycle/fault events with fixed fields.
+- Redacted structured audit and lifecycle/fault events with fixed fields and no
+  caller-supplied request IDs in audit logs.
 - The deployment blueprint adds verified snapshot-based host/container build
   recipes, strict loopback config examples for all security profiles, lab-only
   protected credential provisioning, a Supervisor example, a bounded
@@ -203,11 +204,11 @@ trusted per-display launcher/Supervisor example and read
 lifecycle, trust boundaries, same-X11-display limitations, network separation,
 capability/capacity sizing and safe sequential rotation/rollback. Known
 limitations and deferred gates include native arm64 CGO execution, real
-browser/VDI qualification, approved OS/package/image-secret scanners, external
-CodeQL, and RobotGo mid-CGO crash requiring supervisor reset. D09 completed the
-approved Go 1.26.12 patch upgrade; `govulncheck ./...` on that toolchain/current
-vulnerability database exits 0 with no reachable vulnerabilities (this is not a
-clean claim for unavailable external scanners/CodeQL). D10 validates complete
+browser/VDI qualification, external production authorization, and RobotGo
+mid-CGO crash requiring supervisor reset. D09 completed the approved Go 1.26.12
+patch upgrade; `govulncheck ./...` on that toolchain/current vulnerability
+database exits 0 with no reachable vulnerabilities (bounded Go reachability, not
+an OS/package/image-secret or CodeQL clearance). D10 validates complete
 container receipt evidence before final tag/manifest publication and binds
 release-qualified lab qualification to verified snapshot source/context/patch
 and controlled Go 1.26.12 driver provenance. D11 reconciles ambiguous final-tag
@@ -215,7 +216,14 @@ mutation/CLI errors with confirmed/uncertain cleanup dispositions in `FAILED`
 and documents the precise release-qualified lab invocation and provenance
 scope. D12 verifies full inventory-container ownership/never-started state
 before export or ordinary removal and retains unverified/uncertain resources
-with precise `FAILED` evidence. The D05 T27 audit request-ID policy remains an
-explicit open policy decision. Approved external scanner/CodeQL gates and
-target production authorization remain blocked/external. Do not expose the
-management port to an untrusted network.
+with precise `FAILED` evidence. D14 implements the approved audit privacy
+policy: caller-supplied request IDs are omitted from all command, batch,
+replay, rejection, conflict and outcome-read audit logs in JSON and text at
+every level, while HTTP API/SDK validation, deduplication, replay, conflict
+responses and authoritative outcome lookup are unchanged. Earlier D05-D13
+open-policy text is historical; no old records are rewritten. D14 also
+authorises verified local Trivy image scanning and compatible CodeQL
+preparation; exact scanner/CodeQL results, coverage gaps and remaining external
+blockers are recorded in the external D14 validation evidence and are not
+blanket security clearance. Do not expose the management port to an untrusted
+network.

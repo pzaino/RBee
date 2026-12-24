@@ -32,6 +32,9 @@ import (
 )
 
 func TestD07AuditRedactionFormatsLevelsAndOpenRequestIDPolicyDeviation(t *testing.T) {
+	// Historical test name retained for traceability. D14 supersedes the
+	// previous open request-ID policy: caller request IDs must be omitted from
+	// every audit log format, level and branch while wire identities remain.
 	credentialMarker := "D07-CREDENTIAL-MARKER-SECRET"
 	authErrorMarker := "D07-AUTH-ERROR-MARKER"
 	typedMarker := "D07-TYPED-TEXT-MARKER"
@@ -114,7 +117,8 @@ func TestD07AuditRedactionFormatsLevelsAndOpenRequestIDPolicyDeviation(t *testin
 				}
 
 				// Conflicting payload under the same bounded request ID writes a
-				// warning audit record containing the opaque request ID.
+				// warning audit record that classifies the conflict without
+				// recording the caller-controlled identifier.
 				conflictBody := `{"action":"type","value":"` + typedMarker + `-conflict"}`
 				if rr := serveRequestID(t, s, http.MethodPost, "/v2/commands", conflictBody, "token", leaseID, requestID); rr.Code != http.StatusConflict {
 					t.Fatalf("conflict status = %d, body = %s", rr.Code, rr.Body.String())
@@ -142,13 +146,10 @@ func TestD07AuditRedactionFormatsLevelsAndOpenRequestIDPolicyDeviation(t *testin
 						t.Errorf("%s/%s logs leaked %s marker: %s", format, levelName, name, logs)
 					}
 				}
-				// Current established audit contract intentionally carries the
-				// validated opaque request ID in command audit records. This is
-				// asserted as the documented OPEN POLICY DECISION deviation from
-				// the original D05 T27 wording, not silently removed here.
-				if !strings.Contains(logs, requestID) {
-					t.Fatalf("%s/%s logs missing established request_id audit field: %s", format, levelName, logs)
-				}
+				// D14 supersedes the previous open policy: the exact request ID
+				// and deliberately generated variants must be absent from logs,
+				// while the conflict event and stable classification remain.
+				d14AssertNoRequestIDLeak(t, format, logs, requestID, "prefix-"+requestID, requestID+"-failure")
 				if !strings.Contains(logs, "request id conflict") {
 					t.Fatalf("%s/%s logs missing request conflict audit event: %s", format, levelName, logs)
 				}
@@ -163,6 +164,8 @@ func TestD07AuditRedactionFormatsLevelsAndOpenRequestIDPolicyDeviation(t *testin
 					"focus token":       focusToken,
 					"lease id":          leaseID,
 					"request id":        requestID,
+					"request id prefix": "prefix-" + requestID,
+					"request id suffix": requestID + "-failure",
 					"raw backend error": rawBackendMarker,
 				} {
 					if strings.Contains(string(payload), marker) {

@@ -2999,3 +2999,125 @@ implementation or The CROWler change was created.
 | D12-07 | PASS (readiness reconciled) | Current local-vs-external readiness table with owners/actions; five historical residual dispositions preserved; native arm64/target VDI/sandbox/production boundaries and no expanded capability/D13 claims explicit. |
 | D12-08 | PASS local | Final candidate/applied targeted and full applicable checks actually executed once per tree with exact statuses/logs/skips and explicit blocked prerequisites; no fabricated tool/result or extra repetitions without cause. |
 | D12-09 | PASS local / successor CI PENDING | Machine-generated D12 patch against exact `3bd3e475...`, fresh clone apply/check/reverse and tree/mode/hash equality, preserved D11 validation prefix, one appended section/report/evidence outside source, original checkout pristine; no publication or D13 started. |
+
+## D14 audit privacy implementation and security assurance preparation
+
+### D14 approved policy and source change (D14-01..03)
+
+- **Approved audit privacy:** D14 implements the maintainer-approved decision
+  to remove caller-supplied request identifiers from RBee audit logs only,
+  while preserving HTTP API/SDK validation and identifiers, lease binding,
+  request fingerprints, conflict detection, at-most-once execution,
+  coalescing/replay, authorization and authoritative outcome lookup. The
+  correction removes the `request_id` structured field from command and batch
+  terminal outcome logs, submission rejection/replay/conflict logs and
+  outcome-read/not-found logs across JSON and text formats and all levels. It
+  does not replace the identifier with a hash, truncation, alias, path or new
+  correlation field, does not suppress audit events and does not add a
+  configuration switch. Event messages, severity, principal, action, effect,
+  completed/total counts, replay flags and stable error classifications
+  (including `request_id_conflict`) remain.
+- **Regression coverage:** focused D14 tests were added and the existing D05/
+  D07 audit tests were updated rather than deleted, with stronger negative
+  assertions after reproducing the raw-ID leak on the exact baseline.
+  Coverage includes synthetic `ValidateRequestID`-valid IDs, prefix/suffix
+  markers, JSON and text handlers at debug/info/warn/error thresholds, V1/V2
+  single and batch terminal outcome writer branches, first completion, replay,
+  concurrent coalescing, different-payload conflicts, submission rejection,
+  outcome in-flight/terminal/missing/foreign-principal reads, maximum-valid-
+  length IDs in header and path, invalid/duplicate headers, redaction canaries,
+  metric exposition and work-charge-once behavior. Detailed commands,
+  baseline failure evidence, race repetitions and full candidate/applied
+  results are recorded in the external D14 report.
+- **Historical policy preserved:** D12 and earlier `docs/release-validation.md`
+  sections and residual dispositions remain byte-for-byte historical records.
+  The D05 T27 row previously recorded PARTIAL/open policy; D14 closes that
+  policy prospectively only if the final audit privacy and behaviour matrix
+  passes. Historical residuals `D02-R-R13` PARTIAL, `D02-R-R16` NOT APPLICABLE,
+  `D03-F02` PARTIAL, `D05-T27` PARTIAL (historical) and `D06-R-C11` PARTIAL are
+  not rewritten or converted to PASS retroactively. D13 remains external
+  report-only evidence; D13 release-clean artifacts and the historical
+  release-qualified lab run do not qualify changed D14 source.
+
+### D14 scanner and CodeQL preparation (D14-04..06)
+
+- **Verified local scanner scope:** D14 authorises acquiring and verifying the
+  pinned official Trivy `v0.77.0` Linux/amd64 distribution (release tarball
+  SHA-256 `c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6`,
+  checksums asset SHA-256 `8bae635124385ea8e63dfbf5308ea30df8de6326a01be38368360b67de65977a`)
+  and its Sigstore/Cosign verification identity against official release
+  instructions, using only private local paths and no unverified executable.
+  The official vulnerability database must be verified by observed scanner
+  metadata/freshness. Scans bind exact local immutable image IDs with
+  `--image-src docker`, explicit vulnerability and secret scanning including
+  image-config secrets, no implicit ignore-file suppressions and redacted
+  evidence. The D13 release-clean runtime image
+  `sha256:6015888baaa3036cd991364a290750aff34705ab9b7df4c532acac2f43877754`
+  is comparison evidence only when retained; the final fresh-applied D14
+  runtime image is mandatory. Scanner version/binary hash, database identity/
+  age, commands, findings/triage, image/receipt binding and coverage gaps
+  (including unregistered native libraries, historical layers and build-stage
+  content not covered) are reported externally. No image contents or findings
+  are uploaded and no dependency/base/Go/runtime-package upgrade is authorised.
+  Rootfs/package inventory and path checks are not scanner clearance.
+- **CodeQL compatibility preparation:** the D12 baseline
+  `.github/workflows/codeql.yml` pinned `github/codeql-action`
+  `d39d31e687223d841ef683f52467bd88e9b21c14` (`v3.25.3`, Node 20 and an old
+  default bundle), plus older Node 20 action pins, which are incompatible with
+  current runner runtime expectations and affected by the published CodeQL
+  Action advisory. D14 updates only that workflow to immutable full-SHA pins
+  for current compatible releases (`github/codeql-action` v4.39.7, checkout
+  v7.0.1, setup-go v7.1.0 and harden-runner v2.24.1, all Node 24), keeps Go
+  `1.26.12`, the Go/JavaScript matrix including owned JS fixtures and
+  least-privilege permissions/event scope, and uses language-specific build
+  paths (Go manual `CGO_ENABLED=1 go build -trimpath ./...` with native X11
+  dependency setup; JavaScript build-mode `none`, with no redundant Go build
+  or autobuild step). Enabling an existing compatible workflow is permitted
+  only if repository permissions and state confirm it is safe; no push is
+  made. Historical D12/D13 remote state (workflow `disabled_inactivity`, zero
+  exact-SHA runs and alerts API 401) is distinguished from D14 preparation,
+  any accessible exact-SHA analysis, and successor analysis for the published
+  D14 SHA (pending maintainer publication). Workflow syntax or an unrelated
+  successful CI run is not CodeQL analysis, and exact findings/alert triage
+  remain in the external D14 report.
+
+### D14 documentation, validation and delivery scope (D14-07..10)
+
+- **Documentation:** current audit contract in `docs/security.md`,
+  `docs/operations.md`, README, release notes, migration, architecture,
+  supervisor runbook and deployment guidance now states that caller request
+  IDs are omitted from audit logs while API/SDK/replay/outcome semantics stay
+  unchanged, and documents scanner/CodeQL split states and evidence
+  restrictions. Historical D05-D13 sections retain their original meanings.
+  This D14 section is appended without changing the exact 295,809-byte /
+  3,001-line D12 prefix (SHA-256
+  `429a4efd40c76036e1f91d45bec8e2808adb46a2a542ef03c9eb9acb031a45c3`).
+- **Validation scope:** candidate and fresh applied trees are validated
+  sequentially under pinned Go `1.26.12` with controlled `GOTOOLCHAIN=local`,
+  `GOENV=off`, `GOWORK=off`, empty `GOFLAGS` and native `CGO_ENABLED=1`:
+  diff/gofmt/module verify/tidy byte equality, shell syntax and ShellCheck,
+  staticcheck, toolchain/native linkage checks, ordinary/race/CGO-free/
+  coverage/full tests, vet both modes, build/autobuild, focused D14 audit/
+  replay/ownership/race repetitions, D08-D12 deployment/lab regressions, owned
+  Xvfb/native, two-display lab, Supervisor, private-netns, CLI remote-refusal
+  and synthetic local browser fixtures where supported, fresh govulncheck,
+  exact-patch host/container builds with receipt verification, release-
+  qualified container lab bound to the final candidate receipt/patch and real
+  inventory smoke. Actual results, skips, failures and evidence hashes are
+  recorded in the external D14 report; unavailable platform/native ARM64 CGO/
+  target VDI/account/network/Supervisor qualification and production
+  authorization remain external/unqualified and are not inferred from local
+  checks.
+- **Delivery and D14 ledger scope:** the final machine-generated patch is
+  generated from actual files against exact D12 base
+  `9aae4f89011ede339a712c61dd4025779e9de929`, checked/applied/reverse-checked
+  on a fresh clone, with source/tree/mode equality verified and the original
+  checkout left pristine. The patch, report, scanner binaries/databases,
+  private scan JSON, SARIF and receipts remain outside tracked source. Final
+  `D14-01..D14-10` statuses (`PASS`/`PARTIAL`/`FAIL`/`BLOCKED`/`PENDING`/
+  `NOT APPLICABLE`), exact artifact/receipt/scan identities, CodeQL state,
+  remaining owner actions and local-vs-release GO/NO-GO are recorded once in
+  the external D14 validation report kept outside the repository. No commit,
+  push, PR, merge, tag, image publication, deployment, CROWler change or D15
+  task is performed; local code acceptance is separate from global security
+  clearance and production release.

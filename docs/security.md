@@ -239,13 +239,22 @@ Security-relevant events are emitted as structured records with fixed field
 names and bounded values: authentication failures, rate-limit denials,
 authorization denials, lease acquisition/renewal/release results, request-ID
 conflicts and replays, geometry and focus failures, and command or batch
-terminal outcomes. Records include the principal, action or request identifier
-where available, effect and completed counts, and an error classification.
-Request bodies, type text, key values, credentials, tokens, focus tokens, raw
-X11 window identifiers, raw backend errors and unknown action names are never
-logged. Lease identifiers are not logged; lease desktop and generation are
-recorded instead. Successful focus read logs may include the state, geometry
-generation and focused window dimensions only.
+terminal outcomes. Records include the principal, action, effect, completed
+counts and stable error classification where available. Caller-supplied
+request identifiers (`X-RBee-Request-ID` and the outcome path value) are never
+written to audit logs in any format or level, including command/batch outcome,
+replay, submission rejection, conflict and outcome-read records; no hash,
+truncated form, alias or replacement correlation identifier is logged. The
+identifier remains part of request validation, deduplication, replay,
+authorization and typed wire outcomes, and authorised clients reconcile it
+through `GET /v2/requests/{request_id}`. Log consumers that previously
+correlated by `request_id` must use the authenticated outcome API instead; no
+historical logs are deleted or modified. Request bodies, type text, key
+values, credentials, tokens, focus tokens, raw X11 window identifiers, raw
+backend errors and unknown action names are never logged. Lease identifiers
+are not logged; lease desktop and generation are recorded instead. Successful
+focus read logs may include the state, geometry generation and focused window
+dimensions only.
 
 Executor lifecycle and fault transitions emit one bounded `executor state
 transition` record with fixed `from`, `to` and `reason` fields (fault reasons are
@@ -465,15 +474,23 @@ release-qualified lab evidence additionally reconstructs the verified source
 via the canonical snapshot helper, checks receipt/evidence/working-tree parity
 and rejects extra Go/workspace/environment/helper files before building the
 driver in a controlled Go 1.26.12 environment; documented invocation scope
-does not claim attestation of the already-running outer test binary. Approved
-OS/image-secret scanners were unavailable in the authoring environment and are
-not replaced by grep/path checks. Local D07/D08 opt-in
-container-native and browser fixtures run on owned displays/namespaces without
-weakening network or host-mount policy, but are lab evidence rather than target
-VDI qualification; D08 browser lab helper/child use a cleared, explicit
-sanitized environment and minimal fixture-owned `/etc` rather than broad host
-configuration mounts. See [../deploy/README.md](../deploy/README.md) for the
-complete trust model, build provenance/scan status and topology checklist.
+does not claim attestation of the already-running outer test binary. Container
+rootfs inventory, package lists and allowlist/path checks are
+provenance/metadata evidence, not vulnerability or secret scans. Under D14,
+local scanning must use a pinned and verified official Trivy release and
+vulnerability database against an exact immutable local image ID with explicit
+`--image-src docker`, OS/language vulnerability and secret scopes (including
+image-config secret scanning); scanner/binary/database identity, findings, triage
+and unmeasured coverage (such as unregistered native libraries, historical
+deleted layers or build-stage-only content) are recorded in the external D14
+validation evidence rather than inferred from the build receipt. Local D07/D08
+opt-in container-native and browser fixtures run on owned displays/namespaces
+without weakening network or host-mount policy, but are lab evidence rather
+than target VDI qualification; D08 browser lab helper/child use a cleared,
+explicit sanitized environment and minimal fixture-owned `/etc` rather than
+broad host configuration mounts. See [../deploy/README.md](../deploy/README.md)
+for the complete trust model, build provenance/scan status and topology
+checklist.
 
 Because RBee's in-process lease is not a cross-process display mutex, the
 standalone launcher `rbee-deploy launch` enforces one canonical display owner
@@ -533,7 +550,10 @@ A duplicate with the same fingerprint and a terminal record returns the recorded
 outcome without native input. A duplicate while the original is queued or
 executing waits for the original result rather than starting a second job.
 Conflicting reuse receives 409 `request_id_conflict`. Invalid identifiers are
-rejected before decoding or execution.
+rejected before decoding or execution. The identifier is part of validation,
+fingerprinting, response identity and outcome lookup, but is deliberately
+omitted from audit log records; use the authenticated outcome route for
+reconciliation and do not expect request IDs in process logs.
 
 An accepted idempotent request is detached from the client connection: losing
 the response does not cancel the native work, so a retry can retrieve the
@@ -702,25 +722,38 @@ cancellation retains its typed outcome.
   container-native Xvfb event smoke and controlled local Chromium/Firefox
   fixtures, all run locally on owned displays/namespaces. Real native arm64
   CGO execution, target VDI/browser qualification (including production page
-  zoom semantics), external CodeQL and approved OS/image-secret scanner
-  databases remain BLOCKED/external and are not inferred. Real isolated
-  Supervisor 4.2.5 parse/start/stop/no-auto-restart flow was executed locally
-  via the opt-in test; target VDI Supervisor/user policy remains external.
-  Validated opaque request IDs are intentionally retained in command audit log
-  records as an explicit open policy decision relative to D05 T27 wording; no
-  credential, payload, lease ID, focus token or raw backend error is logged.
-  The D09 approved Go 1.26.12 patch upgrade resolves the known Go 1.26.11
-  standard-library advisory risk; D12 fresh source/toolchain `govulncheck`
-  exits 0 with no reachable vulnerabilities and is not a clean-scan claim for
-  unavailable external scanners/CodeQL (approved external scanner prerequisites
-  and CodeQL remain BLOCKED/pending maintainer ownership). The D05 T27 audit
-  request-ID policy remains explicitly OPEN/PARTIAL; no raw-ID audit contract
-  change is made without maintainer approval. D12's inventory container
-  ownership checks preserve verified own state before ordinary removal and
-  retain unverified/uncertain targets for review with `FAILED` evidence. RobotGo mid-CGO display loss can
-  still terminate the process and requires supervisor reset; no in-process
-  recovery or native retry exists. Container builds require the default local
-  Docker context/builder (rejecting environment/config selectors and non-default
+  zoom semantics) and target Supervisor/account/network policy remain
+  external/unqualified and are not inferred. D14 separately approves verified
+  local Trivy scanning and compatible CodeQL preparation; exact scan findings,
+  coverage gaps and CodeQL activation/analysis states are tracked in external
+  D14 validation evidence rather than inferred from local fixtures. Real
+  isolated Supervisor 4.2.5 parse/start/stop/no-auto-restart flow was executed
+  locally via the opt-in test; target VDI Supervisor/user policy remains
+  external.
+  D14 implements the approved audit privacy policy: caller-supplied request IDs
+  are omitted from every command, batch, replay, rejection, conflict and
+  outcome-read audit log record in JSON and text formats at every level, while
+  HTTP API/SDK validation, lease binding, fingerprinting, replay/coalescing,
+  conflict responses and authoritative outcome retrieval are unchanged. Earlier
+  D05-D13 statements describing the prior open policy remain historical and are
+  not retroactively rewritten. Under the same D14 approval, local image
+  vulnerability/secret scanning requires a pinned and verified official Trivy
+  release and database against exact immutable image IDs with explicit scope
+  and redacted coverage/triage evidence, and CodeQL preparation requires a
+  compatible pinned action/runtime and independent exact-SHA analysis evidence;
+  scanner execution, permanent repository configuration and any remaining
+  external gate are reported separately in the external D14 validation record
+  and are not a blanket security clearance. The D09 approved Go 1.26.12 patch
+  upgrade remains pinned; fresh source/toolchain `govulncheck` exits 0 with no
+  reachable vulnerabilities and is bounded Go reachability evidence, not an
+  OS/package/image-secret or CodeQL clearance. Native arm64 CGO and target
+  VDI/browser/account/network/Supervisor qualification remain external and
+  unqualified. D12's inventory container ownership checks preserve verified own
+  state before ordinary removal and retain unverified/uncertain targets for
+  review with `FAILED` evidence. RobotGo mid-CGO display loss can still
+  terminate the process and requires supervisor reset; no in-process recovery
+  or native retry exists. Container builds require the default local Docker
+  context/builder (rejecting environment/config selectors and non-default
   effective driver/endpoint); all receipt evidence digests/counts are checked
   and re-verified before final tag/manifest publication and the complete schema
   5 receipt is validated before tagging. Ambiguous tag mutation/errors are

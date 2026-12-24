@@ -66,9 +66,12 @@ published artifact associated with this workspace.
 - Strict configuration and credential JSON, including duplicate-key rejection
   and depth limits.
 - Bounded structured audit events with fixed fields and no payload logging;
-  focus tokens are returned only to authorised focus clients and never logged,
-  raw X11 window identifiers are neither returned nor logged, and typed text,
-  bearer tokens and private-key material are never logged.
+  audit records omit caller-supplied request IDs in all formats and levels
+  while request IDs stay part of validation, replay/conflict semantics and
+  authoritative outcomes; focus tokens are returned only to authorised focus
+  clients and never logged, raw X11 window identifiers are neither returned nor
+  logged, and typed text, bearer tokens and private-key material are never
+  logged.
 - Bounded accepted TCP connections (`server.max_connections`, default 128),
   TLS handshake/read/write/idle timeout discipline, descriptor-validated secret
   file opening and shutdown cleanup of idle/handshaking sockets.
@@ -150,6 +153,37 @@ published artifact associated with this workspace.
   idle probe skip/single-flight/current-update/fault/cooperative cancellation/
   logging, config strictness and repeated-scrape descriptor/goroutine
   stability.
+
+### D14 audit privacy and security assurance preparation
+
+- **Audit privacy now omits caller request IDs:** command, batch, replay,
+  submission-rejection, conflict and outcome-read audit events never include
+  the caller-supplied `X-RBee-Request-ID` or outcome path value in JSON or text
+  logs at any level. No hash, truncation, alias or replacement correlation
+  field is logged and no audit event is suppressed; messages, severity,
+  principal, action, effect, completed/total counts, replay status and stable
+  `error_class` values (including `request_id_conflict`) remain. Existing D05
+  and D06-R/D07 audit tests were updated with stronger negative assertions, and
+  D14 adds writer/HTTP/coalescing matrices for V1/V2 single and batch terminal
+  branches, JSON/text debug/info/warn/error thresholds, maximum-length IDs,
+  invalid/duplicate headers, ownership, outcome lookup and metrics redaction.
+- **API/replay contracts unchanged:** request IDs remain validated and present
+  in HTTP responses and typed outcomes, lease-bound fingerprints, conflict
+  detection, at-most-once execution, coalescing, replay and authoritative
+  `GET /v2/requests/{request_id}` retrieval. Operators that correlated logs by
+  `request_id` must use the authenticated outcome API; historical logs are not
+  modified. Earlier D05-D13 release-note entries describing the open policy
+  remain historical.
+- **Approved local scanning and compatible CodeQL preparation:** D14 authorises
+  acquisition of a pinned, verified official Trivy release and vulnerability
+  database for local scans of exact immutable local images, and minimal CodeQL
+  preparation/configuration only where repository compatibility and permissions
+  permit. Scanner binary/database identity, exact commands, immutable image IDs,
+  findings/triage and coverage gaps are kept in external validation evidence;
+  a successful scanner invocation is not a blanket security clearance. CodeQL
+  workflow syntax or an unrelated successful CI run is not CodeQL analysis; any
+  exact-SHA analysis and alert triage, or remaining permission/setup blocker, is
+  reported separately in the external D14 validation record.
 
 ### Deployment and credential isolation
 
@@ -561,6 +595,12 @@ published artifact associated with this workspace.
   and path swaps cannot block startup. Non-Linux secret reads fail closed.
 - V2 responses carry a typed outcome with lease/instance identity and stable
   error codes. Clients must inspect it rather than assuming 2xx means success.
+- Audit logs omit caller-supplied request IDs in every format and level,
+  including command/batch outcomes, replay, rejection, conflict and outcome
+  reads. Consumers that parsed the former optional `request_id` log attribute
+  must use `GET /v2/requests/{request_id}` or other safe fields; API/SDK
+  identifiers, validation, fingerprints and replay/conflict semantics are
+  unchanged.
 - Request-ID records are bound to the originating lease; live-lease records are
   never expired or evicted. Capacity exhaustion rejects new identifiers.
 - TLS private keys must be restricted from group/other users and are validated
@@ -622,9 +662,11 @@ See [release-validation.md](release-validation.md) for the finding table,
 regression matrix and unresolved conditions. Historically, the earlier
 D07/D08 gate remained on Go 1.26.11 with three `net/http` findings fixed in Go
 1.26.12. D09 subsequently completed the explicitly approved coordinated Go
-1.26.12 patch upgrade; `govulncheck` on the final source/toolchain/current
-database exits 0 with no reachable vulnerabilities, while unavailable external
-scanners/CodeQL remain explicitly BLOCKED rather than clean.
+1.26.12 patch upgrade; `govulncheck` on the source/toolchain/current database
+exits 0 with no reachable vulnerabilities. External scanners/CodeQL were
+BLOCKED at that time rather than clean; D14 separately authorised verified
+local Trivy scanning and compatible CodeQL preparation, with exact results and
+any remaining gates kept in external D14 validation evidence.
 
 ## Final gate hardening
 
@@ -657,7 +699,8 @@ findings:
 D09 supersedes the historical 1.26.11 pin with the approved Go 1.26.12 patch
 upgrade on the active source/toolchain; prior `govulncheck` 1.26.11 findings
 are no longer reachable in the current scan (exit 0, no reachable
-vulnerabilities; external scanner/CodeQL status remains BLOCKED). `staticcheck`
+vulnerabilities; external scanner/CodeQL results are tracked under D14, not
+inferred here). `staticcheck`
 and `shellcheck` remain clean. The outcome registry is a hard
 bound: live-lease records are never
 evicted, and the default 4096 records cover roughly 410 seconds at 10 unique
@@ -698,7 +741,8 @@ capacity is backpressure, not permission to disable deduplication.
   the supported runtime remains Linux X11. Bounded accepted sockets and private
   bind policy do not enable remote access; the shipped CLI still refuses it.
 - Audit records go to the process logger only; there is no tamper-evident or
-  remote audit sink.
+  remote audit sink. Audit records omit caller-supplied request IDs in every
+  format and level; use authenticated outcome lookup for reconciliation.
 - Client renewal is explicit; callers must renew before expiry or handle
   `409 lease_expired`.
 - The outcome registry is globally bounded rather than per-principal.
@@ -727,15 +771,20 @@ capacity is backpressure, not permission to disable deduplication.
   they were not on the default PATH). The historical Go 1.26.11 `govulncheck`
   exit 3 findings `GO-2026-7052`/`GO-2026-7051`/`GO-2026-7049` were superseded
   by the D09 approved Go 1.26.12 upgrade; the final source/toolchain/current DB
-  scan exits 0 with no reachable vulnerabilities and is not a clean-scan claim
-  for unavailable external scanners/CodeQL.
+  scan exits 0 with no reachable vulnerabilities and is bounded Go reachability
+  evidence, not a clean-scan claim for D14 Trivy or CodeQL assurance.
 - GitHub CI as a published-tree check, real native arm64 CGO input, target
-  VDI/browser qualification, external CodeQL and approved OS/image-secret
-  scanner databases remain BLOCKED/external and are not inferred from local
-  checks. Local D07 opt-in fixtures were executed for container-native Xvfb
-  events and Chromium/Firefox under controlled namespaces; they are lab
-  evidence only. The D06-R opt-in Supervisor 4.2.5 test was executed locally in
-  a disposable environment; target VDI Supervisor/user policy remains external.
+  VDI/browser qualification, Supervisor/account policy and external production
+  authorization remain external and are not inferred from local checks. Under
+  the D14 approval, local Trivy scans use a pinned verified official release,
+  vulnerability database and explicit scope against exact immutable image IDs;
+  exact scanner/CodeQL results, coverage gaps and any remaining external
+  blockers are recorded in external D14 validation evidence rather than claimed
+  from local tests, rootfs inventory or workflow presence. Local D07 opt-in
+  fixtures were executed for container-native Xvfb events and Chromium/Firefox
+  under controlled namespaces; they are lab evidence only. The D06-R opt-in
+  Supervisor 4.2.5 test was executed locally in a disposable environment;
+  target VDI Supervisor/user policy remains external.
 - The D06/D06-R/D07 deployment, credential-isolation and qualification
   increments are local examples/tests and evidence, not deployment approval.
   The per-display lock launcher does not prevent direct invocation of `rbee`
@@ -752,7 +801,8 @@ capacity is backpressure, not permission to disable deduplication.
    configuration.
 4. Decide whether legacy v1 routes must remain enabled.
 5. Ensure the client acquires a lease, sends the lease header and optionally
-   sends request IDs.
+   sends request IDs. Use authenticated outcome lookup for reconciliation;
+   audit logs intentionally omit caller-supplied request IDs.
 6. Choose a validated deployment config example and keep the management port
    private on loopback; do not enable remote listeners.
 7. Provision per-VDI/per-role secrets in protected immutable generations; keep

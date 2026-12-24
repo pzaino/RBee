@@ -312,11 +312,15 @@ client/server/buildx/builder/driver/endpoint/BuildKit and
   must run in the VDI's isolated namespace or an equivalently controlled
   private transport. Never use host networking or a proxy/tunnel to expose the
   management port.
-- Image history/config/rootfs inspection is recorded for review. Approved
-  OS/package vulnerability and image-secret scanner binaries/databases are not
-  installed in the authoring environment, so those scans are explicitly
-  BLOCKED rather than reported clean; built-in allowlist/path checks are not a
-  secret scanner. The opt-in D07 container-native Xvfb event smoke
+- Image history/config/rootfs inspection is recorded for review. Rootfs/package
+  inventory and built-in allowlist/path checks are not a vulnerability or secret
+  scanner. Under D14, local scans must use a pinned and verified official Trivy
+  release and vulnerability database against exact immutable local image IDs
+  with `--image-src docker`, explicit OS/language vulnerability and secret
+  scopes (including image-config secrets); exact commands, binary/database
+  identity, findings/triage, unmeasured coverage and any remaining external
+  gate are kept in the external D14 validation evidence rather than claimed
+  from inventory. The opt-in D07 container-native Xvfb event smoke
   (`RBEE_CONTAINER_NATIVE_X11_TEST=1` with
   `RBEE_D07_CONTAINER_RUNTIME_IMAGE=<owned runtime image>` and optional
   `RBEE_CONTAINER_LAB_EVIDENCE_DIR`, optional
@@ -954,42 +958,49 @@ Before any VDI deployment is approved:
       overwrite, no revoked credential resurrection;
 - [ ] capacity/outcome/rate/connection budgets sized for workload, dedicated
       metrics scraper, backoff and fleet bandwidth planned;
-- [ ] known risk review: D09 implemented the explicitly maintained-approved Go
-      1.26.12 patch upgrade; D12 fresh `govulncheck` on final source/toolchain/
-      current DB exits 0 with no reachable vulnerabilities (not a clean claim
-      for unavailable external scanner/CodeQL gates), RobotGo mid-CGO display
-      loss can terminate the process and requires supervisor reset, X11
-      shared-display trust limitation, no native arm64 qualification, and
-      controlled local browser fixtures are not a production target
-      VDI/browser qualification. The D05 T27 request-ID audit policy remains an
-      explicit OPEN/PARTIAL decision. Real isolated Supervisor 4.2.5
-      parse/start/stop policy tests and container-native/browser fixtures are
-      available opt-in and recorded in release-validation; target VDI
-      Supervisor/account/browser policy remains an operator/external gate.
-      Approved vulnerability/image-secret scanners and external CodeQL remain
-      explicitly BLOCKED where tooling/databases are unavailable (CodeQL
-      workflow is disabled_inactivity with no exact-SHA runs); built-in
-      path/allowlist checks are not a scanner guarantee;
+- [ ] known risk review: D09 implemented the explicitly maintainer-approved Go
+      1.26.12 patch upgrade; D14 fresh `govulncheck` on final source/toolchain/
+      current DB exits 0 with no reachable Go vulnerabilities (bounded
+      reachability evidence, not a clean claim for image scanners/CodeQL),
+      RobotGo mid-CGO display loss can terminate the process and requires
+      supervisor reset, X11 shared-display trust limitation, no native arm64
+      qualification, and controlled local browser fixtures are not a production
+      target VDI/browser qualification. D14 implements the approved audit
+      privacy policy: caller-supplied request IDs are omitted from every audit
+      log format/level while API/SDK validation, replay/conflict semantics and
+      outcome lookup are unchanged; earlier D05 T27 open-policy text remains
+      historical. D14 authorises verified local Trivy scans of exact immutable
+      image IDs and compatible CodeQL preparation; exact scanner/CodeQL results,
+      coverage gaps and any remaining external blockers are recorded in
+      external D14 validation evidence, not inferred from the build receipt or
+      workflow presence. Real isolated Supervisor 4.2.5 parse/start/stop policy
+      tests and container-native/browser fixtures are available opt-in and
+      recorded in release-validation; target VDI Supervisor/account/browser
+      policy remains an operator/external gate;
 - [ ] maintainer review of the published increment and successor CI on the
-      published SHA before D12; published D11 baseline `3bd3e47` has a completed
-      successful CI run, while D12 publication and its successor CI remain
-      pending; no commit/push/merge/tag, CI rerun or production deployment is
-      performed by this repository task.
+      published SHA; published D12 baseline `9aae4f8` has a completed successful
+      CI run, while D14 publication and successor CI/CodeQL remain pending; no
+      commit/push/merge/tag, CI rerun or production deployment is performed by
+      this repository task.
 
-Current D12 delivery status is **local safety/qualification evidence only;
-publication, successor CI and external assurance gates pending**. D12 closes
-the reproduced disposable inventory-container ambiguous create/ownership
-cleanup defect with verified full-ID/name/label/image/never-started ownership
-checks, ordinary confirmed removal and retained uncertainty/unrelated objects;
-these fixes are locally validated on the candidate and fresh applied trees.
-Controlled local Chromium/Firefox fixtures, container ownership/immutable-ID
-regression, default-local-builder enforcement and container-native
-release-qualified smoke remain local owned-display/namespace evidence only. Go
-1.26.12 pins, module versions, package locks, security defaults and output
-modes are unchanged from published D11; D05 T27 audit policy remains
-OPEN/PARTIAL, approved OS/image-secret scanners and external CodeQL remain
-BLOCKED/external, native arm64/target VDI/browser/account/network/Supervisor
-qualification remains unqualified, and production remote activation remains
-disabled and requires explicit future approval. The D08 read-only CROWler
-assessment remains historical source evidence only; no CROWler implementation
+Current D14 delivery status is **local audit-privacy change and measured
+validation evidence only; publication, successor CI and external
+scan/CodeQL/platform gates remain separate**. D14 removes caller-supplied
+request IDs from all command/batch/replay/rejection/conflict/outcome-read audit
+logs in JSON and text formats at every level, with stronger regression coverage
+and unchanged API/SDK validation, deduplication, replay/coalescing, conflict
+responses and authoritative outcome retrieval. D14 approved Trivy acquisition
+and scanning must bind a verified pinned scanner/database and findings/triage to
+each exact immutable local image ID; D14 CodeQL preparation must verify workflow
+action/runtime compatibility and keep any exact-SHA analysis/alert triage
+separate from workflow configuration. Controlled local Chromium/Firefox
+fixtures, container ownership/immutable-ID regression, default-local-builder
+enforcement and container-native release-qualified smoke remain local
+owned-display/namespace evidence only. Go 1.26.12 pins, module versions, package
+locks, security defaults and output modes are unchanged from published D12;
+native arm64/target VDI/browser/account/network/Supervisor qualification remains
+unqualified, production remote activation remains disabled and requires
+explicit future approval, and the external D14 report carries exact artifact,
+scan and successor statuses. The D08 read-only CROWler assessment remains
+historical source evidence only; no CROWler implementation
 or downstream integration was performed.

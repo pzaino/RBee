@@ -341,7 +341,7 @@ evidence; trusted orchestration owns reset/recreate before restart.
 | Credential/lifecycle provisioning | Protected immutable generations, owner-only modes/ownership, separate runtime vs client/CA material, no secrets in argv/env/logs/image layers; lab helper is not production PKI; restart-based sequential rotation/rollback |
 | Container/VDI runtime | Unprivileged UID, matching ABI shared libraries, no published ports/privileged mode/host X socket/Docker socket, read-only config/secret mounts, bounded logs/core dumps |
 | Credential files | Restricted permissions, descriptor `fstat` validation, bounded reads, strict parsing, token digests rather than tokens |
-| Logs | Fixed-field audit events; no payloads, focus tokens, raw window IDs, bearer/private-key material, typed text or raw backend errors |
+| Logs | Fixed-field audit events; no caller request IDs, payloads, focus tokens, raw window IDs, bearer/private-key material, typed text or raw backend errors |
 
 X11 has no per-client input isolation. Any process on the same display can
 inject input or observe geometry. The desktop isolation boundary is therefore

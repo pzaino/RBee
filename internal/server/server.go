@@ -598,18 +598,18 @@ func (s *Server) handleCommand(w http.ResponseWriter, r *http.Request, v2 bool) 
 			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 			return
 		}
-		s.writeSubmitError(w, principal.ID, meta.ID, err)
+		s.writeSubmitError(w, principal.ID, err)
 		return
 	}
-	s.writeSingleOutcome(w, principal.ID, string(cmd.Action), meta.ID, v2, outcome)
+	s.writeSingleOutcome(w, principal.ID, string(cmd.Action), v2, outcome)
 }
 
-func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action, requestID string, v2 bool, outcome executor.Outcome) {
+func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action string, v2 bool, outcome executor.Outcome) {
 	if v2 {
 		typed := apiOutcome(outcome)
 		switch outcome.Status {
 		case executor.StatusCompleted:
-			s.logger.Debug("command completed", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "replayed", outcome.Replayed)
+			s.logger.Debug("command completed", "principal", principalID, "action", action, "effect", string(outcome.Effect), "replayed", outcome.Replayed)
 			s.writeJSON(w, http.StatusOK, api.Result{Status: api.StatusOK, Outcome: typed})
 		case executor.StatusFailed:
 			code := outcomeErrorCode(outcome)
@@ -622,51 +622,51 @@ func (s *Server) writeSingleOutcome(w http.ResponseWriter, principalID, action, 
 			case api.ErrorUnavailable:
 				status = http.StatusServiceUnavailable
 			}
-			s.logger.Error("command execution failed", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed, "error_class", string(code))
+			s.logger.Error("command execution failed", "principal", principalID, "action", action, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed, "error_class", string(code))
 			s.writeErrorWithOutcome(w, status, code, "internal error", typed)
 		case executor.StatusTimeout:
-			s.logger.Warn("command execution timeout", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+			s.logger.Warn("command execution timeout", "principal", principalID, "action", action, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 			s.writeErrorWithOutcome(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout", typed)
 		case executor.StatusCancelled:
-			s.logger.Warn("command execution cancelled", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+			s.logger.Warn("command execution cancelled", "principal", principalID, "action", action, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 			s.writeErrorWithOutcome(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "command cancelled", typed)
 		case executor.StatusUnavailable:
-			s.logger.Warn("command execution unavailable", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+			s.logger.Warn("command execution unavailable", "principal", principalID, "action", action, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 			s.writeErrorWithOutcome(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable", typed)
 		default:
-			s.logger.Error("command execution failed", "principal", principalID, "action", action, "request_id", requestID, "replayed", outcome.Replayed, "error_class", "unknown_outcome")
+			s.logger.Error("command execution failed", "principal", principalID, "action", action, "replayed", outcome.Replayed, "error_class", "unknown_outcome")
 			s.writeErrorWithOutcome(w, http.StatusInternalServerError, api.ErrorInternal, "internal error", typed)
 		}
 		return
 	}
 	switch outcome.Status {
 	case executor.StatusCompleted:
-		s.logger.Debug("command completed", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "replayed", outcome.Replayed)
+		s.logger.Debug("command completed", "principal", principalID, "action", action, "effect", string(outcome.Effect), "replayed", outcome.Replayed)
 		s.writeJSON(w, http.StatusOK, api.Result{Status: api.StatusOK})
 	case executor.StatusFailed:
-		s.logger.Error("command execution failed", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed, "error_class", "execution_failed")
+		s.logger.Error("command execution failed", "principal", principalID, "action", action, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed, "error_class", "execution_failed")
 		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
 	case executor.StatusTimeout:
-		s.logger.Warn("command execution timeout", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+		s.logger.Warn("command execution timeout", "principal", principalID, "action", action, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusGatewayTimeout, api.ErrorExecutionTimeout, "execution timeout")
 	case executor.StatusCancelled:
-		s.logger.Warn("command execution cancelled", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+		s.logger.Warn("command execution cancelled", "principal", principalID, "action", action, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "command cancelled")
 	case executor.StatusUnavailable:
-		s.logger.Warn("command execution unavailable", "principal", principalID, "action", action, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+		s.logger.Warn("command execution unavailable", "principal", principalID, "action", action, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		s.writeError(w, http.StatusServiceUnavailable, api.ErrorUnavailable, "service unavailable")
 	default:
-		s.logger.Error("command execution failed", "principal", principalID, "action", action, "request_id", requestID, "replayed", outcome.Replayed, "error_class", "unknown_outcome")
+		s.logger.Error("command execution failed", "principal", principalID, "action", action, "replayed", outcome.Replayed, "error_class", "unknown_outcome")
 		s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
 	}
 }
 
-func (s *Server) writeSubmitError(w http.ResponseWriter, principalID, requestID string, err error) {
+func (s *Server) writeSubmitError(w http.ResponseWriter, principalID string, err error) {
 	s.recordSubmissionDenial(err)
 	if errors.Is(err, executor.ErrRequestConflict) {
-		s.logger.Warn("request id conflict", "principal", principalID, "request_id", requestID, "error_class", "request_id_conflict")
+		s.logger.Warn("request id conflict", "principal", principalID, "error_class", "request_id_conflict")
 	} else {
-		s.logger.Debug("command submission rejected", "principal", principalID, "request_id", requestID, "error_class", submissionErrorClass(err))
+		s.logger.Debug("command submission rejected", "principal", principalID, "error_class", submissionErrorClass(err))
 	}
 	switch {
 	case errors.Is(err, executor.ErrQueueFull):
@@ -839,13 +839,13 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request, v2 bool) {
 			s.rejectRateLimit(w, deniedStage, "principal", principal.ID, "work", deniedWork)
 			return
 		}
-		s.writeSubmitError(w, principal.ID, meta.ID, err)
+		s.writeSubmitError(w, principal.ID, err)
 		return
 	}
-	s.writeBatchOutcome(w, principal.ID, batch.Commands, meta.ID, v2, outcome)
+	s.writeBatchOutcome(w, principal.ID, batch.Commands, v2, outcome)
 }
 
-func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, commands []api.Command, requestID string, v2 bool, outcome executor.Outcome) {
+func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, commands []api.Command, v2 bool, outcome executor.Outcome) {
 	typed := apiOutcome(outcome)
 	errorStatus := func() {
 		if !v2 {
@@ -876,7 +876,7 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 	}
 	switch outcome.Status {
 	case executor.StatusCompleted:
-		s.logger.Debug("batch completed", "principal", principalID, "commands", len(commands), "request_id", requestID, "effect", string(outcome.Effect), "replayed", outcome.Replayed)
+		s.logger.Debug("batch completed", "principal", principalID, "commands", len(commands), "effect", string(outcome.Effect), "replayed", outcome.Replayed)
 		results := make([]api.BatchCommandResult, len(commands))
 		for i := range commands {
 			results[i] = api.BatchCommandResult{Index: i, Status: api.StatusOK}
@@ -893,7 +893,7 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 			s.writeError(w, http.StatusInternalServerError, api.ErrorInternal, "internal error")
 			return
 		}
-		s.logger.Error("batch command failed", "principal", principalID, "index", failedIndex, "action", string(commands[failedIndex].Action), "request_id", requestID, "completed", outcome.Completed, "total", outcome.Total, "effect", string(outcome.Effect), "replayed", outcome.Replayed, "error_class", "execution_failed")
+		s.logger.Error("batch command failed", "principal", principalID, "index", failedIndex, "action", string(commands[failedIndex].Action), "completed", outcome.Completed, "total", outcome.Total, "effect", string(outcome.Effect), "replayed", outcome.Replayed, "error_class", "execution_failed")
 		code := api.ErrorInternal
 		message := "internal error"
 		if v2 {
@@ -917,16 +917,16 @@ func (s *Server) writeBatchOutcome(w http.ResponseWriter, principalID string, co
 		}
 		s.writeJSON(w, http.StatusOK, api.BatchResult{Status: api.StatusFailed, Results: results, Outcome: optionalOutcome(v2, typed)})
 	case executor.StatusTimeout:
-		s.logger.Warn("batch execution timeout", "principal", principalID, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+		s.logger.Warn("batch execution timeout", "principal", principalID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		errorStatus()
 	case executor.StatusCancelled:
-		s.logger.Warn("batch execution cancelled", "principal", principalID, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+		s.logger.Warn("batch execution cancelled", "principal", principalID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		errorStatus()
 	case executor.StatusUnavailable:
-		s.logger.Warn("batch execution unavailable", "principal", principalID, "request_id", requestID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
+		s.logger.Warn("batch execution unavailable", "principal", principalID, "effect", string(outcome.Effect), "completed", outcome.Completed, "total", outcome.Total, "replayed", outcome.Replayed)
 		errorStatus()
 	default:
-		s.logger.Error("batch execution failed", "principal", principalID, "request_id", requestID, "replayed", outcome.Replayed, "error_class", "unknown_outcome")
+		s.logger.Error("batch execution failed", "principal", principalID, "replayed", outcome.Replayed, "error_class", "unknown_outcome")
 		errorStatus()
 	}
 }
@@ -1250,11 +1250,11 @@ func (s *Server) requestOutcomeHandler(w http.ResponseWriter, r *http.Request) {
 	record, found := s.exec.RequestOutcome(principal.ID, requestID)
 	if !found {
 		s.deny(metrics.DenialRequestNotFound)
-		s.logger.Debug("request outcome not found", "principal", principal.ID, "request_id", requestID)
+		s.logger.Debug("request outcome not found", "principal", principal.ID)
 		s.writeError(w, http.StatusNotFound, api.ErrorNotFound, "not found")
 		return
 	}
-	s.logger.Debug("request outcome read", "principal", principal.ID, "request_id", requestID, "terminal", record.Terminal, "status", string(record.Outcome.Status))
+	s.logger.Debug("request outcome read", "principal", principal.ID, "terminal", record.Terminal, "status", string(record.Outcome.Status))
 	if !record.Terminal {
 		w.Header().Set("Retry-After", "1")
 		s.writeJSON(w, http.StatusAccepted, api.RequestOutcome{

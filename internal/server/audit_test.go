@@ -113,7 +113,6 @@ func TestRequestReplayAndConflictAudit(t *testing.T) {
 	logged := buffer.String()
 	for _, want := range []string{
 		`"msg":"command completed"`,
-		`"request_id":"audit-request"`,
 		`"replayed":false`,
 		`"replayed":true`,
 		`"msg":"request id conflict"`,
@@ -123,6 +122,9 @@ func TestRequestReplayAndConflictAudit(t *testing.T) {
 			t.Fatalf("log %q does not contain %q", logged, want)
 		}
 	}
+	// D14 audit privacy policy: caller request IDs stay out of audit logs
+	// while outcome/registry behavior and stable conflict classification remain.
+	d14AssertNoRequestIDLeak(t, "json", logged, requestID, "prefix-"+requestID, requestID+"-suffix")
 	if strings.Contains(logged, "canary-action-value") {
 		t.Fatalf("audit log contains command payload: %q", logged)
 	}

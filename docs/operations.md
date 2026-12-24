@@ -70,11 +70,11 @@ negative smokes require exact RBee exit 1 and bounded expected diagnostics so
 Docker engine statuses such as 125/126/127 or signals cannot be mistaken for
 expected refusal; and the image ID is re-inspected unchanged after smoke. The
 rootfs listing is a metadata inventory of a disposable `docker export`, not a
-vulnerability or secret scan. The container runs as
-unprivileged UID 10001 with no published ports, no build toolchain in the
-runtime stage and no host X socket/display access; approved OS/package
-vulnerability and image-secret scanner databases were unavailable in the
-authoring environment and are recorded as BLOCKED, not clean. See
+vulnerability or secret scan. The runtime rootfs listing and package lock are metadata inventory, not
+vulnerability or secret scans; approved local scanner evidence and measured
+coverage/gaps are reported separately in the D14 validation record. The
+container runs as unprivileged UID 10001 with no published ports, no build
+toolchain in the runtime stage and no host X socket/display access. See
 [../deploy/README.md](../deploy/README.md) for complete build, container,
 unprivileged execution, image-inspection/scanning status and safety
 preconditions.
@@ -364,14 +364,20 @@ logs may record the state, geometry generation and focused window dimensions,
 never the token or raw window ID. Successful high-volume events are
 debug-level. Executor lifecycle and fault transitions use bounded fixed fields
 (`from`, `to`, `reason`), log only on actual transitions, and never emit
-per-tick logs for successful periodic probes. Validated opaque request IDs are
-intentionally carried in command outcome/rejection/conflict audit log records
-(and request-outcome reads) as part of the established audit contract; this is
-an explicit **open policy decision** relative to the original D05 T27 wording
-that audit records omit request IDs. Raw credentials, payloads, lease IDs,
-focus tokens and raw errors remain excluded from these records and from
-metrics; revisit the request-ID field only through a deliberate audit-contract
-change.
+per-tick logs for successful periodic probes. Caller-supplied request IDs are
+never recorded in audit logs in any format or level: command/batch terminal
+outcomes, replay, submission rejection, conflict and outcome-read records omit
+the identifier and do not replace it with a hash, truncation, alias or new
+correlation field. Event messages, severity, principal, action, effect,
+completed/total counts, replay status and stable classifications (including
+`error_class=request_id_conflict`) remain available. The identifier continues
+to be validated and carried in HTTP/SDK requests, lease/fingerprint checks,
+replay/coalescing, conflict responses and authoritative outcomes; reconcile
+through `GET /v2/requests/{request_id}` rather than logs. Log consumers that
+relied on `request_id` must update their correlation, and historical logs are
+not deleted or rewritten. Raw credentials, payloads, lease IDs, focus tokens,
+raw window IDs and raw errors remain excluded from these records and from
+metrics.
 
 Request outcomes include the process instance, lease and generation, so a
 missing or mismatched identity is visible. A missing outcome is not proof that
@@ -640,8 +646,12 @@ threat boundaries and Supervisor preconditions.
   before `rootfs_inventory_container_removed=true` or success receipt. Only
   verified owned containers are removed once; unverified/unrelated/uncertain
   objects are retained with name/attempt/ID/disposition/review evidence in
-  `FAILED`. Approved vulnerability/image-secret scanners remain unavailable in
-  this environment and are recorded BLOCKED, never claimed clean from grep; the opt-in container-native Xvfb event smoke
+  `FAILED`. Rootfs inventory, package lists and path checks are not
+  vulnerability/secret scans; under the D14 approval, scan exact immutable
+  local image IDs with a pinned verified official Trivy release/database and
+  explicit `--image-src docker`, vulnerability and secret/config-secret scope,
+  keeping redacted findings and unmeasured coverage limits in the external
+  validation evidence. The opt-in container-native Xvfb event smoke
   (`RBEE_CONTAINER_NATIVE_X11_TEST=1`) provides local container-lab event
   evidence using an owned temporary derived image under `--network none`,
   read-only rootfs, dropped capabilities and bounded tmpfs without host
